@@ -223,6 +223,7 @@ WHERE id NOT IN (SELECT id FROM tickets WHERE body MEANS 'resolved');
 
 ```sql
 CREATE SEMANTIC INDEX ON <table>(<column>);
+REFRESH SEMANTIC INDEX ON <table>(<column>);
 ```
 
 Chunks each value, embeds the chunks, keeps the vectors in the store (or in
@@ -234,7 +235,9 @@ document (see below). Optional, but highly recommended: without one,
 `MEANS` asks about every row, `RELEVANCE TO` scores every row, and `GROUP BY
 MEANING OF` and `SEMANTIC DISTINCT ON` embed the column at query time.
 
-No `DROP` or `REFRESH` yet: run it again to rebuild after a load.
+After a load, `REFRESH` embeds only new text, forgets text gone from the
+column, and returns `added`, `removed`. Rows not yet indexed still reach the
+model. No `DROP` yet.
 
 #### `MEANS` in a `SELECT` list
 
@@ -746,6 +749,7 @@ SELECT * FROM job_result('job_1753711331000_0000');
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
 - [x] `CREATE SEMANTIC INDEX` — vector pre-filter stage, vectors kept in the store
+- [x] `REFRESH SEMANTIC INDEX` — embeds only new text, prunes text gone from the column
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
 - [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
@@ -776,9 +780,6 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product
-- [ ] Incremental semantic index — `REFRESH SEMANTIC INDEX`, reindexing only
-      rows whose text changed, so an index survives the next load instead of
-      being rebuilt from scratch
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)

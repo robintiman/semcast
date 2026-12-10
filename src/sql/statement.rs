@@ -193,6 +193,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parses_refresh_semantic_index_like_create() {
+        assert_eq!(
+            ddl_of("REFRESH SEMANTIC INDEX ON Meetings(transcript);"),
+            SemanticDdl::RefreshIndex {
+                table: "meetings".to_owned(),
+                column: "transcript".to_owned(),
+            },
+        );
+        let error = parse_semcast_statement("EXPLAIN REFRESH SEMANTIC INDEX ON m(t)")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not supported"), "{error}");
+    }
+
     /// Issue #17: a leading comment used to hide the statement, because the
     /// dispatch read raw text instead of tokens.
     #[test]

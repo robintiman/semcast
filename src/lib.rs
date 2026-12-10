@@ -57,7 +57,8 @@ use crate::physical::planner::SemcastQueryPlanner;
 
 pub use crate::catalog::restore as restore_catalog;
 pub use crate::index::{
-    IndexOptions, create_semantic_index, reattach_semantic_index, refresh_semantic_index,
+    IndexOptions, RefreshSummary, create_semantic_index, reattach_semantic_index,
+    refresh_semantic_index,
 };
 
 /// Build a [`SessionContext`] with all semcast machinery registered:
@@ -244,6 +245,10 @@ pub(crate) async fn run_sql(
                     semantic_column::refresh_column(paying, &table, &name).await?;
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
+                }
+                sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
+                    let summary = refresh_semantic_index(ctx, &table, &column).await?;
+                    Ok(ctx.read_batch(refresh_summary_batch(summary))?)
                 }
                 sql::ddl::SemanticDdl::RefreshView {
                     name,
@@ -485,6 +490,24 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
         Some(message) => Err(datafusion::error::DataFusionError::Plan(message).into()),
         None => Ok(()),
     }
+}
+
+/// `REFRESH SEMANTIC INDEX`'s answer: one row of `added`, `removed`.
+fn refresh_summary_batch(summary: RefreshSummary) -> datafusion::arrow::array::RecordBatch {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("added", DataType::Int64, false),
+        Field::new("removed", DataType::Int64, false),
+    ]));
+    datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![summary.added as i64])),
+            Arc::new(Int64Array::from(vec![summary.removed as i64])),
+        ],
+    )
+    .expect("the summary matches its schema")
 }
 
 /// [`semcast_context`] with a caller-provided verdict cache.

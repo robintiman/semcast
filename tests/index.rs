@@ -80,7 +80,8 @@ async fn refresh_indexes_only_new_documents() {
     assert_eq!(
         refresh_semantic_index(&ctx, "meetings", "transcript")
             .await
-            .unwrap(),
+            .unwrap()
+            .added,
         0,
         "nothing changed, nothing re-indexed",
     );
@@ -94,7 +95,8 @@ async fn refresh_indexes_only_new_documents() {
     assert_eq!(
         refresh_semantic_index(&ctx, "meetings", "transcript")
             .await
-            .unwrap(),
+            .unwrap()
+            .added,
         1,
         "exactly the inserted row",
     );
@@ -1578,4 +1580,119 @@ async fn an_index_saved_under_the_chat_models_id_is_rebuilt() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("recreate it"), "{error}");
+}
+
+/// One row of `REFRESH SEMANTIC INDEX`: (added, removed).
+async fn refresh_sql(ctx: &SessionContext) -> (i64, i64) {
+    let batches = semcast::sql(ctx, "REFRESH SEMANTIC INDEX ON meetings(transcript)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let column = |name: &str| {
+        batches[0]
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    };
+    (column("added"), column("removed"))
+}
+
+/// How many rows the index scan of a `MEANS` over `meetings` passed
+/// through unindexed.
+async fn passthrough_rows(ctx: &SessionContext) -> usize {
+    let plan = semcast::sql(
+        ctx,
+        "SELECT meeting_id FROM meetings WHERE transcript MEANS 'sync'",
+    )
+    .await
+    .unwrap()
+    .create_physical_plan()
+    .await
+    .unwrap();
+    datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .unwrap();
+    find_node(&plan, "IndexScanExec")
+        .expect("the funnel planned a scan")
+        .metrics()
+        .unwrap()
+        .sum_by_name("passthrough_rows")
+        .map_or(0, |count| count.as_usize())
+}
+
+#[tokio::test]
+async fn refresh_semantic_index_embeds_only_new_rows_and_prunes_gone_ones() {
+    let model = Arc::new(MockModel::answering_yes_to(["sync"]));
+    let ctx = separable_context(Arc::clone(&model)).await;
+    semcast::sql(&ctx, "CREATE SEMANTIC INDEX ON meetings(transcript)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(refresh_sql(&ctx).await, (0, 0), "nothing changed");
+
+    ctx.sql("INSERT INTO meetings VALUES (4, 'd', 'sync again'), (5, 'e', 'zzzz zzzz')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        passthrough_rows(&ctx).await,
+        2,
+        "new rows are unindexed until a refresh, and pass through"
+    );
+
+    let embeds = model.embed_calls();
+    assert_eq!(refresh_sql(&ctx).await, (2, 0));
+    assert_eq!(
+        model.embed_calls() - embeds,
+        1,
+        "only the two new texts are embedded, in one call"
+    );
+    let embeds = model.embed_calls();
+    assert_eq!(refresh_sql(&ctx).await, (0, 0));
+    assert_eq!(
+        model.embed_calls(),
+        embeds,
+        "a second refresh embeds nothing"
+    );
+    assert_eq!(passthrough_rows(&ctx).await, 0, "the index covers them now");
+
+    // Text gone from the column leaves the index; text still there stays.
+    ctx.sql("DELETE FROM meetings WHERE meeting_id IN (2, 5)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let embeds = model.embed_calls();
+    assert_eq!(refresh_sql(&ctx).await, (0, 2));
+    assert_eq!(model.embed_calls(), embeds);
+    let runtime = ctx
+        .state()
+        .config()
+        .get_extension::<semcast::index::registry::SemcastRuntime>()
+        .unwrap();
+    let index = runtime.index_for("meetings", "transcript").unwrap();
+    assert_eq!(
+        index.indexed_doc_hashes().await.unwrap(),
+        HashSet::from([doc_hash("sync"), doc_hash("sync again")])
+    );
+}
+
+#[tokio::test]
+async fn refresh_without_an_index_is_a_clear_error() {
+    let ctx = separable_context(Arc::new(MockModel::default())).await;
+    let error = semcast::sql(&ctx, "REFRESH SEMANTIC INDEX ON meetings(transcript)")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no semantic index"), "{error}");
 }
