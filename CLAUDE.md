@@ -75,6 +75,10 @@ locations (`s3://`, `gs://`, Azure, `http(s)://`) resolve through
 `storage::EnvObjectStores`, installed on the runtime env there: one store per
 bucket, built from the environment on first use (`cloud` cargo feature,
 default on). Credentials never come from SQL (`storage::refuse_credentials`).
+`http(s)://` and instance-metadata credentials are off unless
+`StoragePolicy` turns them on; the http store never connects to a
+link-local or metadata address (`storage/guard.rs`: checked on resolved
+addresses and every redirect).
 
 ### Two parse surfaces, and why `semcast::sql()` exists
 

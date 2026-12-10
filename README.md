@@ -751,8 +751,11 @@ them into memory. Paths resolve on the server, and may be `s3://`, `gs://`,
 Credentials come from the server's environment only: `AWS_*` (keys,
 `AWS_REGION`, `AWS_ENDPOINT` and `AWS_ALLOW_HTTP` for MinIO or R2,
 `AWS_SKIP_SIGNATURE` for a public bucket), `GOOGLE_*`, `AZURE_*`, or the
-cloud's instance metadata. `OPTIONS` carrying credentials are refused, since
-definitions are saved as written. `AWS_PROFILE` is not read.
+cloud's instance metadata with `--instance-metadata-credentials`. `OPTIONS`
+or a `LOCATION` carrying credentials are refused, since definitions are
+saved as written. `AWS_PROFILE` is not read. `http(s)://` needs
+`--allow-http-locations`: it lets any client make the server fetch any URL
+it reaches (link-local and instance-metadata addresses stay refused).
 
 ```sql
 SELECT * FROM 'data/meetings.parquet';

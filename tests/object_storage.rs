@@ -180,6 +180,21 @@ async fn credentials_in_sql_are_refused_and_never_saved() {
              LOCATION 'https://acct.blob.core.windows.net/c/t.csv?sv=1&sig=hunter2'",
             "carries a credential",
         ),
+        (
+            "CREATE EXTERNAL TABLE t STORED AS CSV \
+             LOCATION 'https://hunter2@example.com/t.csv'",
+            "carries a credential",
+        ),
+        (
+            "CREATE EXTERNAL TABLE t STORED AS CSV \
+             LOCATION 'https://b.s3.amazonaws.com/t.csv?x-amz-security-token=hunter2'",
+            "carries a credential",
+        ),
+        (
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION 's3://tickets/t.csv' \
+             OPTIONS ('AWS.Secret_Access_Key' 'hunter2')",
+            "looks like a credential",
+        ),
     ] {
         let error = run(&ctx, sql).await.unwrap_err().to_string();
         assert!(error.contains(says), "{sql}: {error}");
@@ -231,4 +246,22 @@ async fn a_store_error_is_reported_not_swallowed() {
         .unwrap_err()
         .to_string();
     assert!(message.contains("not found"), "{message}");
+}
+
+/// `COPY` is never saved, and DataFusion has no namespace for store
+/// options: a credential in its `OPTIONS` fails before any store sees it.
+#[tokio::test]
+async fn copy_options_cannot_carry_store_credentials() {
+    let buckets = Buckets::default();
+    let ctx = buckets.session(None);
+    let error = run(
+        &ctx,
+        "COPY (SELECT 1 AS x) TO 's3://tickets/x.csv' STORED AS CSV \
+         OPTIONS ('aws.secret_access_key' 'hunter2')",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(!error.contains("hunter2"), "{error}");
+    assert_eq!(buckets.opened("s3://tickets"), 0, "{error}");
 }

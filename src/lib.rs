@@ -637,8 +637,9 @@ pub fn semcast_context_with_cache(
 /// index root outside the temp dir and `information_schema` for `SHOW`.
 ///
 /// Contexts can query files by path (`SELECT * FROM 'data.parquet'`), so any
-/// SQL client can read any local file the process can, and any bucket or
-/// URL its environment reaches ([`storage`]).
+/// SQL client can read any local file the process can, and any bucket its
+/// environment reaches ([`storage`]; URLs only under
+/// [`Self::with_storage_policy`]).
 pub struct SemcastContextBuilder {
     model: Arc<dyn ModelProvider>,
     fallbacks: Vec<Arc<dyn ModelProvider>>,
@@ -654,6 +655,7 @@ pub struct SemcastContextBuilder {
     max_join_pairs: usize,
     agg_char_budget: Option<usize>,
     object_stores: Option<Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>>,
+    storage_policy: storage::StoragePolicy,
 }
 
 impl SemcastContextBuilder {
@@ -673,6 +675,7 @@ impl SemcastContextBuilder {
             max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
             agg_char_budget: None,
             object_stores: None,
+            storage_policy: storage::StoragePolicy::default(),
         }
     }
 
@@ -798,6 +801,15 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// What SQL may reach through the default registry: `http(s)://`
+    /// locations and instance-metadata credentials are off unless `policy`
+    /// turns them on ([`storage::StoragePolicy`]). Ignored with
+    /// [`Self::with_object_store_registry`].
+    pub fn with_storage_policy(mut self, policy: storage::StoragePolicy) -> Self {
+        self.storage_policy = policy;
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -854,9 +866,10 @@ impl SemcastContextBuilder {
             .with_information_schema(self.information_schema);
         // Remote locations resolve lazily, per bucket: in place before the
         // catalog replays, which may name them.
+        let policy = self.storage_policy;
         let object_stores = self
             .object_stores
-            .unwrap_or_else(|| Arc::new(storage::EnvObjectStores::default()));
+            .unwrap_or_else(|| Arc::new(storage::EnvObjectStores::new(policy)));
         let mut runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_object_store_registry(object_stores);
         if let Some(bytes) = self.memory_limit {
