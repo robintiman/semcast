@@ -70,7 +70,11 @@ optimizer rules, the marker UDFs, and `SemcastQueryPlanner`, and wraps the
 session model (and any separate embedder) in a `model::Scheduler` — one cap on
 requests in flight for the session model, fallbacks included, and one for a
 separate embedder, with identical in-flight requests merged. `enable_url_table()`
-must stay the last call — it consumes and rebuilds the context.
+must stay the last call — it consumes and rebuilds the context. Remote
+locations (`s3://`, `gs://`, Azure, `http(s)://`) resolve through
+`storage::EnvObjectStores`, installed on the runtime env there: one store per
+bucket, built from the environment on first use (`cloud` cargo feature,
+default on). Credentials never come from SQL (`storage::refuse_credentials`).
 
 ### Two parse surfaces, and why `semcast::sql()` exists
 

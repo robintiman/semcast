@@ -33,6 +33,7 @@ pub mod semantic_view;
 pub mod semir;
 pub mod server;
 pub mod sql;
+pub mod storage;
 pub mod telemetry;
 pub mod types;
 
@@ -230,7 +231,10 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     // `GROUP BY MEANING OF t AS topic` names a column the optimizer has not
     // created yet; bind it before the planner tries to resolve it.
     sql::cluster::bind_meaning_labels(&mut statement);
-    let mut plan = ctx.state().statement_to_plan(statement).await?;
+    let mut plan = match ctx.state().statement_to_plan(statement).await {
+        Ok(plan) => plan,
+        Err(error) => return Err(storage::explain_missing_url(ctx, error).await.into()),
+    };
     reject_handwritten_recall(&plan)?;
     match (clauses.recall, clauses.confidence) {
         // A view's plan runs inside whatever statement reads it, and the
@@ -633,7 +637,8 @@ pub fn semcast_context_with_cache(
 /// index root outside the temp dir and `information_schema` for `SHOW`.
 ///
 /// Contexts can query files by path (`SELECT * FROM 'data.parquet'`), so any
-/// SQL client can read any local file the process can.
+/// SQL client can read any local file the process can, and any bucket or
+/// URL its environment reaches ([`storage`]).
 pub struct SemcastContextBuilder {
     model: Arc<dyn ModelProvider>,
     fallbacks: Vec<Arc<dyn ModelProvider>>,
@@ -648,6 +653,7 @@ pub struct SemcastContextBuilder {
     max_error_ratio: f64,
     max_join_pairs: usize,
     agg_char_budget: Option<usize>,
+    object_stores: Option<Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>>,
 }
 
 impl SemcastContextBuilder {
@@ -666,6 +672,7 @@ impl SemcastContextBuilder {
             max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
             max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
             agg_char_budget: None,
+            object_stores: None,
         }
     }
 
@@ -780,6 +787,17 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// Resolve `s3://`, `gs://`, `http://`... locations through `registry`
+    /// instead of [`storage::EnvObjectStores`], which builds each bucket's
+    /// store from the environment.
+    pub fn with_object_store_registry(
+        mut self,
+        registry: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>,
+    ) -> Self {
+        self.object_stores = Some(registry);
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -834,17 +852,23 @@ impl SemcastContextBuilder {
         let config = SessionConfig::new()
             .with_extension(Arc::clone(&runtime))
             .with_information_schema(self.information_schema);
-        let mut state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(config);
+        // Remote locations resolve lazily, per bucket: in place before the
+        // catalog replays, which may name them.
+        let object_stores = self
+            .object_stores
+            .unwrap_or_else(|| Arc::new(storage::EnvObjectStores::default()));
+        let mut runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_object_store_registry(object_stores);
         if let Some(bytes) = self.memory_limit {
-            let runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                .with_memory_limit(bytes, 1.0)
-                .build_arc()
-                .expect("a memory-limited runtime env always builds");
-            state = state.with_runtime_env(runtime_env);
+            runtime_env = runtime_env.with_memory_limit(bytes, 1.0);
         }
-        let state = state
+        let runtime_env = runtime_env
+            .build_arc()
+            .expect("a runtime env with no disk manager config always builds");
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(config)
+            .with_runtime_env(runtime_env)
             .with_analyzer_rule(Arc::new(semantic_column::SemanticColumnsRule))
             .with_optimizer_rule(Arc::new(MeansRewriteRule::new(Arc::clone(&runtime))))
             .with_optimizer_rule(Arc::new(
