@@ -209,8 +209,9 @@ async fn an_index_on_one_side_supplies_the_vectors() {
     semcast::create_semantic_index(&ctx, "vendors", "vname", Default::default())
         .await
         .unwrap();
-    let sql = "SELECT c.id, v.vid FROM companies c JOIN vendors v \
-               ON c.name MEANS v.vname AT MOST 1";
+    // Unaliased: the index registry knows tables by name.
+    let sql = "SELECT companies.id, vendors.vid FROM companies JOIN vendors \
+               ON companies.name MEANS vendors.vname AT MOST 1";
     let counts = funnel(&ctx, sql).await;
     assert_eq!(model.completion_calls(), 3);
     assert_eq!(counts.join_pairs_blocked, 6);
@@ -335,4 +336,148 @@ async fn misplaced_join_clauses_are_refused() {
     )
     .await;
     assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}
+
+/// Companies and suppliers keyed by org: each company's vendors in its own
+/// org have other names, while suppliers in other orgs carry the company's
+/// exact name, the nearest text there is.
+async fn keyed(model: Arc<MockModel>, max_join_pairs: usize) -> SessionContext {
+    let ctx = SemcastContextBuilder::new(model as _)
+        .with_max_join_pairs(max_join_pairs)
+        .build();
+    for sql in [
+        "CREATE TABLE corp AS SELECT * FROM (VALUES \
+         (1, 'o1', 'Acme Inc'), (2, 'o2', 'Globex'), (3, NULL, 'Initech')) AS t(id, org, name)",
+        "CREATE TABLE supplier AS SELECT * FROM (VALUES \
+         (10, 'o1', 'Acme Inc.'), (11, 'o1', 'Zzzzzzzzzzzzzzzz'), \
+         (20, 'o2', 'Globex Co'), \
+         (30, 'o3', 'Acme Inc'), (31, 'o4', 'Acme Inc'), (32, 'o5', 'Globex'), \
+         (33, 'o6', 'Globex'), (34, NULL, 'Initech')) AS t(vid, org, vname)",
+    ] {
+        ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    ctx
+}
+
+#[tokio::test]
+async fn equality_keys_partition_candidates_before_top_k() {
+    let model = Arc::new(MockModel::answering_yes_to([
+        pair_input("Acme Inc", "Acme Inc."),
+        pair_input("Globex", "Globex Co"),
+        // Identical names in other orgs would match too, if ever asked.
+        pair_input("Acme Inc", "Acme Inc"),
+        pair_input("Globex", "Globex"),
+        pair_input("Initech", "Initech"),
+    ]));
+    let ctx = keyed(Arc::clone(&model), 10_000).await;
+    // A global top-1 picks each company's identical name in another org,
+    // which the key then drops: no row. Within key groups, top-1 finds the
+    // key-matched supplier.
+    let sql = "SELECT c.id, s.vid FROM corp c JOIN supplier s \
+               ON c.org = s.org AND c.name MEANS s.vname AT MOST 1";
+    let counts = funnel(&ctx, sql).await;
+    assert_eq!(
+        model.completion_calls(),
+        2,
+        "one candidate per keyed company; the NULL key asks nothing"
+    );
+    assert_eq!(counts.join_pairs_considered, 2);
+    assert_eq!(pairs(&ctx, sql).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(model.completion_calls(), 2, "the repeat is stored");
+}
+
+#[tokio::test]
+async fn the_guard_counts_pairs_within_key_groups() {
+    // 3 × 7 distinct text pairs overall, 3 within groups: under a guard of
+    // 3 every within-group pair is asked, no embedder needed.
+    let model = Arc::new(
+        MockModel::answering_yes_to([
+            pair_input("Acme Inc", "Acme Inc."),
+            pair_input("Globex", "Globex Co"),
+        ])
+        .without_embeddings(),
+    );
+    let ctx = keyed(Arc::clone(&model), 3).await;
+    let sql = "SELECT c.id, s.vid FROM corp c JOIN supplier s \
+               ON c.name MEANS s.vname AND s.org = c.org";
+    let counts = funnel(&ctx, sql).await;
+    assert_eq!(model.completion_calls(), 3, "o1: 1 × 2, o2: 1 × 1");
+    assert_eq!(counts.join_pairs_considered, 3);
+    assert_eq!(pairs(&ctx, sql).await, vec![(1, 10), (2, 20)]);
+    // Over it, each group still fits the default top-k: asked in full,
+    // with no embedder.
+    let ctx = keyed(Arc::clone(&model), 2).await;
+    assert_eq!(pairs(&ctx, sql).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(model.completion_calls(), 6);
+    // Ranking within a group needs vectors: refused, by name.
+    let message = error(
+        &ctx,
+        "SELECT c.id, s.vid FROM corp c JOIN supplier s \
+         ON c.name MEANS s.vname AT MOST 1 AND s.org = c.org",
+    )
+    .await;
+    assert!(message.contains("no embedder"), "{message}");
+}
+
+#[tokio::test]
+async fn a_key_in_the_where_of_a_cross_join_partitions_too() {
+    let model = Arc::new(MockModel::answering_yes_to([pair_input(
+        "Acme Inc",
+        "Acme Inc.",
+    )]));
+    let ctx = keyed(Arc::clone(&model), 10_000).await;
+    // The MEANS reads the sides reversed: the keys follow, and the other
+    // condition stays a condition.
+    let sql = "SELECT c.id, s.vid FROM supplier s, corp c \
+               WHERE s.org = c.org AND c.name MEANS s.vname AT MOST 1 AND s.vid < 20";
+    assert_eq!(pairs(&ctx, sql).await, vec![(1, 10)]);
+    assert_eq!(model.completion_calls(), 1);
+}
+
+#[tokio::test]
+async fn texts_without_a_vector_are_bounded_by_the_guard() {
+    // An index over vendors; the companies' embedding fails, so they have
+    // no vector and would each be paired with every vendor.
+    let model = Arc::new(mock().failing_embeds_on(["Initech"]));
+    let ctx = context(Arc::clone(&model), 4).await;
+    more_vendors(&ctx).await;
+    semcast::create_semantic_index(&ctx, "vendors", "vname", Default::default())
+        .await
+        .unwrap();
+    // Unaliased: the index registry knows tables by name.
+    let sql = "SELECT companies.id, vendors.vid FROM companies JOIN vendors \
+               ON companies.name MEANS vendors.vname AT MOST 1";
+    let message = error(&ctx, sql).await;
+    assert!(message.contains("no vector"), "{message}");
+    assert!(message.contains("max_join_pairs"), "{message}");
+    assert_eq!(model.completion_calls(), 0);
+    // Within the guard they degrade to every pair, never dropped.
+    let ctx = context(Arc::clone(&model), 10_000).await;
+    more_vendors(&ctx).await;
+    semcast::create_semantic_index(&ctx, "vendors", "vname", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(pairs(&ctx, sql).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(
+        model.completion_calls(),
+        21,
+        "3 unvectored companies × 7 vendors"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_texts_are_asked_once_and_joined_per_row() {
+    let model = Arc::new(mock());
+    let ctx = context(Arc::clone(&model), 10_000).await;
+    ctx.sql("INSERT INTO companies VALUES (5, 'Acme Inc'), (6, 'Acme Inc')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        pairs(&ctx, JOIN).await,
+        vec![(1, 10), (2, 20), (5, 10), (6, 10)]
+    );
+    assert_eq!(model.completion_calls(), 9, "3 distinct × 3, not 5 × 3");
 }

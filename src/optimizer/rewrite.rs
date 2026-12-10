@@ -343,10 +343,11 @@ impl MeansRewriteRule {
     }
 
     /// An inner join on `a.x MEANS b.y`: a [`SemJoinNode`] whose left input
-    /// is the side the `MEANS` left-hand side reads (the pair is ordered),
-    /// with the join's other conditions, equality keys included, as its
-    /// residual. A projection restores the join's column order when the
-    /// `MEANS` read the sides the other way round.
+    /// is the side the `MEANS` left-hand side reads (the pair is ordered).
+    /// The join's equality keys (its `on`, and any `l = r` in its filter
+    /// comparing one side with the other) partition candidates; its other
+    /// conditions are the residual. A projection restores the join's column
+    /// order when the `MEANS` read the sides the other way round.
     fn rewrite_semantic_join(&self, join: Join, mut pairs: Vec<Pair>) -> Result<LogicalPlan> {
         if pairs.len() > 1 {
             return plan_err!(
@@ -355,27 +356,41 @@ impl MeansRewriteRule {
             );
         }
         let pair = pairs.pop().expect("one pair");
-        let mut residual: Vec<Expr> = join
-            .on
-            .iter()
-            .map(|(l, r)| {
-                let op = match join.null_equality {
-                    datafusion::common::NullEquality::NullEqualsNothing => Operator::Eq,
-                    datafusion::common::NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
-                };
-                Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-                    Box::new(l.clone()),
-                    op,
-                    Box::new(r.clone()),
-                ))
-            })
-            .collect();
-        residual.extend(
-            join.filter
-                .clone()
-                .map(split_conjunction_owned)
-                .unwrap_or_default(),
-        );
+        let nulls_equal = join.null_equality == datafusion::common::NullEquality::NullEqualsNull;
+        let mut on: Vec<(Expr, Expr)> = join.on.clone();
+        let mut residual: Vec<Expr> = Vec::new();
+        for conjunct in join
+            .filter
+            .clone()
+            .map(split_conjunction_owned)
+            .unwrap_or_default()
+        {
+            // A filter's `=` rejects NULLs: a key only where the join's keys
+            // do too.
+            if !nulls_equal
+                && let Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr {
+                    left,
+                    op: Operator::Eq,
+                    right,
+                }) = &conjunct
+            {
+                match (side_of(left, &join), side_of(right, &join)) {
+                    (Some(true), Some(false)) => {
+                        on.push((left.as_ref().clone(), right.as_ref().clone()));
+                        continue;
+                    }
+                    (Some(false), Some(true)) => {
+                        on.push((right.as_ref().clone(), left.as_ref().clone()));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            residual.push(conjunct);
+        }
+        if !pair.lhs_on_left {
+            on = on.into_iter().map(|(l, r)| (r, l)).collect();
+        }
         let (first, second) = if pair.lhs_on_left {
             (join.left.clone(), join.right.clone())
         } else {
@@ -388,6 +403,8 @@ impl MeansRewriteRule {
             pair.rhs,
             pair.instruction.as_deref(),
             pair.at_most,
+            on,
+            nulls_equal,
             conjunction(residual),
         )?;
         let plan = LogicalPlan::Extension(Extension {
@@ -842,19 +859,7 @@ fn pair_condition(conjunct: &Expr, join: &Join) -> Result<Option<Pair>> {
     if !is_match && is_string_literal(&call.args[1]) {
         return Ok(None);
     }
-    let side = |expr: &Expr| -> Option<bool> {
-        let columns = expr.column_refs();
-        if columns.is_empty() {
-            return None;
-        }
-        if columns.iter().all(|c| join.left.schema().has_column(c)) {
-            Some(true)
-        } else if columns.iter().all(|c| join.right.schema().has_column(c)) {
-            Some(false)
-        } else {
-            None
-        }
-    };
+    let side = |expr: &Expr| side_of(expr, join);
     let (lhs, rhs) = (&call.args[0], &call.args[1]);
     let lhs_on_left = match (side(lhs), side(rhs)) {
         (Some(l), Some(r)) if l != r => l,
@@ -911,6 +916,22 @@ fn pair_condition(conjunct: &Expr, join: &Join) -> Result<Option<Pair>> {
         instruction,
         at_most,
     }))
+}
+
+/// Which of `join`'s inputs `expr` reads: `Some(true)` the left, `Some(false)`
+/// the right, `None` both, or neither (no columns).
+fn side_of(expr: &Expr, join: &Join) -> Option<bool> {
+    let columns = expr.column_refs();
+    if columns.is_empty() {
+        return None;
+    }
+    if columns.iter().all(|c| join.left.schema().has_column(c)) {
+        Some(true)
+    } else if columns.iter().all(|c| join.right.schema().has_column(c)) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn is_string_literal(expr: &Expr) -> bool {

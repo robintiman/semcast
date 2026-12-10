@@ -338,6 +338,16 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 .as_ref()
                 .map(|residual| planner.create_physical_expr(residual, &join.schema, session_state))
                 .transpose()?;
+            let on = join
+                .on
+                .iter()
+                .map(|(l, r)| {
+                    Ok((
+                        planner.create_physical_expr(l, left, session_state)?,
+                        planner.create_physical_expr(r, right, session_state)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let runtime = session_state
                 .config()
                 .get_extension::<SemcastRuntime>()
@@ -366,6 +376,8 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 Arc::clone(&physical_inputs[1]),
                 left_text,
                 right_text,
+                on,
+                join.nulls_equal,
                 residual,
                 join.instruction.clone(),
                 join.at_most,

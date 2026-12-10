@@ -7,8 +7,9 @@
 //! clause named them in (the rewrite restores that order above the node).
 //! Which pairs are asked is a physical decision (`SemJoinExec`): every pair
 //! when the cross product fits `max_join_pairs`, otherwise each left row's
-//! nearest right rows by embedding. The other `ON` conditions (`residual`)
-//! drop candidate pairs before any call.
+//! nearest right rows by embedding. Equality keys (`on`) partition both
+//! inputs first, so candidates are only ever chosen within a key group; the
+//! other `ON` conditions (`residual`) drop candidate pairs before any call.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -39,8 +40,13 @@ pub struct SemJoinNode {
     /// `AT MOST k`: compare each left row with its `k` nearest right rows.
     /// `None`: every pair when it fits the guard, else a default `k`.
     pub at_most: Option<usize>,
-    /// The join's other conditions (equality keys included), over the
-    /// output schema; they drop candidate pairs before any call.
+    /// Equality keys, `(over left, over right)`: candidates are chosen
+    /// within each key group, never across.
+    pub on: Vec<(Expr, Expr)>,
+    /// Whether a NULL key equals a NULL key (`IS NOT DISTINCT FROM`).
+    pub nulls_equal: bool,
+    /// The join's other conditions, over the output schema; they drop
+    /// candidate pairs before any call.
     pub residual: Option<Expr>,
     pub schema: DFSchemaRef,
 }
@@ -53,6 +59,8 @@ impl SemJoinNode {
         right_text: Expr,
         instruction: Option<&str>,
         at_most: Option<usize>,
+        on: Vec<(Expr, Expr)>,
+        nulls_equal: bool,
         residual: Option<Expr>,
     ) -> Result<Self> {
         let schema = Arc::new(build_join_schema(
@@ -69,11 +77,14 @@ impl SemJoinNode {
                 instruction.unwrap_or(DEFAULT_MATCH_INSTRUCTION),
             ),
             at_most,
+            on,
+            nulls_equal,
             residual,
             schema,
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn key(
         &self,
     ) -> (
@@ -83,6 +94,8 @@ impl SemJoinNode {
         &Expr,
         &String,
         Option<usize>,
+        &Vec<(Expr, Expr)>,
+        bool,
         &Option<Expr>,
     ) {
         (
@@ -92,6 +105,8 @@ impl SemJoinNode {
             &self.right_text,
             &self.instruction,
             self.at_most,
+            &self.on,
+            self.nulls_equal,
             &self.residual,
         )
     }
@@ -132,6 +147,8 @@ impl UserDefinedLogicalNodeCore for SemJoinNode {
 
     fn expressions(&self) -> Vec<Expr> {
         let mut exprs = vec![self.left_text.clone(), self.right_text.clone()];
+        exprs.extend(self.on.iter().map(|(l, _)| l.clone()));
+        exprs.extend(self.on.iter().map(|(_, r)| r.clone()));
         exprs.extend(self.residual.clone());
         exprs
     }
@@ -145,6 +162,10 @@ impl UserDefinedLogicalNodeCore for SemJoinNode {
         if let Some(k) = self.at_most {
             write!(f, " AT MOST {k}")?;
         }
+        if !self.on.is_empty() {
+            let keys: Vec<String> = self.on.iter().map(|(l, r)| format!("({l}, {r})")).collect();
+            write!(f, ", on=[{}]", keys.join(", "))?;
+        }
         if let Some(residual) = &self.residual {
             write!(f, ", filter={residual}")?;
         }
@@ -152,7 +173,7 @@ impl UserDefinedLogicalNodeCore for SemJoinNode {
     }
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
-        let want = 2 + usize::from(self.residual.is_some());
+        let want = 2 + 2 * self.on.len() + usize::from(self.residual.is_some());
         if exprs.len() != want || inputs.len() != 2 {
             return internal_err!(
                 "SemJoin expects {want} expressions and 2 inputs, got {} and {}",
@@ -168,13 +189,19 @@ impl UserDefinedLogicalNodeCore for SemJoinNode {
             right.schema(),
             &JoinType::Inner,
         )?);
+        let left_text = exprs.next().unwrap();
+        let right_text = exprs.next().unwrap();
+        let left_keys: Vec<Expr> = exprs.by_ref().take(self.on.len()).collect();
+        let right_keys: Vec<Expr> = exprs.by_ref().take(self.on.len()).collect();
         Ok(Self {
             left,
             right,
-            left_text: exprs.next().unwrap(),
-            right_text: exprs.next().unwrap(),
+            left_text,
+            right_text,
             instruction: self.instruction.clone(),
             at_most: self.at_most,
+            on: left_keys.into_iter().zip(right_keys).collect(),
+            nulls_equal: self.nulls_equal,
             residual: exprs.next(),
             schema,
         })
