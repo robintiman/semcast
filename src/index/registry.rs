@@ -48,6 +48,9 @@ pub struct SemcastRuntime {
     /// A semantic join asks every pair up to this many distinct text pairs,
     /// and blocks by embedding beyond it.
     max_join_pairs: std::sync::atomic::AtomicUsize,
+    /// Characters of member text one `sem_agg` call reads; bigger groups
+    /// are map-reduced.
+    agg_char_budget: usize,
 }
 
 impl SemcastRuntime {
@@ -65,6 +68,7 @@ impl SemcastRuntime {
             max_join_pairs: std::sync::atomic::AtomicUsize::new(
                 crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
             ),
+            agg_char_budget: crate::physical::aggregate::DEFAULT_AGG_CHAR_BUDGET,
         }
     }
 
@@ -140,6 +144,17 @@ impl SemcastRuntime {
     /// The session's verdict store.
     pub fn cache(&self) -> &Arc<dyn crate::cache::SemanticCache> {
         &self.cache
+    }
+
+    /// Read at most `chars` of member text per `sem_agg` call.
+    pub fn with_agg_char_budget(mut self, chars: usize) -> Self {
+        self.agg_char_budget = chars;
+        self
+    }
+
+    /// Characters of member text one `sem_agg` call reads.
+    pub fn agg_char_budget(&self) -> usize {
+        self.agg_char_budget
     }
 
     /// Save definitions to `catalog` as they are made.

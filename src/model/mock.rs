@@ -11,6 +11,7 @@ use super::{Completion, CompletionRequest, Embedding, ModelId, ModelProvider};
 use crate::Result;
 
 type JsonResponder = Box<dyn Fn(&CompletionRequest) -> Value + Send + Sync>;
+type TextResponder = Box<dyn Fn(&CompletionRequest) -> String + Send + Sync>;
 
 /// Answers "yes" to a completion iff the input contains one of the configured
 /// substrings; embeds by byte histogram. Deterministic and free. For typed
@@ -22,6 +23,9 @@ pub struct MockModel {
     /// Serves typed-extraction requests: input+schema → the JSON object the
     /// "model" returns. `None` falls back to the yes/no path.
     json: Option<JsonResponder>,
+    /// Serves schemaless requests instead of the yes/no path; see
+    /// [`MockModel::answering_text_with`].
+    text: Option<TextResponder>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<String>>,
     schemas: Mutex<Vec<Option<Value>>>,
@@ -82,6 +86,18 @@ impl MockModel {
     {
         Self {
             json: Some(Box::new(f)),
+            ..Default::default()
+        }
+    }
+
+    /// A mock that answers every schemaless request with `f(request)` — free
+    /// text, as `sem_agg` asks for.
+    pub fn answering_text_with<F>(f: F) -> Self
+    where
+        F: Fn(&CompletionRequest) -> String + Send + Sync + 'static,
+    {
+        Self {
+            text: Some(Box::new(f)),
             ..Default::default()
         }
     }
@@ -254,6 +270,9 @@ impl ModelProvider for MockModel {
                 let matched = || self.truthy.iter().any(|n| req.input.contains(n.as_str()));
                 let text = match (&self.json, &req.schema) {
                     (Some(responder), Some(_)) => responder(&req).to_string(),
+                    (_, None) if self.text.is_some() => {
+                        (self.text.as_ref().expect("checked"))(&req)
+                    }
                     // A fused classify asks for one boolean per condition. The
                     // needles say whether *this document* is truthy, so every
                     // condition gets that same answer — the same verdict the

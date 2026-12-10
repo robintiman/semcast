@@ -610,6 +610,7 @@ pub struct SemcastContextBuilder {
     max_in_flight: usize,
     max_error_ratio: f64,
     max_join_pairs: usize,
+    agg_char_budget: Option<usize>,
 }
 
 impl SemcastContextBuilder {
@@ -627,6 +628,7 @@ impl SemcastContextBuilder {
             max_in_flight: crate::model::DEFAULT_MAX_IN_FLIGHT,
             max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
             max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
+            agg_char_budget: None,
         }
     }
 
@@ -731,6 +733,16 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// Read at most `chars` of member text per `sem_agg` call; a bigger
+    /// group is map-reduced (default
+    /// [`DEFAULT_AGG_CHAR_BUDGET`](physical::aggregate::DEFAULT_AGG_CHAR_BUDGET);
+    /// [`agg_char_budget_for_context`](physical::aggregate::agg_char_budget_for_context)
+    /// derives one from a model's context length).
+    pub fn with_agg_char_budget(mut self, chars: usize) -> Self {
+        self.agg_char_budget = Some(chars);
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -774,6 +786,9 @@ impl SemcastContextBuilder {
             runtime = runtime.with_catalog(catalog);
         }
         runtime.set_max_join_pairs(self.max_join_pairs);
+        if let Some(chars) = self.agg_char_budget {
+            runtime = runtime.with_agg_char_budget(chars);
+        }
         // One runtime, two holders: the session config (where the physical
         // planner and the public API find it) and the means rewrite rule,
         // which needs the index map at plan time and has no route to a
@@ -799,6 +814,9 @@ impl SemcastContextBuilder {
                 crate::optimizer::extract::ExtractRewriteRule::new(Arc::clone(&types)),
             ))
             .with_optimizer_rule(Arc::new(RelevanceRewriteRule))
+            .with_optimizer_rule(Arc::new(
+                crate::optimizer::aggregate::SemAggregateRewriteRule,
+            ))
             .with_optimizer_rule(Arc::new(ClusterRewriteRule))
             .with_optimizer_rule(Arc::new(DistinctRewriteRule))
             // Last: it reads where every MEANS filter ended up.
@@ -818,6 +836,7 @@ impl SemcastContextBuilder {
         ctx.register_udf(sql::rank_udf::relevance_udf());
         ctx.register_udf(sql::cluster_udf::meaning_of_udf());
         ctx.register_udf(sql::distinct_udf::semantic_key_udf());
+        ctx.register_udaf(sql::agg_udf::sem_agg_udaf());
         // Marker UDFs for typed extraction, sharing the runtime's registry so
         // they resolve type fields at plan time.
         for udf in sql::extract_udf::extract_udfs(types) {

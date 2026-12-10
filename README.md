@@ -566,6 +566,28 @@ label rather than disappearing. Use `ONEOF` on a
 [semantic type](#create-semantic-type) instead when you already know the
 categories — it's one call per row.
 
+#### `sem_agg()`
+
+```sql
+sem_agg(<text>, '<instruction>')   -- an aggregate, Utf8
+```
+
+One model call per group reads its texts and follows the instruction. Works
+with any `GROUP BY` (including `MEANING OF`), beside `COUNT`/`SUM`, or with
+none (whole table, one row).
+
+```sql
+SELECT product, count(*), sem_agg(complaint, 'the top complaint')
+FROM tickets GROUP BY product;
+```
+
+Answers are stored by the group's set of texts: rerunning is free, row order
+doesn't matter, a new row re-asks only its group. NULL texts are skipped; a
+group without text, or whose call fails, is NULL. A group over the character
+budget (`--agg-char-budget`; from `--ollama-num-ctx` with Ollama, else
+48000) is map-reduced: stored partial answers per part, then one call
+combining them, so appending to a big group re-asks one part.
+
 #### `SEMANTIC DISTINCT ON`
 
 ```sql
@@ -830,6 +852,8 @@ SELECT * FROM job_result('job_1753711331000_0000');
       auto-`k` by silhouette sweep
 - [x] Semantic dedupe — `SEMANTIC DISTINCT ON … WITH SIMILARITY`, no model
       calls at all
+- [x] Semantic aggregate — `sem_agg(text, 'instruction')`, one call per group,
+      map-reduce over big groups
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result

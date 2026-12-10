@@ -113,6 +113,12 @@ pub struct FunnelCounts {
     pub rank_model_calls: usize,
     pub rank_cache_hits: usize,
     pub rank_rows_failed: usize,
+    pub has_agg: bool,
+    pub agg_groups: usize,
+    pub agg_model_calls: usize,
+    pub agg_partials: usize,
+    pub agg_cache_hits: usize,
+    pub agg_groups_failed: usize,
     pub has_join: bool,
     /// Distinct text pairs decided, by the store or a call.
     pub join_pairs_considered: usize,
@@ -164,6 +170,7 @@ impl FunnelCounts {
             || self.has_cluster
             || self.has_distinct
             || self.has_join
+            || self.has_agg
     }
 }
 
@@ -301,6 +308,16 @@ pub fn snapshot(plan: &Arc<dyn ExecutionPlan>) -> FunnelCounts {
                     counts.join_model_calls += sent_calls(&metrics, "model_calls");
                     counts.join_cache_hits += counter_total(&metrics, "cache_hits");
                     counts.join_pairs_failed += counter_total(&metrics, "pairs_failed");
+                }
+            }
+            "SemAggregateExec" => {
+                counts.has_agg = true;
+                if let Some(metrics) = metrics {
+                    counts.agg_groups += counter_total(&metrics, "groups");
+                    counts.agg_model_calls += sent_calls(&metrics, "model_calls");
+                    counts.agg_partials += counter_total(&metrics, "partials");
+                    counts.agg_cache_hits += counter_total(&metrics, "cache_hits");
+                    counts.agg_groups_failed += counter_total(&metrics, "groups_failed");
                 }
             }
             _ => unreachable!("semcast_nodes returns only semcast operators"),
@@ -539,6 +556,16 @@ pub fn render(counts: &FunnelCounts) -> String {
         }
         parts.push(format!("budget: {}", spent.join(", ")));
     }
+    if counts.has_agg {
+        parts.push(format!(
+            "agg: {} groups, {} model calls ({} partials), {} cache hits, {} groups failed",
+            counts.agg_groups,
+            counts.agg_model_calls,
+            counts.agg_partials,
+            counts.agg_cache_hits,
+            counts.agg_groups_failed,
+        ));
+    }
     parts.join("; ")
 }
 
@@ -561,6 +588,7 @@ fn collect(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>)
             | "SemClusterExec"
             | "SemDistinctExec"
             | "SemJoinExec"
+            | "SemAggregateExec"
     ) {
         out.push(Arc::clone(plan));
     }

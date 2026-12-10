@@ -6,9 +6,10 @@
 //! same `ASK`; `CAST(x AS T)` is `ASK(x, synth(T), T)`, asked per generation
 //! unit of `T` ([`typed_answer_key`]); `x RELEVANCE TO 'q'` is
 //! `ASK(x, 'q', SCORE)`, a 0–1 score; naming a `MEANING OF` group is an
-//! `ASK` of the group's members (`LABEL`); a semantic join's
-//! `a MEANS b [FOR 'p']` is `ASK((a, b), 'p', BOOL)`, asked of the ordered
-//! pair ([`pair_answer_key`]).
+//! `ASK` of the group's members (`LABEL`); `sem_agg(x, 'i')` is
+//! `ASK(group, 'i', TEXT)`, keyed by the group's members
+//! ([`aggregate_answer_key`]); a semantic join's `a MEANS b [FOR 'p']` is
+//! `ASK((a, b), 'p', BOOL)`, asked of the ordered pair ([`pair_answer_key`]).
 //!
 //! An [`Ask`] has two identities, and keeping them apart is the point:
 //!
@@ -46,6 +47,9 @@ pub enum AskType {
     /// A short name for a group of documents — `MEANING OF`. Asked of the
     /// group, not one text ([`answer_key_of_digest`]).
     Label,
+    /// Free text about a group of documents — `sem_agg`. Asked of the group
+    /// ([`aggregate_answer_key`]).
+    Text,
 }
 
 impl AskType {
@@ -60,6 +64,7 @@ impl AskType {
             AskType::Typed => "typed",
             AskType::Score => "relevance",
             AskType::Label => "label",
+            AskType::Text => "text",
         }
     }
 }
@@ -225,6 +230,46 @@ pub fn pair_answer_key(
     )
 }
 
+/// The digest naming one text as an `ASK` input: what [`answer_key`] keys
+/// it by, and a member of a group in [`members_digest`].
+pub fn input_digest(input: &str) -> u128 {
+    stable_digest(&[input.as_bytes()])
+}
+
+/// The digest naming a group by its members' digests ([`input_digest`]),
+/// sorted first, so the order rows arrive in never matters. Duplicates
+/// count: a group holding a text twice is not the group holding it once.
+pub fn members_digest(members: &[u128]) -> u128 {
+    let mut sorted = members.to_vec();
+    sorted.sort_unstable();
+    let bytes: Vec<[u8; 16]> = sorted.iter().map(|digest| digest.to_le_bytes()).collect();
+    let parts: Vec<&[u8]> = bytes.iter().map(|b| b.as_slice()).collect();
+    stable_digest(&parts)
+}
+
+/// The store key of a `sem_agg` answer, `ASK(group, instruction, TEXT)`: the
+/// group named by [`members_digest`]. A `partial` answer covers one packed
+/// part of a group too big for one call, keyed apart (field `text.partial`)
+/// so it is never mistaken for a whole group's answer. Durable, like every
+/// part of a key.
+pub fn aggregate_answer_key(
+    instruction: &str,
+    members: u128,
+    partial: bool,
+    model: &ModelId,
+    prompt_version: &str,
+) -> CacheKey {
+    let key = answer_key_of_digest(instruction, AskType::Text, members, model, prompt_version);
+    if partial {
+        CacheKey {
+            field: format!("{}.partial", key.field),
+            ..key
+        }
+    } else {
+        key
+    }
+}
+
 /// The instruction a typed `ASK` is keyed under: one generation unit of a
 /// semantic type, as `<type>@<unit hash in hex>`. The unit hash covers its
 /// fields' names, types and docs ([`crate::types::unit_hash`]), so editing
@@ -372,6 +417,27 @@ mod tests {
             pair_digest("ACME Corporation", "Acme Inc"),
             "the pair is ordered"
         );
+    }
+
+    /// A `sem_agg` key names the group by its members, in any order.
+    #[test]
+    fn aggregate_keys_match_golden_shape() {
+        let a = input_digest("late delivery");
+        let b = input_digest("broken lid");
+        assert_eq!(a, stable_digest(&[b"late delivery"]));
+        assert_eq!(members_digest(&[a, b]), members_digest(&[b, a]));
+        assert_ne!(members_digest(&[a, b]), members_digest(&[a, b, b]));
+        let members = members_digest(&[a, b]);
+        let expected = stable_digest(&[&a.min(b).to_le_bytes()[..], &a.max(b).to_le_bytes()[..]]);
+        assert_eq!(members, expected);
+        let key = aggregate_answer_key("top complaint", members, false, &model(), "agg-v1");
+        assert_eq!(key.type_version, "top complaint");
+        assert_eq!(key.field, "text");
+        assert_eq!(key.input_digest, members);
+        assert_eq!(key.prompt_version, "agg-v1");
+        let partial = aggregate_answer_key("top complaint", members, true, &model(), "agg-v1");
+        assert_eq!(partial.field, "text.partial");
+        assert_eq!(partial.input_digest, members);
     }
 
     const GOLDEN_QUESTION: u128 = 25513797799744841332576056727838765421;
