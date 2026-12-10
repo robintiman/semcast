@@ -366,6 +366,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-pg"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbc346d8b524fa8634d42bfff3d789ca9aab58f9ad8f377e08ff04ca447dd054"
+dependencies = [
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "pg_interval",
+ "pgwire",
+ "postgres-types",
+ "rust_decimal",
+]
+
+[[package]]
 name = "arrow-row"
 version = "58.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1492,6 +1509,21 @@ dependencies = [
  "recursive",
  "regex",
  "regex-syntax",
+]
+
+[[package]]
+name = "datafusion-pg-catalog"
+version = "0.18.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2896323a1a10b6ca6c69f6ddfab3e6d9a400ded1a6134d8d1e74bd6178beaa3"
+dependencies = [
+ "arrow-pg",
+ "async-trait",
+ "datafusion",
+ "futures",
+ "log",
+ "postgres-types",
+ "tokio",
 ]
 
 [[package]]
@@ -3777,8 +3809,10 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "chrono",
  "clap",
  "datafusion",
+ "datafusion-pg-catalog",
  "futures",
  "linfa",
  "linfa-logistic",
@@ -3786,6 +3820,7 @@ dependencies = [
  "pgwire",
  "reqwest",
  "rusqlite",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
