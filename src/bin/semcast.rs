@@ -108,6 +108,13 @@ struct ServeArgs {
     /// are sent once.
     #[arg(long, default_value_t = semcast::model::DEFAULT_MAX_IN_FLIGHT)]
     max_in_flight: usize,
+    /// Fail a statement once more than this share of the rows one operator
+    /// asked the model about fail (judged after 10 rows), instead of dropping
+    /// them: a provider outage errors rather than returning nothing. 1 never
+    /// fails; a statement may set its own with WITH MAX_ERROR_RATIO.
+    #[arg(long, default_value_t = semcast::physical::errors::DEFAULT_MAX_ERROR_RATIO,
+          value_parser = parse_ratio)]
+    max_error_ratio: f64,
     /// Where batch job state and results are stored; temp dir if unset.
     /// Jobs submitted with `SUBMIT` survive the connection that started
     /// them, and finished jobs stay queryable across restarts.
@@ -214,7 +221,8 @@ async fn main() -> std::io::Result<()> {
 
     let mut builder = SemcastContextBuilder::new(model)
         .with_information_schema(true)
-        .with_max_in_flight(args.max_in_flight);
+        .with_max_in_flight(args.max_in_flight)
+        .with_max_error_ratio(args.max_error_ratio);
     match args.embed_provider {
         EmbedProvider::Voyage => {
             let voyage = VoyageProvider::from_env()
@@ -331,6 +339,16 @@ async fn main() -> std::io::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// A share in `[0, 1]`.
+fn parse_ratio(text: &str) -> Result<f64, String> {
+    let ratio: f64 = text.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&ratio) {
+        Ok(ratio)
+    } else {
+        Err(format!("must be in [0, 1], got {ratio}"))
     }
 }
 

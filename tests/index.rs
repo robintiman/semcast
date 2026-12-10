@@ -828,7 +828,10 @@ async fn calibrated_scan_metrics(
 ) -> datafusion::physical_plan::metrics::MetricsSet {
     let plan = semcast::sql(
         ctx,
-        "SELECT meeting_id FROM meetings WHERE transcript MEANS 'sync' WITH RECALL 0.9",
+        // The failure tests fail verify on most of what survives the scan,
+        // past the default max error ratio, which they aren't about.
+        "SELECT meeting_id FROM meetings WHERE transcript MEANS 'sync' WITH RECALL 0.9 \
+         WITH MAX_ERROR_RATIO 1",
     )
     .await
     .unwrap()

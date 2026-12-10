@@ -26,6 +26,7 @@ use futures::TryStreamExt;
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::index::doc_hash;
 use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally};
 use crate::physical::index_scan::ChunkEvidence;
 use crate::physical::store_lookup::StoreEvidence;
 
@@ -102,7 +103,10 @@ pub fn parse_means_prompt(system: &str) -> Option<(&str, bool)> {
 ///
 /// Row semantics ("rows fail, queries don't"): a NULL text never matches and
 /// costs no call; a row whose model call errors or answers unparseably is
-/// excluded and counted in the `rows_dropped` metric.
+/// excluded and counted in the `rows_dropped` metric, until more than the
+/// statement's max error ratio of the rows asked fail ([`ErrorTally`]).
+///
+/// [`ErrorTally`]: crate::physical::errors::ErrorTally
 #[derive(Debug)]
 pub struct VerifyExec {
     input: Arc<dyn ExecutionPlan>,
@@ -127,6 +131,8 @@ pub struct VerifyExec {
     /// A `LIMIT` pushed down from above: each partition stops asking once
     /// this many rows matched.
     fetch: Option<usize>,
+    /// Failed rows across partitions; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -197,9 +203,17 @@ impl VerifyExec {
             stats_key: None,
             estimate: None,
             fetch: None,
+            errors: Arc::new(ErrorTally::new("VerifyExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Fail the statement once more than `ratio` of the rows asked fail
+    /// (default [`DEFAULT_MAX_ERROR_RATIO`]).
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("VerifyExec", ratio));
+        self
     }
 
     /// Honour what an upstream [`StoreLookupExec`] learned: a document with a
@@ -291,6 +305,7 @@ impl ExecutionPlan for VerifyExec {
         verify.fetch = self.fetch;
         verify.stats_key = self.stats_key;
         verify.estimate = self.estimate.clone();
+        verify.errors = Arc::new(ErrorTally::new("VerifyExec", self.errors.max_ratio()));
         Ok(Arc::new(verify))
     }
 
@@ -310,6 +325,7 @@ impl ExecutionPlan for VerifyExec {
         verify.store = self.store.clone();
         verify.fetch = limit;
         verify.stats_key = self.stats_key;
+        verify.errors = Arc::new(ErrorTally::new("VerifyExec", self.errors.max_ratio()));
         verify.estimate = self.estimate.clone().map(|mut estimate| {
             estimate.fetch = limit;
             estimate
@@ -343,6 +359,7 @@ impl ExecutionPlan for VerifyExec {
                 .counter("model_calls_merged", partition),
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_dropped: MetricBuilder::new(&self.metrics).counter("rows_dropped", partition),
+            errors: Arc::clone(&self.errors),
         });
         let output: SendableRecordBatchStream = match self.fetch {
             None => {
@@ -402,6 +419,7 @@ struct Verifier {
     model_calls_merged: Count,
     cache_hits: Count,
     rows_dropped: Count,
+    errors: Arc<ErrorTally>,
 }
 
 impl Verifier {
@@ -510,6 +528,7 @@ impl Verifier {
                     }),
             );
         }
+        let mut failures = Vec::new();
         for ((row, input, chunked), verdict) in pending.iter().zip(&verdicts) {
             match verdict
                 .as_ref()
@@ -528,8 +547,14 @@ impl Verifier {
                 }
                 // A budget stop fails the statement, below.
                 Err(error) if error.is_budget_exceeded() => {}
-                // Row-level failure: exclude and count, don't fail the query.
-                Ok((None, _)) | Err(_) => self.rows_dropped.add(1),
+                // Row-level failure: exclude and count; the tally below
+                // fails the query only past its cap.
+                Ok((None, _)) | Err(_) => {
+                    self.rows_dropped.add(1);
+                    failures.push(crate::physical::errors::describe(verdict, |c| {
+                        format!("unparseable answer {:?}", c.text)
+                    }));
+                }
             }
         }
         // What was paid for is stored above; a budget stop is not a row
@@ -537,6 +562,7 @@ impl Verifier {
         if let Some(error) = crate::model::cap::budget_error(&verdicts) {
             return Err(error.into());
         }
+        self.errors.record(pending.len(), failures)?;
         for (row, asked) in copies {
             let (source, ..) = pending[asked];
             keep[row] = keep[source];

@@ -37,6 +37,7 @@ use serde_json::Value;
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::logical::sem_extract::output_column_name;
 use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::semir::{typed_answer_key, typed_unit};
 use crate::types::{EXTRACT_PROMPT_VERSION, FieldSpec, FieldType, SemanticType, unit_hash};
 
@@ -58,6 +59,8 @@ pub struct SemExtractExec {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     output_schema: SchemaRef,
+    /// Failed rows across partitions; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -86,9 +89,16 @@ impl SemExtractExec {
             model,
             cache,
             output_schema,
+            errors: Arc::new(ErrorTally::new("SemExtractExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Fail the statement once more than `ratio` of the rows asked fail.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemExtractExec", ratio));
+        self
     }
 }
 
@@ -137,14 +147,17 @@ impl ExecutionPlan for SemExtractExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(
-            Arc::clone(&children[0]),
-            Arc::clone(&self.source),
-            self.target.clone(),
-            self.id,
-            Arc::clone(&self.model),
-            Arc::clone(&self.cache),
-        )?))
+        Ok(Arc::new(
+            Self::new(
+                Arc::clone(&children[0]),
+                Arc::clone(&self.source),
+                self.target.clone(),
+                self.id,
+                Arc::clone(&self.model),
+                Arc::clone(&self.cache),
+            )?
+            .with_max_error_ratio(self.errors.max_ratio()),
+        ))
     }
 
     fn execute(
@@ -166,6 +179,7 @@ impl ExecutionPlan for SemExtractExec {
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
             fields_failed: MetricBuilder::new(&self.metrics).counter("fields_failed", partition),
+            errors: Arc::clone(&self.errors),
         });
         let stream = input.and_then(move |batch| {
             let extractor = Arc::clone(&extractor);
@@ -203,6 +217,7 @@ struct Extractor {
     cache_hits: Count,
     rows_failed: Count,
     fields_failed: Count,
+    errors: Arc<ErrorTally>,
 }
 
 /// A row that needs a model call, plus which units are still pending.
@@ -323,6 +338,7 @@ impl Extractor {
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
+        let mut failures = Vec::new();
         for (pending_row, completion) in pending.iter().zip(&completions) {
             let object = completion
                 .as_ref()
@@ -332,6 +348,9 @@ impl Extractor {
                 // Model error or unparseable response: all pending fields stay
                 // NULL for this row.
                 self.rows_failed.add(1);
+                failures.push(describe(completion, |c| {
+                    format!("unparseable answer {:?}", c.text)
+                }));
                 continue;
             };
             for &unit_idx in &pending_row.pending_units {
@@ -349,6 +368,7 @@ impl Extractor {
             return Err(error.into());
         }
 
+        self.errors.record(pending.len(), failures)?;
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
         for spec in &self.target.fields {
             let column = values

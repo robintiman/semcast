@@ -105,6 +105,7 @@ Flags of `semcast serve`:
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
+| `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
 
 ### Persistence
@@ -218,6 +219,20 @@ instead:
 CREATE TABLE open_tickets AS SELECT * FROM tickets
 WHERE id NOT IN (SELECT id FROM tickets WHERE body MEANS 'resolved');
 ```
+
+#### Failed rows
+
+A row the model fails on (an error, an unreadable answer) is dropped from a
+filter, falls to `ELSE`, or gets NULL. But once one operator has asked 10 rows
+and more than the max error ratio of them failed, the statement fails with the
+operator, the counts and the first error, so an outage isn't an empty result.
+
+```sql
+SELECT id FROM tickets WHERE body MEANS 'angry' WITH MAX_ERROR_RATIO 0.1;
+```
+
+Default `0.5` (`--max-error-ratio`); `0` fails on any failure, `1` never.
+DDL (`CREATE TABLE AS`) takes only the server's.
 
 #### `CREATE SEMANTIC INDEX`
 

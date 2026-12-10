@@ -24,6 +24,7 @@ use crate::logical::{
 };
 use crate::model::{CallBudget, ModelProvider};
 use crate::optimizer::calibrate::DEFAULT_CALIBRATION_SAMPLE;
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, MaxErrorRatio};
 use crate::physical::index_scan::{CalibrationConfig, ChunkEvidence, IndexScanExec};
 use crate::physical::score_scan::ScorerHealth;
 use crate::physical::store_lookup::{StoreEvidence, StoreLookupExec};
@@ -38,6 +39,7 @@ pub struct SemcastQueryPlanner {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
+    max_error_ratio: f64,
 }
 
 impl SemcastQueryPlanner {
@@ -46,7 +48,15 @@ impl SemcastQueryPlanner {
             model,
             cache,
             scorer: None,
+            max_error_ratio: DEFAULT_MAX_ERROR_RATIO,
         }
+    }
+
+    /// The session's max error ratio (see [`crate::physical::errors`]); a
+    /// statement's own `WITH MAX_ERROR_RATIO` overrides it.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.max_error_ratio = ratio;
+        self
     }
 
     /// A cheap model whose P("yes") pre-filters an unindexed `MEANS` under
@@ -69,6 +79,10 @@ impl QueryPlanner for SemcastQueryPlanner {
                 model: Arc::clone(&self.model),
                 cache: Arc::clone(&self.cache),
                 scorer: self.scorer.clone(),
+                max_error_ratio: session_state
+                    .config()
+                    .get_extension::<MaxErrorRatio>()
+                    .map_or(self.max_error_ratio, |ratio| ratio.0),
             },
         )]);
         let plan = planner
@@ -90,6 +104,8 @@ struct SemcastExtensionPlanner {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
+    /// This statement's max error ratio, for every operator that asks.
+    max_error_ratio: f64,
 }
 
 #[async_trait]
@@ -250,11 +266,14 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     )
                 };
                 return Ok(Some(Arc::new(
-                    verify.with_store_evidence(store).with_estimate(estimate(
-                        true,
-                        joint,
-                        has_calibration.then_some(params.chunks_per_doc),
-                    )),
+                    verify
+                        .with_store_evidence(store)
+                        .with_estimate(estimate(
+                            true,
+                            joint,
+                            has_calibration.then_some(params.chunks_per_doc),
+                        ))
+                        .with_max_error_ratio(self.max_error_ratio),
                 )));
             }
             // No index, but a scorer and a recall target: the scorer reads
@@ -286,7 +305,8 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                             stats_key: Some(stats_key),
                         },
                     )
-                    .with_store_evidence(Arc::clone(&store)),
+                    .with_store_evidence(Arc::clone(&store))
+                    .with_max_error_ratio(self.max_error_ratio),
                 );
                 prefiltered = true;
             }
@@ -298,7 +318,8 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 Arc::clone(&self.cache),
             )
             .with_store_evidence(store)
-            .with_estimate(estimate(false, prefiltered, None));
+            .with_estimate(estimate(false, prefiltered, None))
+            .with_max_error_ratio(self.max_error_ratio);
             // Behind a scorer, verify sees mostly matches: its rate would
             // mislead the optimizer, and calibration's labels count instead.
             if !prefiltered {
@@ -323,15 +344,18 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             let text = planner.create_physical_expr(&cluster.text, schema, session_state)?;
             let vectors = doc_vectors_for(&cluster.text, schema, session_state, budget.as_ref())?;
             let model = charge(&self.model)?;
-            return Ok(Some(Arc::new(SemClusterExec::new(
-                Arc::clone(&physical_inputs[0]),
-                text,
-                cluster.k,
-                crate::logical::sem_cluster::label_column_name(cluster.id),
-                vectors,
-                Arc::clone(&model),
-                Arc::clone(&self.cache),
-            )?)));
+            return Ok(Some(Arc::new(
+                SemClusterExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    text,
+                    cluster.k,
+                    crate::logical::sem_cluster::label_column_name(cluster.id),
+                    vectors,
+                    Arc::clone(&model),
+                    Arc::clone(&self.cache),
+                )?
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         if let Some(classify) = node.as_any().downcast_ref::<SemClassifyNode>() {
             let model = charge(&self.model)?;
@@ -352,7 +376,8 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 classify.column_names(),
                 Arc::clone(&model),
                 Arc::clone(&self.cache),
-            )?;
+            )?
+            .with_max_error_ratio(self.max_error_ratio);
             // Every row reaches an unguarded label, so its answers are the
             // condition's own rate on this column.
             if unguarded {
@@ -386,17 +411,20 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             let chunks_per_doc = index
                 .as_ref()
                 .map_or(0, |index| index.search_params().chunks_per_doc);
-            return Ok(Some(Arc::new(SemRankExec::new(
-                Arc::clone(&physical_inputs[0]),
-                text,
-                rank.query.clone(),
-                rank.candidates(),
-                crate::logical::sem_rank::score_column_name(rank.id),
-                index,
-                chunks_per_doc,
-                Arc::clone(&model),
-                Arc::clone(&self.cache),
-            )?)));
+            return Ok(Some(Arc::new(
+                SemRankExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    text,
+                    rank.query.clone(),
+                    rank.candidates(),
+                    crate::logical::sem_rank::score_column_name(rank.id),
+                    index,
+                    chunks_per_doc,
+                    Arc::clone(&model),
+                    Arc::clone(&self.cache),
+                )?
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         if let Some(extract) = node.as_any().downcast_ref::<SemExtractNode>() {
             let model = charge(&self.model)?;
@@ -405,14 +433,17 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 logical_inputs[0].schema(),
                 session_state,
             )?;
-            return Ok(Some(Arc::new(SemExtractExec::new(
-                Arc::clone(&physical_inputs[0]),
-                source,
-                extract.target.clone(),
-                extract.id,
-                Arc::clone(&model),
-                Arc::clone(&self.cache),
-            )?)));
+            return Ok(Some(Arc::new(
+                SemExtractExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    source,
+                    extract.target.clone(),
+                    extract.id,
+                    Arc::clone(&model),
+                    Arc::clone(&self.cache),
+                )?
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         Ok(None)
     }

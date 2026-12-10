@@ -131,10 +131,11 @@ pub(crate) async fn run_sql(
             if clauses.recall.is_some()
                 || clauses.confidence.is_some()
                 || clauses.similarity.is_some()
+                || clauses.max_error_ratio.is_some()
             {
                 return Err(DataFusionError::Plan(
-                    "WITH RECALL, CONFIDENCE and SIMILARITY qualify a query; semantic DDL \
-                     takes only WITH MAX_CALLS and WITH MAX_COST"
+                    "WITH RECALL, CONFIDENCE, SIMILARITY and MAX_ERROR_RATIO qualify a query; \
+                     semantic DDL takes only WITH MAX_CALLS and WITH MAX_COST"
                         .to_owned(),
                 )
                 .into());
@@ -247,7 +248,7 @@ pub(crate) async fn run_sql(
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
                 sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
-                    let summary = refresh_semantic_index(ctx, &table, &column).await?;
+                    let summary = refresh_semantic_index(paying, &table, &column).await?;
                     Ok(ctx.read_batch(refresh_summary_batch(summary))?)
                 }
                 sql::ddl::SemanticDdl::RefreshView {
@@ -339,10 +340,30 @@ pub(crate) async fn run_sql(
         ctx
     };
     if matches!(plan, datafusion::logical_expr::LogicalPlan::Ddl(_)) {
+        if clauses.max_error_ratio.is_some() {
+            return Err(DataFusionError::Plan(
+                "WITH MAX_ERROR_RATIO applies to queries and DML; DDL (CREATE TABLE AS, \
+                 views) runs under the server's --max-error-ratio"
+                    .to_owned(),
+            )
+            .into());
+        }
         return catalog::execute_ddl(ctx, plan, text, record).await;
     }
     reject_semantic_dml(&plan)?;
-    Ok(ctx.execute_logical_plan(plan).await?)
+    let frame = ctx.execute_logical_plan(plan).await?;
+    // The statement's own cap rides its own copy of the session state: the
+    // context is shared across connections, so it must never be set there.
+    Ok(match clauses.max_error_ratio {
+        Some(ratio) => {
+            let (mut state, plan) = frame.into_parts();
+            state
+                .config_mut()
+                .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+            DataFrame::new(state, plan)
+        }
+        None => frame,
+    })
 }
 
 /// A copy of `ctx` whose state carries a fresh [`model::CallBudget`] for
@@ -534,6 +555,7 @@ pub struct SemcastContextBuilder {
     memory_limit: Option<usize>,
     catalog: Option<catalog::Catalog>,
     max_in_flight: usize,
+    max_error_ratio: f64,
 }
 
 impl SemcastContextBuilder {
@@ -549,6 +571,7 @@ impl SemcastContextBuilder {
             memory_limit: None,
             catalog: None,
             max_in_flight: crate::model::DEFAULT_MAX_IN_FLIGHT,
+            max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
         }
     }
 
@@ -631,6 +654,17 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// Fail a statement once more than `ratio` of the rows one operator
+    /// asked the model about fail (judged after 10 rows; default
+    /// [`DEFAULT_MAX_ERROR_RATIO`], `1` never fails). A statement may set
+    /// its own with `WITH MAX_ERROR_RATIO`.
+    ///
+    /// [`DEFAULT_MAX_ERROR_RATIO`]: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.max_error_ratio = ratio;
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -705,7 +739,9 @@ impl SemcastContextBuilder {
                 Arc::clone(&runtime),
             )))
             .with_query_planner(Arc::new(
-                SemcastQueryPlanner::new(model, self.cache).with_scorer(scorer),
+                SemcastQueryPlanner::new(model, self.cache)
+                    .with_scorer(scorer)
+                    .with_max_error_ratio(self.max_error_ratio),
             ))
             .build();
         let ctx = SessionContext::new_with_state(state);
