@@ -91,11 +91,12 @@ Flags of `semcast serve`:
 | `--port` | `5433` | leaves a local Postgres on 5432 alone |
 | `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
 | `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
+| `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on. Changes the verdict cache key |
 | `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
 | `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
 | `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
-| `--voyage-model` | `voyage-4-large` | Voyage embedding model |
+| `--voyage-model` | `voyage-4-large` | Voyage embedding model; documents and queries are embedded with their `input_type`. Indexes saved by v0.5 or earlier are rebuilt once on restore |
 | `--openai-base-url` | `https://api.openai.com/v1` | any OpenAI-compatible API; Azure: `https://<resource>.openai.azure.com/openai/v1`. Its host and path (less a trailing `/v1`) are part of the cached model id |
 | `--openai-auth-header` | `Authorization` | header for `OPENAI_API_KEY`: bearer token, or the raw key in any other header (Azure: `api-key`) |
 | `--openai-embed-model` | — | required with `--embed-provider openai` |

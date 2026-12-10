@@ -4,9 +4,12 @@
 //! Pair it with an Ollama or Anthropic session model — the semantic index
 //! embeds through this provider while `MEANS` verify calls go elsewhere.
 //!
-//! Voyage distinguishes `input_type: query|document` for retrieval-tuned
-//! embeddings; [`ModelProvider::embed`] carries no such intent, so requests
-//! omit it for now — a possible follow-up when the trait grows one.
+//! Voyage embeds the two sides of a search differently: documents go out with
+//! `input_type: "document"` ([`ModelProvider::embed`]), queries with `"query"`
+//! ([`ModelProvider::embed_queries`]). Builds before 0.6 sent neither, so
+//! their stored vectors differ from today's: document vectors are keyed under
+//! [`DOCUMENT_EMBED_SUFFIX`] ([`ModelProvider::embed_id`]) and never mixed
+//! with those, and an index saved under the old id is rebuilt on restore.
 //!
 //! [Voyage AI]: https://docs.voyageai.com
 //! [`AnthropicProvider`]: super::AnthropicProvider
@@ -19,6 +22,9 @@ use crate::{Result, SemcastError};
 
 pub const DEFAULT_VOYAGE_URL: &str = "https://api.voyageai.com";
 pub const DEFAULT_VOYAGE_MODEL: &str = "voyage-4-large";
+/// Appended to the model id to key document vectors embedded with
+/// `input_type: "document"`. Durable: it names every stored Voyage vector.
+pub const DOCUMENT_EMBED_SUFFIX: &str = "@document";
 /// Voyage caps `input` at 1000 texts per request.
 const MAX_BATCH: usize = 1000;
 /// Texts per embed request the index should aim for. Sized against Voyage's
@@ -68,7 +74,7 @@ impl VoyageProvider {
         self
     }
 
-    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Embedding>> {
+    async fn embed_batch(&self, texts: &[String], input_type: &str) -> Result<Vec<Embedding>> {
         let response = super::send_with_retry("voyage", || {
             self.client
                 .post(format!("{}/v1/embeddings", self.base_url))
@@ -76,6 +82,7 @@ impl VoyageProvider {
                 .json(&EmbedRequest {
                     input: texts,
                     model: &self.model,
+                    input_type,
                 })
         })
         .await?;
@@ -139,9 +146,25 @@ impl ModelProvider for VoyageProvider {
     }
 
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
+        self.embed_as(texts, "document").await
+    }
+
+    async fn embed_queries(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
+        self.embed_as(texts, "query").await
+    }
+
+    /// The document vectors' key: they are embedded as documents, unlike
+    /// those of builds before 0.6 under the bare id.
+    fn embed_id(&self) -> ModelId {
+        ModelId(format!("voyage/{}{DOCUMENT_EMBED_SUFFIX}", self.model))
+    }
+}
+
+impl VoyageProvider {
+    async fn embed_as(&self, texts: Vec<String>, input_type: &str) -> Result<Vec<Embedding>> {
         let mut embeddings = Vec::with_capacity(texts.len());
         for batch in texts.chunks(MAX_BATCH) {
-            embeddings.extend(self.embed_batch(batch).await?);
+            embeddings.extend(self.embed_batch(batch, input_type).await?);
         }
         Ok(embeddings)
     }
@@ -151,6 +174,8 @@ impl ModelProvider for VoyageProvider {
 struct EmbedRequest<'a> {
     input: &'a [String],
     model: &'a str,
+    /// `"document"` or `"query"`.
+    input_type: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -194,17 +219,94 @@ mod tests {
         assert_eq!(embeddings, vec![vec![0.1, -0.2], vec![0.3, 0.4]]);
     }
 
+    /// A server that records each request body and answers with one
+    /// two-dimensional vector per input.
+    async fn embed_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&bodies);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break Some(
+                                serde_json::from_slice::<serde_json::Value>(
+                                    &request[end + 4..end + 4 + length],
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                };
+                let Some(body) = body else { continue };
+                let inputs = body["input"].as_array().unwrap().len();
+                seen.lock().unwrap().push(body);
+                let data: Vec<serde_json::Value> = (0..inputs)
+                    .map(|i| serde_json::json!({"embedding": [1.0, 0.0], "index": i}))
+                    .collect();
+                let reply =
+                    serde_json::json!({"data": data, "usage": {"total_tokens": 1}}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn documents_and_queries_are_embedded_as_what_they_are() {
+        let (url, bodies) = embed_server().await;
+        let voyage = VoyageProvider::new("pa-test", DEFAULT_VOYAGE_MODEL).with_base_url(&url);
+        voyage.embed(vec!["a contract".to_owned()]).await.unwrap();
+        voyage
+            .embed_queries(vec!["non-compete".to_owned()])
+            .await
+            .unwrap();
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["input"], serde_json::json!(["a contract"]));
+        assert_eq!(bodies[0]["model"], DEFAULT_VOYAGE_MODEL);
+        assert_eq!(bodies[0]["input_type"], "document");
+        assert_eq!(bodies[1]["input"], serde_json::json!(["non-compete"]));
+        assert_eq!(bodies[1]["input_type"], "query");
+    }
+
+    /// Document vectors changed when `input_type` started being sent, so
+    /// they are keyed apart from the ones stored before.
     #[test]
-    fn embed_request_serializes_input_and_model_only() {
-        let texts = vec!["a".to_owned(), "b".to_owned()];
-        let body = serde_json::to_value(EmbedRequest {
-            input: &texts,
-            model: DEFAULT_VOYAGE_MODEL,
-        })
-        .unwrap();
-        assert_eq!(body["input"], serde_json::json!(["a", "b"]));
-        assert_eq!(body["model"], DEFAULT_VOYAGE_MODEL);
-        assert!(body.get("input_type").is_none(), "no retrieval intent yet");
+    fn document_vectors_are_keyed_apart_from_unlabelled_ones() {
+        let voyage = VoyageProvider::new("pa-test", "voyage-4-large");
+        assert_eq!(voyage.id(), ModelId("voyage/voyage-4-large".into()));
+        assert_eq!(
+            voyage.embed_id(),
+            ModelId("voyage/voyage-4-large@document".into())
+        );
     }
 
     #[test]

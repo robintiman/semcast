@@ -371,6 +371,35 @@ pub async fn reattach_semantic_index(
         )
         .await;
     }
+    // Voyage document vectors were stored under the bare model id before
+    // they were embedded with `input_type: "document"` (see
+    // `model::voyage`): the same embedder, different vectors. Rebuild.
+    if format!(
+        "{embed_model}{}",
+        crate::model::VOYAGE_DOCUMENT_EMBED_SUFFIX
+    ) == embedder.embed_id().0
+    {
+        tracing::warn!(
+            table = %saved.table,
+            column = %saved.column,
+            "semantic index embedded by Voyage without input_type; rebuilding it from its \
+             column"
+        );
+        return create_semantic_index(
+            ctx,
+            &saved.table,
+            &saved.column,
+            IndexOptions {
+                embedder: None,
+                chunk: ChunkConfig {
+                    max_tokens,
+                    overlap_tokens,
+                },
+                search,
+            },
+        )
+        .await;
+    }
     if &embedder.embed_id().0 != embed_model {
         return Err(SemcastError::Index(format!(
             "the semantic index on {}({}) was built with embedder {embed_model}, but the \

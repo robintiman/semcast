@@ -173,7 +173,9 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   `DefaultHasher` is only stable within one binary and must not key anything
   durable. Stored vectors are keyed by `ModelProvider::embed_id` (the
   embedder, not the chat model); a provider wrapping another must forward it
-  and `embed_queries`, or the defaults silently stand in.
+  and `embed_queries`, or the defaults silently stand in. Voyage document
+  vectors are keyed `voyage/<model>@document` (embedded with `input_type`);
+  an index saved under the bare id is rebuilt on restore.
 - Cache keys carry a prompt version (`MEANS_PROMPT_VERSION`,
   `EXTRACT_PROMPT_VERSION`, `SemanticType::version`). Change a synthesized prompt
   and bump its constant, so stale verdicts are invalidated honestly.

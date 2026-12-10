@@ -1585,6 +1585,36 @@ async fn an_index_saved_under_the_chat_models_id_is_rebuilt() {
     assert!(error.contains("recreate it"), "{error}");
 }
 
+/// Voyage document vectors stored before `input_type` was sent are another
+/// embedding of the same model: an index saved under the bare id is rebuilt.
+#[tokio::test]
+async fn an_index_saved_before_voyage_input_types_is_rebuilt() {
+    let model = Arc::new(
+        MockModel::answering_yes_to(["offline sync"])
+            .with_id("chat")
+            .with_embed_id("voyage/voyage-4-large@document"),
+    );
+    let ctx = semcast_context(Arc::clone(&model) as _);
+    ctx.sql(&format!(
+        "CREATE TABLE meetings AS SELECT * FROM (VALUES (1, '{MATCHING}'), (2, '{OTHER}')) \
+         AS t(meeting_id, transcript)",
+    ))
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+    let saved = r#"{"table":"meetings","column":"transcript","embed_model":"voyage/voyage-4-large",
+        "embed_key":1,"dim":256,"chunk_max_tokens":512,"chunk_overlap_tokens":64,
+        "fetch_k":256,"score_floor":0.35,"chunks_per_doc":3}"#;
+    let index = semcast::reattach_semantic_index(&ctx, saved).await.unwrap();
+    assert!(model.embed_calls() > 1, "rebuilt by embedding its column");
+    assert_eq!(
+        index.embed_model_id(),
+        ModelId("voyage/voyage-4-large@document".into())
+    );
+}
+
 /// One row of `REFRESH SEMANTIC INDEX`: (added, removed).
 async fn refresh_sql(ctx: &SessionContext) -> (i64, i64) {
     let batches = semcast::sql(ctx, "REFRESH SEMANTIC INDEX ON meetings(transcript)")
