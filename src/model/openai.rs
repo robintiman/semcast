@@ -9,7 +9,8 @@
 //! model name means different weights behind different gateways (a vLLM
 //! `qwen3` is not OpenRouter's). So the id names the endpoint's host:
 //! `openai/<host[:port]>/<model>`, e.g. `openai/api.openai.com/gpt-4.1-mini`
-//! or `openai/localhost:8080/qwen3`. Scheme and path are left out: the same
+//! or `openai/localhost:8080/qwen3`; the port is left out only when it is
+//! 443, so plain-HTTP port 80 shows. Scheme and path are left out: the same
 //! host behind another path prefix serves the same models. Moving a server
 //! to a new host invalidates its verdicts honestly. Embeddings are keyed the
 //! same way by [`embed_id`](ModelProvider::embed_id), with the embed model.
@@ -109,7 +110,9 @@ impl OpenAiProvider {
     pub fn from_env(base_url: impl Into<String>, model: impl Into<String>) -> Result<Self> {
         let provider = Self::new(base_url, model)?;
         match std::env::var("OPENAI_API_KEY") {
-            Ok(key) if !key.is_empty() => Ok(provider.with_api_key(key)),
+            // A key read from a file keeps its newline, which no header value
+            // may carry: every request would fail, retried as transport errors.
+            Ok(key) if !key.trim().is_empty() => Ok(provider.with_api_key(key.trim())),
             _ if provider.authority == "api.openai.com" => Err(SemcastError::Model(
                 "OPENAI_API_KEY is not set; export it, or point --openai-base-url at a \
                  server that needs no key"
@@ -305,18 +308,21 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
-/// `host[:port]` of a base URL, lowercased; the port only when it is
-/// written out.
+/// `host[:port]` of a base URL, lowercased, without a trailing dot. The
+/// port is the one requests go to, left out only for 443: `https://h` and
+/// `https://h:443` share an id, while `http://h` (port 80) and `https://h`
+/// (two listeners, maybe two servers) don't.
 fn authority_of(base_url: &str) -> Result<String> {
     let url = reqwest::Url::parse(base_url)
         .map_err(|e| SemcastError::Model(format!("invalid OpenAI base URL {base_url:?}: {e}")))?;
     let host = url
         .host_str()
         .ok_or_else(|| SemcastError::Model(format!("OpenAI base URL {base_url:?} has no host")))?
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    Ok(match url.port() {
+    Ok(match url.port_or_known_default() {
+        Some(443) | None => host,
         Some(port) => format!("{host}:{port}"),
-        None => host,
     })
 }
 
@@ -570,6 +576,7 @@ fn completion_of(
         .into_iter()
         .next()
         .ok_or_else(|| SemcastError::Model("openai response had no choices".to_owned()))?;
+    let reported = chat.usage.is_some();
     let usage = chat.usage.unwrap_or_default();
     if let Some(refusal) = choice.message.refusal.filter(|r| !r.is_empty()) {
         return Err(SemcastError::Model(format!(
@@ -595,7 +602,9 @@ fn completion_of(
         Some("length") => {
             let typed = request.schema.is_some();
             let empty = text.trim().is_empty();
-            let short = usage.completion_tokens < request.max_tokens;
+            // Without usage, "short" is unknown: keep a verdict with text
+            // rather than fail every row that reached its cap.
+            let short = reported && usage.completion_tokens < request.max_tokens;
             if typed || empty || short {
                 return Err(SemcastError::Model(format!(
                     "the answer stopped at a length limit after {} tokens{}: a cut-off \
@@ -744,6 +753,15 @@ mod tests {
         assert_eq!(id("https://api.openai.com/v1"), "openai/api.openai.com/m");
         assert_eq!(id("https://API.openai.com/v1/"), "openai/api.openai.com/m");
         assert_eq!(id("http://localhost:8080/v1"), "openai/localhost:8080/m");
+        // The port requests go to, written out or not; 443 left out.
+        assert_eq!(
+            id("https://api.openai.com:443/v1"),
+            "openai/api.openai.com/m"
+        );
+        assert_eq!(id("https://api.openai.com./v1"), "openai/api.openai.com/m");
+        assert_eq!(id("http://vllm.lan/v1"), "openai/vllm.lan:80/m");
+        assert_eq!(id("http://vllm.lan:80/v1"), "openai/vllm.lan:80/m");
+        assert_ne!(id("http://vllm.lan/v1"), id("https://vllm.lan/v1"));
         assert_eq!(
             id("https://res.openai.azure.com/openai/v1"),
             "openai/res.openai.azure.com/m"

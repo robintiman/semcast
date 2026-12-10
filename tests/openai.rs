@@ -388,6 +388,23 @@ async fn an_answer_cut_at_a_length_limit_fails_unless_it_is_a_verdict_at_its_cap
 }
 
 #[tokio::test]
+async fn a_verdict_at_a_length_limit_without_usage_is_kept() {
+    // Some servers report no usage: "stopped short of its cap" is unknown,
+    // and must not fail every verdict that reached it.
+    let (url, _) = serve(|_| {
+        (
+            200,
+            json!({"choices": [{"message": {"role": "assistant", "content": "Yes, because"},
+                                "finish_reason": "length"}]}),
+        )
+    })
+    .await;
+    let provider = OpenAiProvider::new(&url, "m").unwrap();
+    let out = provider.complete(vec![request("verdict")]).await;
+    assert_eq!(out[0].as_ref().unwrap().text, "Yes, because");
+}
+
+#[tokio::test]
 async fn embeddings_are_batched_and_ordered_by_index() {
     let (url, seen) = serve(|seen| {
         assert_eq!(seen.path, "/v1/embeddings");
