@@ -52,6 +52,7 @@ pub struct SemJoinNode {
 }
 
 impl SemJoinNode {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         left: LogicalPlan,
         right: LogicalPlan,

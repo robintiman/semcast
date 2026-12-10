@@ -612,10 +612,12 @@ An inner join a model decides: one yes/no call per candidate pair. Without
 |---|---|
 | every pair | distinct pairs ≤ `--max-join-pairs` (10000) |
 | each left text's `n` nearest right texts, by embedding | `AT MOST n`, or over the guard (`n` = 5) |
-| refused | over the guard with no embedder |
+| refused | over the guard with no embedder, or texts without a vector would exceed it |
 
 - Vectors: a semantic index on either column, else the session embedder.
-- Other `ON` conditions (equality keys too) drop pairs before any call.
+- Equality keys (`ON a.k = b.k AND …`) partition both sides first:
+  candidates, the guard and top-k all count within key groups.
+- Other `ON` conditions drop pairs before any call.
 - The pair is ordered (`a`, then `b`); answers are stored, so a repeat is free.
 - A failed or NULL pair is no match. `EXPLAIN` shows the mode and calls.
 
