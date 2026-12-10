@@ -19,12 +19,23 @@
 //! so a new row reshapes only the part it lands in: appending to a big group
 //! costs that part's partial and the reduce, the other partials are store
 //! hits. A text longer than half the budget is truncated, so any two fit in
-//! one call and every level at least halves the count.
+//! one call and every level at least halves the count. The budget is counted
+//! in UTF-8 bytes (`str::len`), never fewer than characters, so it errs on
+//! the side of fitting.
+//!
+//! A whole group's answer is keyed by its members alone, however it was
+//! computed (one call or a map-reduce, under any budget); partials are keyed
+//! by the budget too ([`semir::aggregate_answer_key`]).
+//!
+//! Memory: `ARRAY_AGG` materializes every text of a group before the first
+//! call, so a group's texts must fit in memory (the session memory limit
+//! applies to the gather like any aggregate state).
 //!
 //! Rows fail, queries don't: a group whose call fails is NULL, counted in
 //! `groups_failed`, and nothing failed is stored, so the next run retries.
 //!
 //! [`semir::members_digest`]: crate::semir::members_digest
+//! [`semir::aggregate_answer_key`]: crate::semir::aggregate_answer_key
 
 use std::fmt;
 use std::sync::Arc;
@@ -59,14 +70,24 @@ pub const AGG_PROMPT_VERSION: &str = "agg-v1";
 /// unknown: about 12k tokens, which every supported chat model holds.
 pub const DEFAULT_AGG_CHAR_BUDGET: usize = 48_000;
 
-/// The budget for a model with a context of `tokens`: about four characters
-/// a token, less room for the prompt and the answer.
+/// The budget for a model with a context of `tokens`: what is left after the
+/// answer ([`AGG_MAX_TOKENS`]) and the instruction prompt, at 2.5 bytes a
+/// token — under the ~4 of English prose, so code and non-Latin scripts
+/// (fewer bytes a token) still fit. Never below the 12-byte floor
+/// [`SemAggregateExec`] applies anyway.
 pub fn agg_char_budget_for_context(tokens: usize) -> usize {
-    tokens.saturating_mul(5) / 2
+    tokens
+        .saturating_sub(AGG_MAX_TOKENS + AGG_PROMPT_TOKENS)
+        .saturating_mul(5)
+        / 2
 }
 
 /// Enough for a paragraph-long answer.
 const AGG_MAX_TOKENS: usize = 512;
+
+/// Room for the synthesized prompt around the members: about 100 tokens of
+/// boilerplate plus a long instruction.
+const AGG_PROMPT_TOKENS: usize = 256;
 
 /// Separates the texts one call reads.
 const MEMBER_SEPARATOR: &str = "\n---\n";
@@ -495,7 +516,7 @@ impl Asker {
         aggregate_answer_key(
             instruction,
             members,
-            partial,
+            partial.then_some(self.char_budget),
             &self.model_id,
             AGG_PROMPT_VERSION,
         )
@@ -581,6 +602,37 @@ mod tests {
         }
         // Every part but the last holds two members, so each level shrinks.
         assert!(parts.len() <= 40_usize.div_ceil(2) + 1);
+    }
+
+    #[test]
+    fn context_budget_leaves_room_for_prompt_and_answer() {
+        // 32k tokens: (32768 - 768) * 2.5 bytes.
+        assert_eq!(agg_char_budget_for_context(32_768), 80_000);
+        // A context smaller than the reserve leaves nothing (the exec's
+        // floor still lets two texts through).
+        assert_eq!(agg_char_budget_for_context(512), 0);
+    }
+
+    /// Termination: with any budget, even below the floor, and any texts
+    /// (multi-byte included), every pack level strictly shrinks.
+    #[test]
+    fn every_level_shrinks_for_any_budget() {
+        for budget in [0, 1, 12, 13, 40, 101] {
+            let budget = budget.max(2 * MEMBER_SEPARATOR.len() + 2);
+            let cap = budget / 2 - MEMBER_SEPARATOR.len();
+            for n in 2..30 {
+                let texts: Vec<String> = (0..n).map(|i| "é".repeat(i * 7)).collect();
+                let items: Vec<Item> = texts
+                    .iter()
+                    .map(|t| Item {
+                        digest: input_digest(t),
+                        text: truncate(t, cap).to_owned(),
+                    })
+                    .collect();
+                let parts = pack(&items, budget);
+                assert!(parts.len() < n, "budget {budget}, {n} items: {parts:?}");
+            }
+        }
     }
 
     #[test]

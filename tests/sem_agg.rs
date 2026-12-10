@@ -343,3 +343,252 @@ async fn the_instruction_must_be_a_literal() {
     };
     assert!(error.contains("string literal"), "{error}");
 }
+
+/// The session's verdict store, to share with another session.
+fn semcast_cache(ctx: &SessionContext) -> Arc<dyn semcast::cache::SemanticCache> {
+    let runtime = ctx
+        .state()
+        .config()
+        .get_extension::<semcast::index::registry::SemcastRuntime>()
+        .unwrap();
+    Arc::clone(runtime.cache())
+}
+
+/// The error `sql` fails with, at planning or at execution.
+async fn error_of(ctx: &SessionContext, sql: &str) -> String {
+    match semcast::sql(ctx, sql).await {
+        Ok(frame) => frame.collect().await.unwrap_err().to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Answers can't depend on member order (they're keyed and packed by
+/// digest), so an ORDER BY inside the call is refused, not ignored.
+#[tokio::test]
+async fn order_by_inside_sem_agg_is_refused_and_windows_too() {
+    let model = Arc::new(model());
+    let ctx = context(Arc::clone(&model), None);
+    table(&ctx, "t", &COMPLAINTS).await;
+    let error = error_of(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'x' ORDER BY complaint) FROM t GROUP BY product",
+    )
+    .await;
+    assert!(error.contains("ORDER BY inside sem_agg"), "{error}");
+    let error = error_of(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'x') OVER (PARTITION BY product) FROM t",
+    )
+    .await;
+    assert!(error.contains("not as a window function"), "{error}");
+    assert_eq!(model.completion_calls(), 0);
+}
+
+#[tokio::test]
+async fn having_expressions_subqueries_and_rollup() {
+    let model = Arc::new(model());
+    let ctx = context(Arc::clone(&model), None);
+    table(&ctx, "t", &COMPLAINTS).await;
+
+    let (batches, _) = run(
+        &ctx,
+        "SELECT product, upper(sem_agg(complaint, 'x')) FROM t GROUP BY product \
+         HAVING sem_agg(complaint, 'x') = 'alpha'",
+    )
+    .await;
+    assert_eq!(pairs(&batches), vec![some("alpha", "ALPHA")]);
+    assert_eq!(model.completion_calls(), 2, "one call per group, shared");
+
+    let (batches, _) = run(
+        &ctx,
+        "SELECT * FROM (SELECT product, sem_agg(complaint, 'x') AS s FROM t \
+         GROUP BY product) WHERE s = 'beta'",
+    )
+    .await;
+    assert_eq!(pairs(&batches), vec![some("beta", "beta")]);
+    assert_eq!(model.completion_calls(), 2, "stored");
+
+    // ROLLUP: each grouping set is its own group; the grand total is new.
+    let (batches, _) = run(
+        &ctx,
+        "SELECT coalesce(product, 'all'), sem_agg(complaint, 'x') FROM t \
+         GROUP BY ROLLUP(product)",
+    )
+    .await;
+    assert_eq!(
+        pairs(&batches),
+        vec![
+            some("all", "alpha,beta"),
+            some("alpha", "alpha"),
+            some("beta", "beta")
+        ]
+    );
+    assert_eq!(model.completion_calls(), 3);
+}
+
+/// Answers `MEANS` yes/no by `needle`, and `sem_agg` by [`prefixes`].
+fn means_and_agg(needle: &'static str) -> MockModel {
+    MockModel::answering_text_with(move |request| {
+        if request.system.contains("yes or no") {
+            if request.input.contains(needle) {
+                "yes"
+            } else {
+                "no"
+            }
+            .to_owned()
+        } else {
+            prefixes(request)
+        }
+    })
+}
+
+#[tokio::test]
+async fn composes_with_means_before_inside_and_after() {
+    let model = Arc::new(means_and_agg("l"));
+    let ctx = context(Arc::clone(&model), None);
+    table(&ctx, "t", &COMPLAINTS).await;
+
+    // "l" is in "the lid broke", "arrived late", "wrong colour", "too loud":
+    // battery died is filtered out, so beta reads one text.
+    let (batches, _) = run(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'x') FROM t \
+         WHERE complaint MEANS 'l' GROUP BY product",
+    )
+    .await;
+    assert_eq!(
+        pairs(&batches),
+        vec![some("alpha", "alpha"), some("beta", "beta")]
+    );
+    assert_eq!(model.completion_calls(), 5 + 2);
+    let beta = model
+        .completion_inputs()
+        .into_iter()
+        .find(|input| input.starts_with("beta") && !input.contains("battery"));
+    assert!(beta.is_some(), "the filtered group read only its survivors");
+
+    // FILTER (WHERE … MEANS …): the same verdicts, stored; the same groups.
+    let (batches, _) = run(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'x') FILTER (WHERE complaint MEANS 'l') \
+         FROM t GROUP BY product",
+    )
+    .await;
+    assert_eq!(
+        pairs(&batches),
+        vec![some("alpha", "alpha"), some("beta", "beta")]
+    );
+    assert_eq!(model.completion_calls(), 7, "verdicts and answers stored");
+
+    // MEANS over the answer: one verdict per group.
+    let (batches, _) = run(
+        &ctx,
+        "SELECT product FROM (SELECT product, sem_agg(complaint, 'x') AS s FROM t \
+         GROUP BY product) WHERE s MEANS 'l'",
+    )
+    .await;
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 1, "only 'alpha' holds an l");
+    // Unfiltered, beta gains "battery died" (new members, asked again);
+    // alpha's members are the same (stored). Then a verdict per group.
+    assert_eq!(model.completion_calls(), 7 + 1 + 2);
+}
+
+/// Two-phase aggregation over several partitions merges each group's texts
+/// before the one call: no group is split, none loses a member.
+#[tokio::test]
+async fn a_group_spread_over_partitions_is_asked_once_with_all_members() {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+
+    // Answers with how many texts it read.
+    let model = Arc::new(MockModel::answering_text_with(|request| {
+        request.input.split("\n---\n").count().to_string()
+    }));
+    let ctx = context(Arc::clone(&model), None);
+    ctx.sql("SET datafusion.execution.target_partitions = 4")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("product", DataType::Utf8, false),
+        Field::new("complaint", DataType::Utf8, false),
+    ]));
+    // 8 partitions, each holding rows of all 10 groups; group g has
+    // 8 * (g + 1) members.
+    let partitions: Vec<Vec<RecordBatch>> = (0..8)
+        .map(|p| {
+            let mut products = Vec::new();
+            let mut complaints = Vec::new();
+            for g in 0..10 {
+                for i in 0..=g {
+                    products.push(format!("g{g}"));
+                    complaints.push(format!("g{g}: partition {p} row {i}"));
+                }
+            }
+            vec![
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringArray::from(products)),
+                        Arc::new(StringArray::from(complaints)),
+                    ],
+                )
+                .unwrap(),
+            ]
+        })
+        .collect();
+    let table = MemTable::try_new(schema, partitions).unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+
+    let (batches, counts) = run(&ctx, BY_PRODUCT).await;
+    let expected: Vec<(String, Option<String>)> = {
+        let mut rows: Vec<_> = (0..10)
+            .map(|g| (format!("g{g}"), Some((8 * (g + 1)).to_string())))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(pairs(&batches), expected);
+    assert_eq!(model.completion_calls(), 10);
+    assert_eq!(counts.agg_groups, 10);
+}
+
+/// A partial is keyed by the budget it was packed under; the whole answer
+/// is not, so changing the budget re-asks nothing already answered.
+#[tokio::test]
+async fn the_budget_keys_partials_but_not_whole_answers() {
+    let model = Arc::new(model());
+    let ctx = context(Arc::clone(&model), Some(120));
+    let rows: Vec<(String, String)> = (0..24)
+        .map(|i| ("alpha".to_owned(), format!("alpha: complaint number {i}")))
+        .collect();
+    let refs: Vec<(&str, Option<&str>)> = rows
+        .iter()
+        .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+        .collect();
+    table(&ctx, "t", &refs).await;
+    run(&ctx, BY_PRODUCT).await;
+    let first = model.completion_calls();
+    assert!(first > 1);
+
+    // Same store, another budget: the whole answer is a hit.
+    let cache = semcast_cache(&ctx);
+    let other = SemcastContextBuilder::new(Arc::clone(&model) as _)
+        .with_cache(cache)
+        .with_agg_char_budget(200)
+        .build();
+    table(&other, "t", &refs).await;
+    run(&other, BY_PRODUCT).await;
+    assert_eq!(model.completion_calls(), first, "whole answer reused");
+
+    // One row more under the other budget: none of the 120-budget partials
+    // are read as its own.
+    let mut grown = refs.clone();
+    grown.push(("alpha", Some("alpha: one more complaint")));
+    table(&other, "g", &grown).await;
+    let (_, counts) = run(&other, &BY_PRODUCT.replace("FROM t", "FROM g")).await;
+    assert_eq!(counts.agg_cache_hits, 0, "{counts:?}");
+}

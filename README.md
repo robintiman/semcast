@@ -586,7 +586,10 @@ doesn't matter, a new row re-asks only its group. NULL texts are skipped; a
 group without text, or whose call fails, is NULL. A group over the character
 budget (`--agg-char-budget`; from `--ollama-num-ctx` with Ollama, else
 48000) is map-reduced: stored partial answers per part, then one call
-combining them, so appending to a big group re-asks one part.
+combining them, so appending to a big group re-asks one part. Changing the
+budget re-asks no stored group. `DISTINCT`, `FILTER (WHERE …)`, `HAVING`
+and `ROLLUP` work; `ORDER BY` inside the call and `OVER (...)` are refused
+(a group is an unordered set).
 
 #### `SEMANTIC DISTINCT ON`
 

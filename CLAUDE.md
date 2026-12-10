@@ -132,9 +132,10 @@ candidates, and rows it doesn't cover are scored on full text).
 `physical/doc_vectors.rs`): an index's own, and `SemanticIndex::vectors_of`
 for the rest, built the same way; a group's name is `AskType::Label`, keyed
 by its members (`answer_key_of_digest`); so is a `sem_agg` answer
-(`AskType::Text`, `aggregate_answer_key`, partials apart). A semantic join's
-pair answer is `AskType::Bool` keyed by the ordered pair (`pair_answer_key`,
-prompt version `match-v1`). Every answer key is built in
+(`AskType::Text`, `aggregate_answer_key`; partials apart and keyed by the
+char budget, whole answers not). A semantic join's pair answer is
+`AskType::Bool` keyed by the ordered pair (`pair_answer_key`, prompt version
+`match-v1`). Every answer key is built in
 `src/semir/`.
 
 ### The funnel

@@ -96,6 +96,15 @@ fn rewrite_aggregate(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
                 params.args[1]
             );
         };
+        // A group is its members as a multiset: answers are keyed and texts
+        // packed in digest order, so an ORDER BY would be silently ignored.
+        if !params.order_by.is_empty() {
+            return plan_err!(
+                "sem_agg reads its group as an unordered set of texts; ORDER BY inside \
+                 sem_agg(...) is not supported (put the order into the instruction or \
+                 the text itself)"
+            );
+        }
         let instruction = crate::semir::normalize_instruction(instruction);
         if instruction.is_empty() {
             return plan_err!("sem_agg's instruction is empty");

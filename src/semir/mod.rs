@@ -248,25 +248,33 @@ pub fn members_digest(members: &[u128]) -> u128 {
 }
 
 /// The store key of a `sem_agg` answer, `ASK(group, instruction, TEXT)`: the
-/// group named by [`members_digest`]. A `partial` answer covers one packed
-/// part of a group too big for one call, keyed apart (field `text.partial`)
-/// so it is never mistaken for a whole group's answer. Durable, like every
-/// part of a key.
+/// group named by [`members_digest`]. Durable, like every part of a key.
+///
+/// A whole group's answer (`part: None`, field `text`) is keyed by its
+/// members only, not by how it was computed: one call or a map-reduce, under
+/// whichever character budget, it answers the same question about the same
+/// texts, so changing the budget re-asks nothing already answered.
+///
+/// A partial answer (`part: Some(budget)`) covers one packed part of a group
+/// too big for one call, or a reduce over such parts. It is keyed apart
+/// (field `text.partial.<budget>`), so it is never read as a whole group's
+/// answer, and by the budget it was packed under, which also fixes where its
+/// members were truncated: a part's text is only the same under the same
+/// budget.
 pub fn aggregate_answer_key(
     instruction: &str,
     members: u128,
-    partial: bool,
+    part: Option<usize>,
     model: &ModelId,
     prompt_version: &str,
 ) -> CacheKey {
     let key = answer_key_of_digest(instruction, AskType::Text, members, model, prompt_version);
-    if partial {
-        CacheKey {
-            field: format!("{}.partial", key.field),
+    match part {
+        Some(budget) => CacheKey {
+            field: format!("{}.partial.{budget}", key.field),
             ..key
-        }
-    } else {
-        key
+        },
+        None => key,
     }
 }
 
@@ -430,13 +438,14 @@ mod tests {
         let members = members_digest(&[a, b]);
         let expected = stable_digest(&[&a.min(b).to_le_bytes()[..], &a.max(b).to_le_bytes()[..]]);
         assert_eq!(members, expected);
-        let key = aggregate_answer_key("top complaint", members, false, &model(), "agg-v1");
+        let key = aggregate_answer_key("top complaint", members, None, &model(), "agg-v1");
         assert_eq!(key.type_version, "top complaint");
         assert_eq!(key.field, "text");
         assert_eq!(key.input_digest, members);
         assert_eq!(key.prompt_version, "agg-v1");
-        let partial = aggregate_answer_key("top complaint", members, true, &model(), "agg-v1");
-        assert_eq!(partial.field, "text.partial");
+        let partial =
+            aggregate_answer_key("top complaint", members, Some(48_000), &model(), "agg-v1");
+        assert_eq!(partial.field, "text.partial.48000");
         assert_eq!(partial.input_digest, members);
     }
 
