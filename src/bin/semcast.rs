@@ -81,7 +81,7 @@ struct ServeArgs {
     voyage_model: String,
     /// Base URL of an OpenAI-compatible API (OpenAI, Azure
     /// `https://<resource>.openai.azure.com/openai/v1`, vLLM, llama.cpp,
-    /// LiteLLM, ...), up to and including `/v1`. Its host is part of every
+    /// LiteLLM, ...), up to and including `/v1`. Its host and path are part of every
     /// cached verdict's model id.
     #[arg(long, default_value = semcast::model::DEFAULT_OPENAI_URL)]
     openai_base_url: String,

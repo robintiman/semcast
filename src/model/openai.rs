@@ -7,12 +7,15 @@
 //!
 //! **Ids.** Verdicts are cached under [`ModelProvider::id`], and the same
 //! model name means different weights behind different gateways (a vLLM
-//! `qwen3` is not OpenRouter's). So the id names the endpoint's host:
-//! `openai/<host[:port]>/<model>`, e.g. `openai/api.openai.com/gpt-4.1-mini`
-//! or `openai/localhost:8080/qwen3`; the port is left out only when it is
-//! 443, so plain-HTTP port 80 shows. Scheme and path are left out: the same
-//! host behind another path prefix serves the same models. Moving a server
-//! to a new host invalidates its verdicts honestly. Embeddings are keyed the
+//! `qwen3` is not OpenRouter's). So the id names the endpoint:
+//! `openai/<host[:port]><path>/<model>`, e.g.
+//! `openai/api.openai.com/gpt-4.1-mini`, `openai/localhost:8080/qwen3` or
+//! `openai/gateway.ai.cloudflare.com/v1/acct/gw/groq/llama`. The host is
+//! lowercased; the port is left out only when it is 443, so plain-HTTP port
+//! 80 shows; the path drops trailing slashes and one trailing `/v1`, and is
+//! otherwise kept, since one gateway host serves different backends under
+//! different paths. The scheme is left out. Moving a server to a new host
+//! or path invalidates its verdicts honestly. Embeddings are keyed the
 //! same way by [`embed_id`](ModelProvider::embed_id), with the embed model.
 //!
 //! **Requests.** `temperature: 0`, so a cached verdict is not one sample
@@ -74,6 +77,9 @@ pub struct OpenAiProvider {
     base_url: String,
     /// `host[:port]` of `base_url`, part of every id (see the module docs).
     authority: String,
+    /// `authority` plus the base URL's path, as every id names it (see the
+    /// module docs).
+    endpoint: String,
     model: String,
     embed_model: Option<String>,
     api_key: Option<String>,
@@ -93,9 +99,11 @@ impl OpenAiProvider {
         let mut base_url = base_url.into();
         base_url.truncate(base_url.trim_end_matches('/').len());
         let authority = authority_of(&base_url)?;
+        let endpoint = endpoint_of(&base_url, &authority)?;
         Ok(Self {
             base_url,
             authority,
+            endpoint,
             model: model.into(),
             embed_model: None,
             api_key: None,
@@ -263,7 +271,7 @@ impl std::fmt::Debug for OpenAiProvider {
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
     fn id(&self) -> ModelId {
-        ModelId(format!("openai/{}/{}", self.authority, self.model))
+        ModelId(format!("openai/{}/{}", self.endpoint, self.model))
     }
 
     async fn complete(&self, requests: Vec<CompletionRequest>) -> Vec<Result<Completion>> {
@@ -277,7 +285,7 @@ impl ModelProvider for OpenAiProvider {
     /// The embed model, not the chat model: it made the vectors.
     fn embed_id(&self) -> ModelId {
         match &self.embed_model {
-            Some(model) => ModelId(format!("openai/{}/{model}", self.authority)),
+            Some(model) => ModelId(format!("openai/{}/{model}", self.endpoint)),
             None => self.id(),
         }
     }
@@ -324,6 +332,21 @@ fn authority_of(base_url: &str) -> Result<String> {
         Some(443) | None => host,
         Some(port) => format!("{host}:{port}"),
     })
+}
+
+/// `authority` plus the base URL's path, as ids name it: trailing slashes
+/// and one trailing `/v1` (the conventional default) dropped, the rest kept
+/// as written, since a gateway serves different backends under different
+/// paths (`.../openai` vs `.../groq`).
+fn endpoint_of(base_url: &str, authority: &str) -> Result<String> {
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|e| SemcastError::Model(format!("invalid OpenAI base URL {base_url:?}: {e}")))?;
+    let path = url.path().trim_end_matches('/');
+    let path = path
+        .strip_suffix("/v1")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    Ok(format!("{authority}{path}"))
 }
 
 /// Which optional parameters a server accepts, as far as its refusals have
@@ -395,10 +418,9 @@ impl Feature {
     fn words(self) -> &'static [&'static str] {
         match self {
             Feature::Temperature => &["temperature"],
-            // Also matches `top_logprobs`.
-            Feature::Logprobs => &["logprobs"],
+            Feature::Logprobs => &["logprobs", "top_logprobs"],
             Feature::MaxCompletionTokens => &["max_completion_tokens"],
-            Feature::Reasoning => &["reasoning"],
+            Feature::Reasoning => &["reasoning_effort", "reasoning"],
             Feature::TemplateKwargs => &["chat_template_kwargs"],
             Feature::Schema => &["response_format", "json_schema", "strict"],
         }
@@ -498,7 +520,7 @@ fn refused_feature(detail: &str, sent: Compat, request: &CompletionRequest) -> O
         let param = param.to_ascii_lowercase();
         if let Some(feature) = candidates
             .iter()
-            .find(|f| f.words().iter().any(|w| param.contains(w)))
+            .find(|f| f.words().iter().any(|w| find_word(&param, w).is_some()))
         {
             return Some(*feature);
         }
@@ -508,12 +530,24 @@ fn refused_feature(detail: &str, sent: Compat, request: &CompletionRequest) -> O
         .filter_map(|f| {
             f.words()
                 .iter()
-                .filter_map(|w| message.find(w))
+                .filter_map(|w| find_word(&message, w))
                 .min()
                 .map(|at| (at, f))
         })
         .min_by_key(|(at, _)| *at)
         .map(|(_, f)| f)
+}
+
+/// Where `word` first stands as a whole parameter name in `text`: not
+/// inside a longer identifier (`strict` in "restricted", `logprobs` in
+/// `top_logprobs` are no match).
+fn find_word(text: &str, word: &str) -> Option<usize> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(word).map(|(at, _)| at).find(|&at| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
 }
 
 /// The `/chat/completions` body for `request` under what the server takes.
@@ -748,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn id_names_the_host_and_port_not_the_path() {
+    fn id_names_the_endpoint_host_port_and_path() {
         let id = |url: &str| OpenAiProvider::new(url, "m").unwrap().id().0;
         assert_eq!(id("https://api.openai.com/v1"), "openai/api.openai.com/m");
         assert_eq!(id("https://API.openai.com/v1/"), "openai/api.openai.com/m");
@@ -764,8 +798,19 @@ mod tests {
         assert_ne!(id("http://vllm.lan/v1"), id("https://vllm.lan/v1"));
         assert_eq!(
             id("https://res.openai.azure.com/openai/v1"),
-            "openai/res.openai.azure.com/m"
+            "openai/res.openai.azure.com/openai/m"
         );
+        // A path past `/v1` names a backend: a gateway's routes differ.
+        assert_eq!(
+            id("https://gateway.ai.cloudflare.com/v1/acct/gw/openai"),
+            "openai/gateway.ai.cloudflare.com/v1/acct/gw/openai/m"
+        );
+        assert_ne!(
+            id("https://gateway.ai.cloudflare.com/v1/acct/gw/openai"),
+            id("https://gateway.ai.cloudflare.com/v1/acct/gw/groq")
+        );
+        assert_eq!(id("http://localhost:4000"), "openai/localhost:4000/m");
+        assert_eq!(id("http://localhost:4000/v1//"), "openai/localhost:4000/m");
         assert!(OpenAiProvider::new("not a url", "m").is_err());
     }
 
@@ -852,6 +897,40 @@ mod tests {
                 &req
             ),
             Some(Feature::TemplateKwargs)
+        );
+        // Words count whole: "restricted" is no refusal of `strict`, while
+        // a named `strict` or `top_logprobs` is.
+        let typed = request(Some(json!({"type": "object"})), true);
+        assert_eq!(
+            refused_feature(
+                r#"{"error":{"message":"Access to this model is restricted for your organization."}}"#,
+                all,
+                &typed
+            ),
+            None
+        );
+        assert_eq!(
+            refused_feature(r#"{"error":"'strict' is not supported here"}"#, all, &typed),
+            Some(Feature::Schema)
+        );
+        assert_eq!(
+            refused_feature(
+                &openai("top_logprobs", "top_logprobs must be at most 0"),
+                all,
+                &typed
+            ),
+            Some(Feature::Logprobs)
+        );
+        assert_eq!(
+            refused_feature(
+                &openai(
+                    "response_format.json_schema.strict",
+                    "Invalid schema for response_format 'answer'"
+                ),
+                all,
+                &typed
+            ),
+            Some(Feature::Schema)
         );
         // A prompt too long names token fields, but no step down fixes it.
         assert_eq!(
