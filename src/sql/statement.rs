@@ -105,6 +105,11 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
         parser.next_token(); // SEMANTIC
         return ddl::parse_semantic_refresh(parser, explain).map(ddl);
     }
+    if peek_nth_is_word(&df_parser.parser, 0, "INVALIDATE") {
+        let parser = &mut df_parser.parser;
+        parser.next_token(); // INVALIDATE
+        return ddl::parse_invalidate(parser).map(SemcastStatement::Ddl);
+    }
     if peek_nth_is_word(&df_parser.parser, 0, "ALTER")
         && peek_nth_is_word(&df_parser.parser, 1, "TABLE")
         && alters_a_semantic_column(&df_parser.parser)
@@ -191,6 +196,24 @@ mod tests {
             ddl_of("CREATE SEMANTIC INDEX ON meetings(transcript)"),
             index_on("meetings", "transcript"),
         );
+    }
+
+    #[test]
+    fn parses_invalidate_verdicts() {
+        assert_eq!(
+            ddl_of("INVALIDATE VERDICTS WHERE model_id = 'm' AND created_at < '2026-12-01'"),
+            SemanticDdl::InvalidateVerdicts {
+                predicate: Some("model_id = 'm' AND created_at < '2026-12-01'".to_owned()),
+            },
+        );
+        assert_eq!(
+            ddl_of("invalidate all verdicts;"),
+            SemanticDdl::InvalidateVerdicts { predicate: None },
+        );
+        let error = parse_semcast_statement("INVALIDATE VERDICTS")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WHERE is required"), "{error}");
     }
 
     #[test]

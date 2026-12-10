@@ -56,6 +56,9 @@ pub enum SemanticDdl {
     /// `[EXPLAIN] REFRESH SEMANTIC VIEW name`: pay ahead for every semantic
     /// question the view asks, or with `EXPLAIN`, quote it.
     RefreshView { name: String, explain: bool },
+    /// `INVALIDATE VERDICTS WHERE <predicate over semcast_verdicts>`, or
+    /// `INVALIDATE ALL VERDICTS` (`predicate: None`).
+    InvalidateVerdicts { predicate: Option<String> },
     /// `CREATE SEMANTIC PREDICATE name(params) AS template [CHEAP USING ...]`
     CreatePredicate {
         name: String,
@@ -225,6 +228,43 @@ pub fn parse_semantic_refresh(parser: &mut Parser, explain: bool) -> crate::Resu
         name: normalized(name),
         explain,
     })
+}
+
+/// Parse the tail of `INVALIDATE VERDICTS WHERE <expr>` or `INVALIDATE ALL
+/// VERDICTS` — `INVALIDATE` is already consumed. A bare `INVALIDATE
+/// VERDICTS` is refused: forgetting every paid-for answer must be said.
+pub fn parse_invalidate(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+    let invalidate_error = |message: String| {
+        crate::SemcastError::DataFusion(DataFusionError::Plan(format!(
+            "invalid INVALIDATE statement: {message}; expected INVALIDATE VERDICTS WHERE \
+             <predicate over semcast_verdicts> or INVALIDATE ALL VERDICTS"
+        )))
+    };
+    let all = peek_word(parser, "ALL");
+    if all {
+        parser.next_token();
+    }
+    expect_word(parser, "VERDICTS").map_err(invalidate_error)?;
+    let predicate = if all {
+        None
+    } else {
+        if !parser.parse_keyword(datafusion::sql::sqlparser::keywords::Keyword::WHERE) {
+            return Err(invalidate_error(
+                "a WHERE is required (INVALIDATE ALL VERDICTS forgets everything)".to_owned(),
+            ));
+        }
+        Some(
+            parser
+                .parse_expr()
+                .map_err(|e| invalidate_error(e.to_string()))?
+                .to_string(),
+        )
+    };
+    let _ = parser.consume_token(&Token::SemiColon);
+    parser
+        .expect_token(&Token::EOF)
+        .map_err(|e| invalidate_error(e.to_string()))?;
+    Ok(SemanticDdl::InvalidateVerdicts { predicate })
 }
 
 /// A possibly qualified table name, each part normalized, rejoined with `.`.

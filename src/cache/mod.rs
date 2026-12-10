@@ -6,6 +6,7 @@
 //! cache doubles as a checkpoint for resumed jobs.
 
 pub mod sqlite;
+pub mod table;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -107,6 +108,40 @@ impl AskStats {
 /// a row.
 pub type PruneCurve = Vec<(f64, f64)>;
 
+/// One stored answer, as `semcast_verdicts` lists it: its key's parts (the
+/// input only as part of [`row_key`](Self::row_key)), the answer, and when it
+/// was stored (Unix seconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredVerdict {
+    /// The store's row key: a digest of every [`CacheKey`] field.
+    pub row_key: [u8; 16],
+    pub type_version: String,
+    pub field: String,
+    pub model_id: String,
+    pub prompt_version: String,
+    pub value: CachedValue,
+    pub created_at: i64,
+}
+
+/// The store's row key for `key`: a digest of every field, so two keys
+/// differing anywhere never share a row. Durable: golden tests pin it.
+pub fn row_key(key: &CacheKey) -> [u8; 16] {
+    stable_digest(&[
+        key.type_version.as_bytes(),
+        key.field.as_bytes(),
+        &key.input_digest.to_le_bytes(),
+        key.model_id.0.as_bytes(),
+        key.prompt_version.as_bytes(),
+    ])
+    .to_le_bytes()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 pub trait SemanticCache: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &CacheKey) -> Option<CachedValue>;
     fn put(&self, key: CacheKey, value: CachedValue);
@@ -142,6 +177,19 @@ pub trait SemanticCache: std::fmt::Debug + Send + Sync {
     fn curve(&self, _key: u128) -> Option<PruneCurve> {
         None
     }
+
+    /// Every stored answer, for `semcast_verdicts`. A cache that can't list
+    /// its answers lists none. Blocking: call it off the async threads.
+    fn entries(&self) -> Vec<StoredVerdict> {
+        Vec::new()
+    }
+
+    /// Forget the answers under these [`row_key`]s, so the next query asks
+    /// again; returns how many were stored. Blocking, like
+    /// [`entries`](Self::entries).
+    fn delete_many(&self, _row_keys: &[[u8; 16]]) -> usize {
+        0
+    }
 }
 
 /// Process-local cache — enough for tests and single-session use. For one
@@ -149,6 +197,8 @@ pub trait SemanticCache: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryCache {
     entries: Mutex<HashMap<CacheKey, CachedValue>>,
+    /// When each entry was stored, Unix seconds.
+    created: Mutex<HashMap<CacheKey, i64>>,
     stats: Mutex<HashMap<u128, AskStats>>,
     curves: Mutex<HashMap<u128, PruneCurve>>,
 }
@@ -159,7 +209,45 @@ impl SemanticCache for InMemoryCache {
     }
 
     fn put(&self, key: CacheKey, value: CachedValue) {
+        self.created
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_insert_with(unix_now);
         self.entries.lock().unwrap().insert(key, value);
+    }
+
+    fn entries(&self) -> Vec<StoredVerdict> {
+        let created = self.created.lock().unwrap();
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| StoredVerdict {
+                row_key: row_key(key),
+                type_version: key.type_version.clone(),
+                field: key.field.clone(),
+                model_id: key.model_id.0.clone(),
+                prompt_version: key.prompt_version.clone(),
+                value: value.clone(),
+                created_at: created.get(key).copied().unwrap_or(0),
+            })
+            .collect()
+    }
+
+    fn delete_many(&self, row_keys: &[[u8; 16]]) -> usize {
+        let doomed: std::collections::HashSet<&[u8; 16]> = row_keys.iter().collect();
+        let mut entries = self.entries.lock().unwrap();
+        let mut created = self.created.lock().unwrap();
+        let before = entries.len();
+        entries.retain(|key, _| {
+            let keep = !doomed.contains(&row_key(key));
+            if !keep {
+                created.remove(key);
+            }
+            keep
+        });
+        before - entries.len()
     }
 
     fn record_stats(&self, question: u128, delta: AskStats) {

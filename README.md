@@ -642,6 +642,20 @@ SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;
 SELECT EXTRACT(products TEXT[] 'product names discussed' FROM transcript) FROM meetings;
 ```
 
+#### `semcast_verdicts`, `INVALIDATE VERDICTS`
+
+```sql
+SELECT expr_id, field, value, model_id, created_at FROM semcast_verdicts;
+INVALIDATE VERDICTS WHERE model_id = 'ollama/qwen3.8:27b' AND created_at < '2026-12-01';
+INVALIDATE ALL VERDICTS;
+```
+
+Every stored answer, one row each: `key`, `expr_id` (as `EXPLAIN` prints
+it), `type_version` (the condition or type unit), `field`, `value`,
+`model_id`, `prompt_version`, `is_error`, `created_at`. No document text.
+`INVALIDATE` deletes the rows its `WHERE` picks, so the next query asks
+again, and returns `invalidated`. A bare `INVALIDATE VERDICTS` is refused.
+
 #### `SUBMIT`, `CANCEL JOB`, `job_result()`
 
 ```sql

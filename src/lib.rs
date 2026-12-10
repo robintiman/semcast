@@ -247,6 +247,9 @@ pub(crate) async fn run_sql(
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
+                sql::ddl::SemanticDdl::InvalidateVerdicts { predicate } => {
+                    invalidate_verdicts(ctx, predicate.as_deref()).await
+                }
                 sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
                     let summary = refresh_semantic_index(paying, &table, &column).await?;
                     Ok(ctx.read_batch(refresh_summary_batch(summary))?)
@@ -513,6 +516,48 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
     }
 }
 
+/// `INVALIDATE VERDICTS`: select the keys the predicate picks from
+/// `semcast_verdicts`, delete them from the store, and answer with one row,
+/// `invalidated`. Statistics and pruning curves stay: they price plans and
+/// never decide a row.
+async fn invalidate_verdicts(ctx: &SessionContext, predicate: Option<&str>) -> Result<DataFrame> {
+    let runtime = index::runtime(ctx)?;
+    let select = format!(
+        "SELECT key FROM {} WHERE {}",
+        cache::table::TABLE_NAME,
+        predicate.unwrap_or("true")
+    );
+    let batches = ctx.sql(&select).await?.collect().await?;
+    let mut keys = Vec::new();
+    for batch in &batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("key is Utf8");
+        keys.extend(column.iter().flatten().filter_map(cache::table::parse_hex));
+    }
+    let cache = Arc::clone(runtime.cache());
+    let deleted = tokio::task::spawn_blocking(move || cache.delete_many(&keys))
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        datafusion::arrow::datatypes::Field::new(
+            "invalidated",
+            datafusion::arrow::datatypes::DataType::Int64,
+            false,
+        ),
+    ]));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+            deleted as i64,
+        ]))],
+    )
+    .expect("the count matches its schema");
+    Ok(ctx.read_batch(batch)?)
+}
+
 /// `REFRESH SEMANTIC INDEX`'s answer: one row of `added`, `removed`.
 fn refresh_summary_batch(summary: RefreshSummary) -> datafusion::arrow::array::RecordBatch {
     use datafusion::arrow::array::Int64Array;
@@ -755,6 +800,14 @@ impl SemcastContextBuilder {
         for udf in sql::extract_udf::extract_udfs(types) {
             ctx.register_udf(udf);
         }
+        // Registered on the catalog, which the rebuild below keeps.
+        ctx.register_table(
+            cache::table::TABLE_NAME,
+            Arc::new(cache::table::VerdictsTable::new(Arc::clone(
+                runtime.cache(),
+            ))),
+        )
+        .expect("semcast_verdicts registers on a fresh context");
         // Must stay last: it consumes and rebuilds the context (everything
         // registered above carries over via `new_from_existing`).
         ctx.enable_url_table()
