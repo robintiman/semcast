@@ -609,6 +609,7 @@ pub struct SemcastContextBuilder {
     catalog: Option<catalog::Catalog>,
     max_in_flight: usize,
     max_error_ratio: f64,
+    max_join_pairs: usize,
 }
 
 impl SemcastContextBuilder {
@@ -625,6 +626,7 @@ impl SemcastContextBuilder {
             catalog: None,
             max_in_flight: crate::model::DEFAULT_MAX_IN_FLIGHT,
             max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
+            max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
         }
     }
 
@@ -718,6 +720,17 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// The semantic join guard (default [`DEFAULT_MAX_JOIN_PAIRS`]): a join
+    /// asks every pair of distinct texts up to this many pairs; beyond it,
+    /// each left text only its nearest right texts by embedding, and with no
+    /// embedder the join is refused.
+    ///
+    /// [`DEFAULT_MAX_JOIN_PAIRS`]: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS
+    pub fn with_max_join_pairs(mut self, pairs: usize) -> Self {
+        self.max_join_pairs = pairs;
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -760,6 +773,7 @@ impl SemcastContextBuilder {
         if let Some(catalog) = self.catalog {
             runtime = runtime.with_catalog(catalog);
         }
+        runtime.set_max_join_pairs(self.max_join_pairs);
         // One runtime, two holders: the session config (where the physical
         // planner and the public API find it) and the means rewrite rule,
         // which needs the index map at plan time and has no route to a
@@ -799,6 +813,7 @@ impl SemcastContextBuilder {
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(sql::means_udf::means_udf());
+        ctx.register_udf(sql::match_udf::means_match_udf());
         ctx.register_udf(sql::confidence_udf::confidence_udf());
         ctx.register_udf(sql::rank_udf::relevance_udf());
         ctx.register_udf(sql::cluster_udf::meaning_of_udf());

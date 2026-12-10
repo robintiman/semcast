@@ -113,6 +113,16 @@ pub struct FunnelCounts {
     pub rank_model_calls: usize,
     pub rank_cache_hits: usize,
     pub rank_rows_failed: usize,
+    pub has_join: bool,
+    /// Distinct text pairs decided, by the store or a call.
+    pub join_pairs_considered: usize,
+    /// Distinct text pairs never asked: outside the top-k, or dropped by
+    /// the join's other conditions.
+    pub join_pairs_blocked: usize,
+    pub join_model_calls: usize,
+    pub join_cache_hits: usize,
+    /// Pairs the model failed on, joined as no match.
+    pub join_pairs_failed: usize,
     /// The statement's `MAX_CALLS` / `MAX_COST` ([`crate::model::cap`]),
     /// and what it has spent of them. Cost in millionths of a dollar.
     pub has_budget: bool,
@@ -153,6 +163,7 @@ impl FunnelCounts {
             || self.has_classify
             || self.has_cluster
             || self.has_distinct
+            || self.has_join
     }
 }
 
@@ -280,6 +291,16 @@ pub fn snapshot(plan: &Arc<dyn ExecutionPlan>) -> FunnelCounts {
                     counts.rank_model_calls += sent_calls(&metrics, "model_calls");
                     counts.rank_cache_hits += counter_total(&metrics, "cache_hits");
                     counts.rank_rows_failed += counter_total(&metrics, "rows_failed");
+                }
+            }
+            "SemJoinExec" => {
+                counts.has_join = true;
+                if let Some(metrics) = metrics {
+                    counts.join_pairs_considered += counter_total(&metrics, "pairs_considered");
+                    counts.join_pairs_blocked += counter_total(&metrics, "pairs_blocked");
+                    counts.join_model_calls += sent_calls(&metrics, "model_calls");
+                    counts.join_cache_hits += counter_total(&metrics, "cache_hits");
+                    counts.join_pairs_failed += counter_total(&metrics, "pairs_failed");
                 }
             }
             _ => unreachable!("semcast_nodes returns only semcast operators"),
@@ -494,6 +515,16 @@ pub fn render(counts: &FunnelCounts) -> String {
             ));
         }
     }
+    if counts.has_join {
+        parts.push(format!(
+            "join: {} pairs considered, {} blocked, {} model calls, {} cache hits, {} failed",
+            counts.join_pairs_considered,
+            counts.join_pairs_blocked,
+            counts.join_model_calls,
+            counts.join_cache_hits,
+            counts.join_pairs_failed,
+        ));
+    }
     if counts.has_budget {
         let mut spent = Vec::new();
         if let Some(max) = counts.budget_max_calls {
@@ -529,6 +560,7 @@ fn collect(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>)
             | "SemClassifyExec"
             | "SemClusterExec"
             | "SemDistinctExec"
+            | "SemJoinExec"
     ) {
         out.push(Arc::clone(plan));
     }
@@ -554,6 +586,22 @@ fn counter_total(metrics: &MetricsSet, name: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_reports_a_join() {
+        let counts = FunnelCounts {
+            has_join: true,
+            join_pairs_considered: 6,
+            join_pairs_blocked: 3,
+            join_model_calls: 4,
+            join_cache_hits: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            render(&counts),
+            "join: 6 pairs considered, 3 blocked, 4 model calls, 2 cache hits, 0 failed"
+        );
+    }
 
     #[test]
     fn render_reports_failed_labels_only_when_there_are_some() {

@@ -58,6 +58,7 @@ SQL text
 | `MEANS` (label / `CASE`) | same | `rewrite.rs` → `classify.rs` | `sem_classify.rs` | `classify.rs` |
 | `CONFIDENCE(… MEANS …)` | `confidence_udf.rs` | same (Filter/Sort lift in `rewrite.rs`) | `sem_classify.rs` (`YesProbability`) | `classify.rs` (`score_batch`) |
 | Semantic column | `ddl.rs`, `statement.rs` (`ALTER TABLE … SEMANTIC`) | `semantic_column.rs` (analyzer rule: scan → `MEANS` projection) | — | — |
+| `a MEANS b` (join) | `dialect.rs`, `match_udf.rs` | `rewrite.rs` (`rewrite_semantic_join`) | `sem_join.rs` | `join.rs` |
 | `RELEVANCE TO` | `dialect.rs`, `rank.rs`, `rank_udf.rs` | `rank.rs` | `sem_rank.rs` | `rank.rs` |
 | `GROUP BY MEANING OF` | `cluster.rs`, `cluster_udf.rs` | `cluster.rs` | `sem_cluster.rs` | `cluster.rs` |
 | `SEMANTIC DISTINCT ON` | `distinct.rs`, `distinct_udf.rs` | `distinct.rs` | `sem_distinct.rs` | `distinct.rs` |
@@ -129,7 +130,9 @@ candidates, and rows it doesn't cover are scored on full text).
 `MEANING OF` and `SEMANTIC DISTINCT ON` read document vectors (`EMBED`,
 `physical/doc_vectors.rs`): an index's own, and `SemanticIndex::vectors_of`
 for the rest, built the same way; a group's name is `AskType::Label`, keyed
-by its members (`answer_key_of_digest`). Every answer key is built in
+by its members (`answer_key_of_digest`). A semantic join's pair answer is
+`AskType::Bool` keyed by the ordered pair (`pair_answer_key`, prompt version
+`match-v1`). Every answer key is built in
 `src/semir/`.
 
 ### The funnel
@@ -222,7 +225,9 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   else (`NOT`, `OR`, `GROUP BY`, aggregate and window arguments, `ORDER BY`)
   it is lifted into a `SemClassify` column below the step
   (`rewrite.rs::lift_below`, `rewrite_lifted_filter`), one call per row
-  reaching it, shown by `EXPLAIN`. A JOIN condition, `UPDATE`/`DELETE`, and a
+  reaching it, shown by `EXPLAIN`. A `MEANS` comparing a column of each side
+  of an inner join is the join (`SemJoin`); any other JOIN condition that must
+  stay in the join, `UPDATE`/`DELETE`, and a
   marker reading another marker's output are plan-time errors. A label over
   NULL text is NULL, not `false`. `tests/binder_coverage.rs` measures the
   share of `tests/corpus/means.sql` that binds (the phase 2 gate, ≥90%).

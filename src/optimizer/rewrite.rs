@@ -1,6 +1,7 @@
 //! Rewrites `means(text, 'condition')` into the extension node its position
 //! calls for: a [`SemFilterNode`] in a `WHERE`, a [`SemClassifyNode`] in a
-//! `SELECT` list.
+//! `SELECT` list, a [`SemJoinNode`] in an inner join's `ON` when it compares
+//! a column of each side (`a.x MEANS b.y [FOR 'p'] [AT MOST n]`).
 //!
 //! One rule owns both because one rule has to own *where `means()` may
 //! appear* — split across two, they would have to agree on which one reports
@@ -9,6 +10,7 @@
 //!
 //! [`SemFilterNode`]: crate::logical::SemFilterNode
 //! [`SemClassifyNode`]: crate::logical::SemClassifyNode
+//! [`SemJoinNode`]: crate::logical::SemJoinNode
 
 use std::sync::Arc;
 
@@ -17,14 +19,17 @@ use datafusion::common::{Column, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
-use datafusion::logical_expr::{Expr, Extension, Filter, LogicalPlan, Projection};
+use datafusion::logical_expr::{
+    Expr, Extension, Filter, Join, JoinType, LogicalPlan, Operator, Projection,
+};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::index::registry::SemcastRuntime;
 use crate::logical::sem_classify::branch_column_name;
-use crate::logical::{SemClassifyNode, SemFilterNode};
+use crate::logical::{SemClassifyNode, SemFilterNode, SemJoinNode};
 use crate::sql::confidence_udf::CONFIDENCE_UDF_NAME;
+use crate::sql::match_udf::MEANS_MATCH_UDF_NAME;
 use crate::sql::means_udf::MEANS_UDF_NAME;
 
 /// Finds `means(..)` calls inside `Filter` predicates, splits them out of the
@@ -98,6 +103,34 @@ impl OptimizerRule for MeansRewriteRule {
         for expr in plan.expressions() {
             reject_nested_markers(&expr)?;
         }
+        // `a.x MEANS b.y` written in a WHERE over an inner join: join on it.
+        let plan = match plan {
+            LogicalPlan::Filter(filter) if self.holds_pair(&filter)? => {
+                return self.rewrite_pair_filter(filter);
+            }
+            other => other,
+        };
+        // An outer join on one: refused by name, not as a misplaced MEANS.
+        if let LogicalPlan::Join(join) = &plan
+            && join.join_type != JoinType::Inner
+            && let Some(filter) = &join.filter
+        {
+            for conjunct in split_conjunction(filter) {
+                pair_condition(conjunct, join)?;
+            }
+        }
+        if !matches!(&plan, LogicalPlan::Join(join) if join.join_type == JoinType::Inner) {
+            for expr in plan.expressions() {
+                if expr.exists(|e| Ok(is_match_call(e)))? {
+                    return plan_err!(
+                        "FOR and AT MOST belong to a semantic join: a.x MEANS b.y [FOR \
+                         'relation'] [AT MOST n] as an inner JOIN ON condition, comparing \
+                         a column of each side (found it in a {} node)",
+                        plan.display()
+                    );
+                }
+            }
+        }
         // A MEANS in a SELECT list labels rows rather than dropping them.
         if let LogicalPlan::Projection(projection) = plan {
             return crate::optimizer::classify::rewrite_projection(projection);
@@ -108,7 +141,7 @@ impl OptimizerRule for MeansRewriteRule {
         // condition, so take the marked ones back out into a filter above.
         let plan = match plan {
             LogicalPlan::Join(join)
-                if join.join_type == datafusion::logical_expr::JoinType::Inner
+                if join.join_type == JoinType::Inner
                     && join
                         .filter
                         .as_ref()
@@ -237,18 +270,136 @@ impl MeansRewriteRule {
     /// both sides' columns, which DataFusion pushed down from the `WHERE`):
     /// the join keeps its other conditions, and the marked ones filter its
     /// output, rewritten at once so nothing pushes them back.
-    fn rewrite_join_filter(
-        &self,
-        mut join: datafusion::logical_expr::Join,
-    ) -> Result<Transformed<LogicalPlan>> {
-        let (marked, rest): (Vec<Expr>, Vec<Expr>) =
-            split_conjunction_owned(join.filter.take().expect("checked by the caller"))
-                .into_iter()
-                .partition(|conjunct| contains_means(conjunct).unwrap_or(false));
+    ///
+    /// A `MEANS` comparing a column of each side is the join itself: see
+    /// [`Self::rewrite_semantic_join`].
+    fn rewrite_join_filter(&self, mut join: Join) -> Result<Transformed<LogicalPlan>> {
+        let mut pairs = Vec::new();
+        let mut marked = Vec::new();
+        let mut rest = Vec::new();
+        for conjunct in split_conjunction_owned(join.filter.take().expect("checked by the caller"))
+        {
+            if let Some(pair) = pair_condition(&conjunct, &join)? {
+                pairs.push(pair);
+            } else if contains_means(&conjunct)? {
+                marked.push(conjunct);
+            } else {
+                rest.push(conjunct);
+            }
+        }
         join.filter = conjunction(rest);
-        let predicate = conjunction(marked).expect("the join filter holds a MEANS");
-        let filter = Filter::try_new(predicate, Arc::new(LogicalPlan::Join(join)))?;
+        let plan = if pairs.is_empty() {
+            LogicalPlan::Join(join)
+        } else {
+            self.rewrite_semantic_join(join, pairs)?
+        };
+        let Some(predicate) = conjunction(marked) else {
+            return Ok(Transformed::yes(plan));
+        };
+        let filter = Filter::try_new(predicate, Arc::new(plan))?;
         Ok(Transformed::yes(self.rewrite_any_filter(filter)?.data))
+    }
+
+    /// Whether a `WHERE` over an inner join holds a pair condition as a
+    /// top-level `AND` conjunct.
+    fn holds_pair(&self, filter: &Filter) -> Result<bool> {
+        let LogicalPlan::Join(join) = filter.input.as_ref() else {
+            return Ok(false);
+        };
+        if join.join_type != JoinType::Inner {
+            return Ok(false);
+        }
+        for conjunct in split_conjunction(&filter.predicate) {
+            if pair_condition(conjunct, join)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Move a `WHERE`'s pair conditions into the inner join below, which an
+    /// inner join's semantics allow, and join on them; the rest of the
+    /// predicate filters the join's output as before.
+    fn rewrite_pair_filter(&self, filter: Filter) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Join(mut join) = Arc::unwrap_or_clone(filter.input) else {
+            unreachable!("holds_pair checked the input");
+        };
+        let mut rest = Vec::new();
+        let mut moved: Vec<Expr> = join.filter.take().into_iter().collect();
+        for conjunct in split_conjunction_owned(filter.predicate) {
+            if pair_condition(&conjunct, &join)?.is_some() {
+                moved.push(conjunct);
+            } else {
+                rest.push(conjunct);
+            }
+        }
+        join.filter = conjunction(moved);
+        let plan = self.rewrite_join_filter(join)?.data;
+        let Some(predicate) = conjunction(rest) else {
+            return Ok(Transformed::yes(plan));
+        };
+        let filter = Filter::try_new(predicate, Arc::new(plan))?;
+        Ok(Transformed::yes(self.rewrite_any_filter(filter)?.data))
+    }
+
+    /// An inner join on `a.x MEANS b.y`: a [`SemJoinNode`] whose left input
+    /// is the side the `MEANS` left-hand side reads (the pair is ordered),
+    /// with the join's other conditions, equality keys included, as its
+    /// residual. A projection restores the join's column order when the
+    /// `MEANS` read the sides the other way round.
+    fn rewrite_semantic_join(&self, join: Join, mut pairs: Vec<Pair>) -> Result<LogicalPlan> {
+        if pairs.len() > 1 {
+            return plan_err!(
+                "a join takes one MEANS between its two sides; ask the other as a MEANS \
+                 over a computed text (a.x || ' ' || b.y MEANS '...') in a WHERE"
+            );
+        }
+        let pair = pairs.pop().expect("one pair");
+        let mut residual: Vec<Expr> = join
+            .on
+            .iter()
+            .map(|(l, r)| {
+                let op = match join.null_equality {
+                    datafusion::common::NullEquality::NullEqualsNothing => Operator::Eq,
+                    datafusion::common::NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+                };
+                Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+                    Box::new(l.clone()),
+                    op,
+                    Box::new(r.clone()),
+                ))
+            })
+            .collect();
+        residual.extend(
+            join.filter
+                .clone()
+                .map(split_conjunction_owned)
+                .unwrap_or_default(),
+        );
+        let (first, second) = if pair.lhs_on_left {
+            (join.left.clone(), join.right.clone())
+        } else {
+            (join.right.clone(), join.left.clone())
+        };
+        let node = SemJoinNode::try_new(
+            Arc::unwrap_or_clone(first),
+            Arc::unwrap_or_clone(second),
+            pair.lhs,
+            pair.rhs,
+            pair.instruction.as_deref(),
+            pair.at_most,
+            conjunction(residual),
+        )?;
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        });
+        if pair.lhs_on_left {
+            return Ok(plan);
+        }
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            passthrough_columns(&LogicalPlan::Join(join)),
+            Arc::new(plan),
+        )?))
     }
 
     /// A `WHERE` with a `MEANS` used as a value rather than as a top-level
@@ -665,6 +816,117 @@ pub fn apply_recall(
     Ok(transformed.data)
 }
 
+/// A semantic join condition, taken apart.
+struct Pair {
+    lhs: Expr,
+    rhs: Expr,
+    /// Whether `lhs` reads the join's left input (else its right).
+    lhs_on_left: bool,
+    instruction: Option<String>,
+    at_most: Option<usize>,
+}
+
+/// `conjunct` as a semantic join condition over `join`'s two sides: a
+/// `means_match()`, or a `means()` whose second argument is not a string
+/// literal, each side reading one input. `None` for anything else, so a
+/// `means(text, other_column)` over one table keeps its old error.
+fn pair_condition(conjunct: &Expr, join: &Join) -> Result<Option<Pair>> {
+    let Expr::ScalarFunction(call) = conjunct else {
+        return Ok(None);
+    };
+    let name = call.func.name();
+    let is_match = name == MEANS_MATCH_UDF_NAME;
+    if !(is_match || name == MEANS_UDF_NAME) || call.args.len() < 2 {
+        return Ok(None);
+    }
+    if !is_match && is_string_literal(&call.args[1]) {
+        return Ok(None);
+    }
+    let side = |expr: &Expr| -> Option<bool> {
+        let columns = expr.column_refs();
+        if columns.is_empty() {
+            return None;
+        }
+        if columns.iter().all(|c| join.left.schema().has_column(c)) {
+            Some(true)
+        } else if columns.iter().all(|c| join.right.schema().has_column(c)) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let (lhs, rhs) = (&call.args[0], &call.args[1]);
+    let lhs_on_left = match (side(lhs), side(rhs)) {
+        (Some(l), Some(r)) if l != r => l,
+        _ if is_match => {
+            return plan_err!(
+                "a semantic join compares a column of each side: a.x MEANS b.y [FOR \
+                 '...'] [AT MOST n], got {conjunct}"
+            );
+        }
+        _ => return Ok(None),
+    };
+    if join.join_type != JoinType::Inner {
+        return plan_err!(
+            "a semantic join (a.x MEANS b.y) is an inner join for now; outer semantic \
+             joins are not supported"
+        );
+    }
+    if !is_match && call.args.len() > 2 {
+        return plan_err!(
+            "WITH RECALL doesn't certify a semantic join yet: drop WITH RECALL, or \
+             bound the join's cost with AT MOST n"
+        );
+    }
+    let (instruction, at_most) = if is_match {
+        let instruction = match call.args.get(2) {
+            Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) if !s.trim().is_empty() => {
+                Some(s.clone())
+            }
+            Some(Expr::Literal(ScalarValue::Utf8(_), _)) => None,
+            other => {
+                return plan_err!(
+                    "the third argument of means_match() must be a string literal, got {other:?}"
+                );
+            }
+        };
+        let at_most = match call.args.get(3) {
+            Some(Expr::Literal(ScalarValue::Int64(Some(k)), _)) if *k > 0 => Some(*k as usize),
+            Some(Expr::Literal(ScalarValue::Int64(Some(0) | None), _)) => None,
+            other => {
+                return plan_err!(
+                    "the fourth argument of means_match() must be a positive integer \
+                     literal, got {other:?}"
+                );
+            }
+        };
+        (instruction, at_most)
+    } else {
+        (None, None)
+    };
+    Ok(Some(Pair {
+        lhs: lhs.clone(),
+        rhs: rhs.clone(),
+        lhs_on_left,
+        instruction,
+        at_most,
+    }))
+}
+
+fn is_string_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_),
+            _
+        )
+    )
+}
+
+pub(crate) fn is_match_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(f) if f.func.name() == MEANS_MATCH_UDF_NAME)
+}
+
 pub(crate) fn is_means_call(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(f) if f.func.name() == MEANS_UDF_NAME)
 }
@@ -676,7 +938,7 @@ pub(crate) fn is_confidence_call(expr: &Expr) -> bool {
 /// Any semcast marker that must be rewritten before execution: a `means()`,
 /// or a `confidence()` (which wraps one).
 pub(crate) fn contains_means(expr: &Expr) -> Result<bool> {
-    expr.exists(|e| Ok(is_means_call(e) || is_confidence_call(e)))
+    expr.exists(|e| Ok(is_means_call(e) || is_confidence_call(e) || is_match_call(e)))
 }
 
 /// A `MEANS` or `CONFIDENCE()` must read text from the table, never another
