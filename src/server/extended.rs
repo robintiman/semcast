@@ -78,8 +78,18 @@ impl QueryParser for SemcastQueryParser {
             ))));
         }
         let sql = statements.first().copied().unwrap_or_default().to_owned();
+        let placeholders = params::scan(&sql);
+        if !params::postgres_agrees(&sql, &placeholders) {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                "42601".to_owned(),
+                "this statement's quoting reads differently in Postgres SQL, so its \
+                 parameters can't be bound safely; use plain '...' strings around them"
+                    .to_owned(),
+            ))));
+        }
         Ok(Prepared {
-            placeholders: params::scan(&sql),
+            placeholders,
             sql,
             described: Arc::default(),
         })

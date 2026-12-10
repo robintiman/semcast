@@ -169,7 +169,7 @@ pub fn split_statements(input: &str) -> Vec<&str> {
 
 /// Byte index just past a `'...'` or `"..."` run starting at `open`.
 /// Doubling the delimiter (`''`, `""`) escapes it.
-pub(super) fn skip_quoted(bytes: &[u8], open: usize) -> usize {
+fn skip_quoted(bytes: &[u8], open: usize) -> usize {
     let quote = bytes[open];
     let mut i = open + 1;
     while i < bytes.len() {
@@ -187,7 +187,7 @@ pub(super) fn skip_quoted(bytes: &[u8], open: usize) -> usize {
 
 /// Byte index just past `$tag$...$tag$` starting at `open`, or `open + 1`
 /// if this `$` doesn't begin a dollar quote (e.g. `$1` placeholders).
-pub(super) fn skip_dollar_quoted(input: &str, open: usize) -> usize {
+fn skip_dollar_quoted(input: &str, open: usize) -> usize {
     let rest = &input[open + 1..];
     let Some(tag_len) = rest
         .find('$')
@@ -204,7 +204,7 @@ pub(super) fn skip_dollar_quoted(input: &str, open: usize) -> usize {
 
 /// Byte index just past a `/* ... */` run starting at `open`; Postgres block
 /// comments nest.
-pub(super) fn skip_block_comment(bytes: &[u8], open: usize) -> usize {
+fn skip_block_comment(bytes: &[u8], open: usize) -> usize {
     let mut depth = 0;
     let mut i = open;
     while i < bytes.len() {

@@ -137,7 +137,10 @@ fn encode_batch(
     let options = FormatOptions::new()
         .with_timestamp_format(Some(TIMESTAMP_FORMAT))
         .with_timestamp_tz_format(Some(TIMESTAMP_TZ_FORMAT))
-        .with_date_format(Some(DATE_FORMAT));
+        .with_date_format(Some(DATE_FORMAT))
+        // Arrow renders `Date64` with the datetime format; it is declared
+        // `date`, so it prints (and parses back for binary) as one.
+        .with_datetime_format(Some(DATE_FORMAT));
     let formatters = batch
         .columns()
         .iter()
@@ -252,6 +255,119 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{Field, TimeUnit};
     use futures::StreamExt;
+
+    fn cells(response: Response) -> Vec<Vec<Option<Vec<u8>>>> {
+        let Response::Query(mut query) = response else {
+            panic!("expected a query response");
+        };
+        let mut rows = Vec::new();
+        while let Some(row) = futures::executor::block_on(query.data_rows.next()) {
+            let row = row.unwrap();
+            let data: &[u8] = row.data.as_ref();
+            let mut off = 0;
+            let mut cells = Vec::new();
+            for _ in 0..row.field_count {
+                let len = i32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                off += 4;
+                if len < 0 {
+                    cells.push(None);
+                } else {
+                    cells.push(Some(data[off..off + len as usize].to_vec()));
+                    off += len as usize;
+                }
+            }
+            rows.push(cells);
+        }
+        rows
+    }
+
+    /// Binary values byte for byte as Postgres sends them: timestamps in
+    /// microseconds since 2000-01-01 (UTC for `timestamptz`, whatever the
+    /// column's zone), dates in days since then, numerics as base-10000
+    /// digits with weight, sign and scale, and integers at the width their
+    /// declared OID says.
+    #[test]
+    fn binary_values_match_postgres() {
+        use datafusion::arrow::array::{
+            Date64Array, Decimal128Array, Float32Array, Int8Array, UInt32Array,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new(
+                "tz",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into())),
+                true,
+            ),
+            Field::new("d", DataType::Date32, true),
+            Field::new("d64", DataType::Date64, true),
+            Field::new("n", DataType::Decimal128(10, 3), true),
+            Field::new("f", DataType::Float32, true),
+            Field::new("i", DataType::Int8, true),
+            Field::new("u", DataType::UInt32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                // 2000-01-01 00:00:01.5 and 1999-12-31 23:59:59.
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(946_684_801_500_000),
+                    Some(946_684_799_000_000),
+                ])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(946_684_800_000_000), None])
+                        .with_timezone("+02:00"),
+                ),
+                // 2000-01-02 and 1999-12-31.
+                Arc::new(Date32Array::from(vec![Some(10_958), Some(10_956)])),
+                Arc::new(Date64Array::from(vec![
+                    Some(946_771_200_000),
+                    Some(946_598_400_000),
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(-12_345_678), Some(5)])
+                        .with_precision_and_scale(10, 3)
+                        .unwrap(),
+                ),
+                Arc::new(Float32Array::from(vec![Some(f32::NAN), Some(-0.5)])),
+                Arc::new(Int8Array::from(vec![Some(-3), None])),
+                Arc::new(UInt32Array::from(vec![Some(u32::MAX), Some(0)])),
+            ],
+        )
+        .unwrap();
+        let rows = cells(rows_response_as(&schema, &[batch], &Format::UnifiedBinary).unwrap());
+        let be8 = |v: i64| Some(v.to_be_bytes().to_vec());
+        let be4 = |v: i32| Some(v.to_be_bytes().to_vec());
+        // numeric: ndigits, weight, sign, dscale, then base-10000 digits.
+        let numeric = |words: &[i16]| Some(words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        assert_eq!(
+            rows[0],
+            vec![
+                be8(1_500_000),
+                be8(0),
+                be4(1),
+                be4(1),
+                // -12345.678 = -(1 2345 . 6780)
+                numeric(&[3, 1, 0x4000, 3, 1, 2345, 6780]),
+                Some(f32::NAN.to_be_bytes().to_vec()),
+                Some((-3i16).to_be_bytes().to_vec()),
+                be8(i64::from(u32::MAX)),
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            vec![
+                be8(-1_000_000),
+                None,
+                be4(-1),
+                be4(-1),
+                // 0.005
+                numeric(&[1, -1, 0, 3, 50]),
+                Some((-0.5f32).to_be_bytes().to_vec()),
+                None,
+                be8(0),
+            ]
+        );
+    }
 
     fn text_cells(response: Response) -> Vec<Vec<Option<String>>> {
         let Response::Query(mut query) = response else {

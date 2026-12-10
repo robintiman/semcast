@@ -689,6 +689,237 @@ async fn session_chatter_and_errors_over_the_extended_protocol() {
     assert_eq!(rows[0].get::<_, i64>(0), 42);
 }
 
+/// A parameter sent in text format whatever its declared type, so a test
+/// can bind `1; DROP TABLE t` to an `int8` the way a hand-rolled client
+/// could.
+#[derive(Debug)]
+struct RawText<'a>(&'a str);
+
+impl tokio_postgres::types::ToSql for RawText<'_> {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+async fn victims_left(client: &tokio_postgres::Client) -> i64 {
+    client
+        .query("SELECT count(*) FROM victims", &[])
+        .await
+        .unwrap()[0]
+        .get(0)
+}
+
+/// Bound values are written into the statement as literals; none of these
+/// may end its literal, start a comment, or run a second statement, and
+/// every one must come back byte for byte.
+#[tokio::test]
+async fn hostile_parameters_round_trip_and_run_nothing() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    client
+        .simple_query(
+            "CREATE TABLE victims AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, body)",
+        )
+        .await
+        .unwrap();
+
+    let hostile = [
+        "x'; DROP TABLE victims; --",
+        "x' OR '1'='1",
+        r"\",
+        r"\'; DROP TABLE victims; --",
+        "'",
+        "''",
+        "$$; DROP TABLE victims; $$",
+        "$q$; DROP TABLE victims; $q$",
+        "$1",
+        "$2",
+        "/*",
+        "*/; DROP TABLE victims; /*",
+        "-- comment",
+        ";",
+        "U&'\\0041'",
+        "E'\\''",
+        "]'; DROP TABLE victims; --",
+        "åäö \u{1F600}",
+        "line\nbreak\r\n",
+        "",
+    ];
+    for value in hostile {
+        // Text slot, ordinary slot, binary and text format, and twice in
+        // one statement with a placeholder whose number prefixes another.
+        let rows = client
+            .query(
+                "SELECT $1 AS a, $10 AS b FROM (SELECT 1) t WHERE $2 = $2 AND $3 = $3 AND $4 = $4 \
+                 AND $5 = $5 AND $6 = $6 AND $7 = $7 AND $8 = $8 AND $9 = $9",
+                &[
+                    &value, &"2", &"3", &"4", &"5", &"6", &"7", &"8", &"9", &value,
+                ],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+        assert_eq!(rows[0].get::<_, &str>(0), value);
+        assert_eq!(rows[0].get::<_, &str>(1), value);
+        let rows = client
+            .query_typed("SELECT $1", &[(&RawText(value), Type::TEXT)])
+            .await
+            .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+        assert_eq!(rows[0].get::<_, &str>(0), value);
+        let none = client
+            .query("SELECT id FROM victims WHERE body = $1", &[&value])
+            .await
+            .unwrap();
+        assert!(none.is_empty(), "{value:?} matched a row");
+    }
+    assert_eq!(victims_left(&client).await, 2);
+
+    // Numbers must be numbers, whatever arrives in text format.
+    for value in [
+        "1; DROP TABLE victims",
+        "1 OR 1=1",
+        "0x10",
+        "1)",
+        "1 --",
+        "(1)",
+        "",
+    ] {
+        let error = client
+            .query_typed(
+                "SELECT id FROM victims WHERE id = $1",
+                &[(&RawText(value), Type::INT8)],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.as_db_error().is_some(), "{value:?}: {error:?}");
+    }
+    for (value, expect) in [(" +2 ", vec![2i64]), ("-1", vec![]), ("2e0", vec![2])] {
+        let rows = client
+            .query_typed(
+                "SELECT id FROM victims WHERE id = $1",
+                &[(&RawText(value), Type::INT8)],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+        assert_eq!(
+            rows.iter().map(|r| r.get::<_, i64>(0)).collect::<Vec<_>>(),
+            expect,
+            "{value:?}"
+        );
+    }
+    // `-$1` with a negative value stays arithmetic, not a `--` comment.
+    let rows = client
+        .query_typed(
+            "SELECT 1-$1 AS n",
+            &[(&RawText("-1; DROP TABLE victims"), Type::INT8)],
+        )
+        .await;
+    assert!(rows.is_err());
+    let rows = client
+        .query_typed("SELECT 1-$1 AS n", &[(&RawText("-1"), Type::INT8)])
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, i64>(0), 2);
+    // A float may be NaN or infinite, and nothing else that isn't a number.
+    let rows = client
+        .query_typed(
+            "SELECT CAST($1 AS DOUBLE) AS x",
+            &[(&RawText("NaN"), Type::FLOAT8)],
+        )
+        .await
+        .unwrap();
+    assert!(rows[0].get::<_, f64>(0).is_nan());
+    assert!(
+        client
+            .query_typed(
+                "SELECT CAST($1 AS DOUBLE) AS x",
+                &[(&RawText("NaN'); DROP TABLE victims; --"), Type::FLOAT8)],
+            )
+            .await
+            .is_err()
+    );
+    // A semantic knob takes a number only.
+    assert!(
+        client
+            .query(
+                "SELECT id FROM victims WHERE body MEANS $1 WITH RECALL $2",
+                &[&"a", &"0.9; DROP TABLE victims"],
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(victims_left(&client).await, 2);
+}
+
+/// `$n` inside a literal or comment of the statement is text, not a
+/// parameter, by the parser's own reading of where the literal ends.
+#[tokio::test]
+async fn placeholders_in_literals_and_comments_are_left_alone() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    let rows = client
+        .query(
+            "SELECT '$1' AS a, $1 AS b, 'it''s $1' AS c /* $1 */ -- $1",
+            &[&"v"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, &str>(0), "$1");
+    assert_eq!(rows[0].get::<_, &str>(1), "v");
+    assert_eq!(rows[0].get::<_, &str>(2), "it's $1");
+
+    // A `$1` inside a dollar-quoted string is part of it: the statement
+    // takes no parameter. (Bound into it, a value would be planned as SQL.)
+    let statement = client.prepare("SELECT $q$ it's $1 $q$ AS a").await.unwrap();
+    assert!(statement.params().is_empty());
+    let rows = client.query(&statement, &[]).await.unwrap();
+    assert_eq!(rows[0].get::<_, &str>(0), " it's $1 ");
+
+    // Quoting Postgres would read differently can't take parameters.
+    let error = client
+        .prepare("SELECT Q'[']' AS a, $1 AS b, 'x' AS c FROM pg_catalog.pg_class --'")
+        .await
+        .unwrap_err();
+    assert!(error.as_db_error().is_some(), "{error:?}");
+}
+
+/// A Postgres client's "transaction" is a no-op, but an error inside one
+/// leaves the reported status failed until ROLLBACK, as Postgres does.
+#[tokio::test]
+async fn rollback_clears_a_failed_transaction() {
+    let (mut client, _) = connect(Arc::new(MockModel::default())).await;
+    {
+        let transaction = client.transaction().await.unwrap();
+        assert!(
+            transaction
+                .query("SELECT * FROM missing", &[])
+                .await
+                .is_err()
+        );
+        transaction.rollback().await.unwrap();
+    }
+    let rows = client.query("SELECT 1", &[]).await.unwrap();
+    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    client
+        .batch_execute("BEGIN; SELECT * FROM missing")
+        .await
+        .unwrap_err();
+    client.batch_execute("ROLLBACK").await.unwrap();
+    client.batch_execute("SELECT 1").await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a running Ollama server with a pulled model"]
 async fn live_ollama_means_query_over_the_wire() {

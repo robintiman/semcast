@@ -284,33 +284,49 @@ pub(super) fn user_error(error: &crate::SemcastError) -> ErrorInfo {
     ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), error.to_string())
 }
 
-/// `batches` cast to the `described` column types. A result whose column
-/// count differs (the table changed since Describe) is left as it is.
+/// `batches` cast to the Postgres types Describe promised. A result whose
+/// column count differs (the table changed since Describe) is left as it
+/// is. A column described as untyped (`SELECT $1`: DataFusion's `Null`) was
+/// promised as `text`, so it is sent as text.
 fn conform(
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
     described: &SchemaRef,
 ) -> datafusion::error::Result<(SchemaRef, Vec<RecordBatch>)> {
-    let same = schema.fields().len() != described.fields().len()
-        || schema
-            .fields()
-            .iter()
-            .zip(described.fields())
-            .all(|(have, want)| have.data_type() == want.data_type());
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    if schema.fields().len() != described.fields().len() {
+        return Ok((SchemaRef::clone(schema), batches));
+    }
+    let target = |field: &Field| match field.data_type() {
+        DataType::Null => DataType::Utf8,
+        other => other.clone(),
+    };
+    let same = schema
+        .fields()
+        .iter()
+        .zip(described.fields())
+        .all(|(have, want)| encode::pg_type(have.data_type()) == encode::pg_type(&target(want)));
     if same {
         return Ok((SchemaRef::clone(schema), batches));
     }
+    let conformed: SchemaRef = Arc::new(Schema::new(
+        described
+            .fields()
+            .iter()
+            .map(|want| Field::new(want.name(), target(want), true))
+            .collect::<Vec<_>>(),
+    ));
     let batches = batches
         .into_iter()
         .map(|batch| {
             let columns = batch
                 .columns()
                 .iter()
-                .zip(described.fields())
+                .zip(conformed.fields())
                 .map(|(column, field)| cast(column, field.data_type()))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(RecordBatch::try_new(SchemaRef::clone(described), columns)?)
+            Ok(RecordBatch::try_new(SchemaRef::clone(&conformed), columns)?)
         })
         .collect::<datafusion::error::Result<Vec<_>>>()?;
-    Ok((SchemaRef::clone(described), batches))
+    Ok((conformed, batches))
 }

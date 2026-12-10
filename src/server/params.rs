@@ -14,8 +14,11 @@
 //!
 //! Every literal is built from a value checked against its type: numbers
 //! must parse as numbers, everything else is single-quoted with `'`
-//! doubled (the dialect has no backslash escapes), so no bound value can
-//! change the statement's shape.
+//! doubled and spaced off its neighbours (neither semcast's dialect nor
+//! Postgres's treats a backslash in a plain `'…'` as an escape, and a
+//! space keeps a prefix like `E` or `U&` from attaching), so no bound value
+//! can change the statement's shape. Placeholders are found by the
+//! dialect's own tokenizer, so none inside a literal or comment is touched.
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use pgwire::api::Type;
@@ -23,7 +26,11 @@ use pgwire::api::portal::Portal;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use rust_decimal::Decimal;
 
-use super::router::{skip_block_comment, skip_dollar_quoted, skip_quoted};
+use datafusion::sql::sqlparser::dialect::{Dialect, PostgreSqlDialect};
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+
+use crate::sql::SemcastDialect;
+use crate::sql::head::{byte_offset, line_offsets};
 
 /// What a placeholder's position takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,73 +55,81 @@ pub struct Placeholder {
     pub slot: Slot,
 }
 
-/// Every `$n` outside quotes and comments, in order.
-pub fn scan(sql: &str) -> Vec<Placeholder> {
-    let bytes = sql.as_bytes();
+/// Every `$n` placeholder token, in order, as `dialect` tokenizes `sql`;
+/// `None` if it doesn't tokenize.
+///
+/// The parser's own tokenizer decides what is a placeholder, so a `$1`
+/// inside any literal the dialect knows (`'…'`, `E'\'…'`, `Q'[…]'`,
+/// `$tag$…$tag$`, comments) is never substituted: a hand-rolled scan that
+/// disagreed with the parser about where a string ends would let a bound
+/// value's quotes close it.
+fn scan_with(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Placeholder>> {
+    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().ok()?;
+    let offsets = line_offsets(sql);
     let mut found = Vec::new();
-    // The two words before the current position, nearest first; any other
-    // token clears them.
+    // The two words before the current token, nearest first; any other
+    // token clears them. Comments are whitespace to the tokenizer.
     let mut previous: [Option<String>; 2] = [None, None];
-    let push = |previous: &mut [Option<String>; 2], word: Option<String>| {
-        previous[1] = previous[0].take();
-        previous[0] = word;
-    };
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        match byte {
-            b'$' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let mut end = i + 1;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
-                    end += 1;
-                }
-                let slot = slot_after(&previous);
-                if let Ok(index @ 1..) = sql[i + 1..end].parse::<usize>() {
+    for token in &tokens {
+        let word = match &token.token {
+            Token::Whitespace(_) => continue,
+            Token::Placeholder(text) => {
+                if let Some(Ok(index @ 1..)) = text
+                    .strip_prefix('$')
+                    .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::parse::<usize>)
+                {
+                    let start = byte_offset(
+                        sql,
+                        &offsets,
+                        token.span.start.line,
+                        token.span.start.column,
+                    )?;
+                    let end = start + text.len();
+                    // The token must be exactly the text it came from.
+                    if sql.get(start..end) != Some(text.as_str()) {
+                        return None;
+                    }
                     found.push(Placeholder {
-                        start: i,
+                        start,
                         end,
                         index,
-                        slot,
+                        slot: slot_after(&previous),
                     });
                 }
-                push(&mut previous, None);
-                i = end;
+                None
             }
-            b'\'' | b'"' => {
-                i = skip_quoted(bytes, i);
-                push(&mut previous, None);
+            Token::Word(word) if word.quote_style.is_none() => {
+                Some(word.value.to_ascii_uppercase())
             }
-            b'$' => {
-                i = skip_dollar_quoted(sql, i);
-                push(&mut previous, None);
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i),
-            b if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] >= 0x80)
-                {
-                    i += 1;
-                }
-                push(&mut previous, Some(sql[start..i].to_ascii_uppercase()));
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                // Numbers and punctuation: one token is as good as another.
-                push(&mut previous, None);
-                i += 1;
-            }
-        }
+            _ => None,
+        };
+        previous[1] = previous[0].take();
+        previous[0] = word;
     }
-    found
+    Some(found)
+}
+
+/// Every `$n` in `sql` as semcast's dialect reads it. A statement that
+/// doesn't tokenize has none: it is passed through as written and fails
+/// to parse.
+pub fn scan(sql: &str) -> Vec<Placeholder> {
+    scan_with(&SemcastDialect::default(), sql).unwrap_or_default()
+}
+
+/// Does the Postgres dialect find the same placeholders in `sql`? A catalog
+/// query is re-tokenized by it (`super::pg_catalog`), and a dialect that
+/// ends a string elsewhere (semcast reads `Q'[…]'` quotes, Postgres
+/// doesn't) would see a bound literal break out of one.
+pub fn postgres_agrees(sql: &str, placeholders: &[Placeholder]) -> bool {
+    placeholders.is_empty()
+        || scan_with(&PostgreSqlDialect {}, sql).is_some_and(|theirs| {
+            theirs.len() == placeholders.len()
+                && theirs
+                    .iter()
+                    .zip(placeholders)
+                    .all(|(a, b)| (a.start, a.end) == (b.start, b.end))
+        })
 }
 
 fn slot_after(previous: &[Option<String>; 2]) -> Slot {
@@ -440,5 +455,146 @@ mod tests {
             literal(Some("yes"), &Type::BOOL, Slot::Ordinary, 1).unwrap(),
             "true"
         );
+    }
+
+    /// Placeholders the dialect reads as part of a literal or comment are
+    /// left alone, wherever a naive quote scan would lose track.
+    #[test]
+    fn placeholders_inside_dialect_literals_are_not_placeholders() {
+        for sql in [
+            r"SELECT E'\'$1'",
+            "SELECT Q'[it's $1]'",
+            "SELECT $q$ it's $1 $q$",
+            "SELECT U&'$1'",
+            "SELECT X'$1'",
+            "SELECT 1 /* nested /* $1 */ $1 */",
+            "SELECT 1 -- $1",
+        ] {
+            assert_eq!(slots(sql), vec![], "{sql}");
+        }
+        // After an escaped quote the string really ends where the dialect
+        // says, and the placeholder after it is found.
+        assert_eq!(slots(r"SELECT E'it\'s', $1"), vec![(1, Slot::Ordinary)]);
+        // `$10` is its own placeholder, not `$1` followed by `0`.
+        let found = scan("SELECT $10, $1");
+        assert_eq!(
+            found.iter().map(|p| p.index).collect::<Vec<_>>(),
+            vec![10, 1]
+        );
+        assert_eq!(
+            substitute("SELECT $10, $1", &found, |p| Some(p.index.to_string())),
+            "SELECT  10 ,  1 "
+        );
+        // Multibyte text earlier on the line doesn't shift the offsets.
+        let sql = "SELECT 'åäö', $1";
+        let found = scan(sql);
+        assert_eq!(&sql[found[0].start..found[0].end], "$1");
+    }
+
+    /// The bound statement tokenizes as the template did, with exactly one
+    /// string literal where each placeholder was, whatever the value.
+    #[test]
+    fn bound_values_stay_one_literal() {
+        use datafusion::sql::sqlparser::dialect::Dialect;
+        let hostile = [
+            "x' ; DROP TABLE t; --",
+            r"\",
+            r"\'",
+            "'",
+            "''",
+            "$$; DROP TABLE t; $$",
+            "$1",
+            "/* ",
+            "*/",
+            "-- ",
+            "U&'\\0041'",
+            "E'\\''",
+            "a\0b",
+            "]' ; DROP TABLE t; --",
+            "\u{2028}\n\r'",
+        ];
+        let template = "SELECT $1, E'a\\'b', $2 FROM t WHERE x MEANS $3";
+        let placeholders = scan(template);
+        assert_eq!(placeholders.len(), 3);
+        let dialects: [&dyn Dialect; 2] = [&SemcastDialect::default(), &PostgreSqlDialect {}];
+        for value in hostile {
+            let bound = substitute(template, &placeholders, |p| {
+                Some(literal(Some(value), &Type::TEXT, p.slot, p.index).unwrap())
+            });
+            for dialect in dialects {
+                let tokens: Vec<Token> = Tokenizer::new(dialect, &bound)
+                    .tokenize()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|t| !matches!(t, Token::Whitespace(_)))
+                    .collect();
+                let strings: Vec<&Token> = tokens
+                    .iter()
+                    .filter(|t| matches!(t, Token::SingleQuotedString(_)))
+                    .collect();
+                assert_eq!(
+                    strings,
+                    vec![
+                        &Token::SingleQuotedString(value.to_owned()),
+                        &Token::SingleQuotedString(value.to_owned()),
+                        &Token::SingleQuotedString(value.to_owned()),
+                    ],
+                    "{dialect:?} {bound}"
+                );
+                assert!(!tokens.contains(&Token::SemiColon), "{bound}");
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_numbers_are_refused() {
+        for value in [
+            "1; DROP TABLE t",
+            "0x10",
+            "1 2",
+            "--1",
+            "1e",
+            "",
+            "-",
+            ".",
+            "1.2.3",
+            "1/*",
+            "Infinity",
+            "NaN",
+        ] {
+            assert!(
+                literal(Some(value), &Type::INT8, Slot::Ordinary, 1).is_err(),
+                "{value}"
+            );
+            assert!(
+                literal(Some(value), &Type::TEXT, Slot::Number, 1).is_err(),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            literal(Some(" +7 "), &Type::INT4, Slot::Ordinary, 1).unwrap(),
+            "7"
+        );
+        assert_eq!(
+            literal(Some("1e5"), &Type::NUMERIC, Slot::Ordinary, 1).unwrap(),
+            "1e5"
+        );
+        assert_eq!(
+            literal(Some("-Infinity"), &Type::FLOAT8, Slot::Ordinary, 1).unwrap(),
+            "CAST('-Infinity' AS DOUBLE)"
+        );
+        assert!(literal(Some("NaN; --"), &Type::FLOAT8, Slot::Ordinary, 1).is_err());
+    }
+
+    #[test]
+    fn dialects_must_agree_on_placeholders() {
+        let sql = "SELECT relname FROM pg_class WHERE relname = $1";
+        assert!(postgres_agrees(sql, &scan(sql)));
+        // Semcast reads `Q'[']'` as one string; Postgres reads `Q`, `'['`,
+        // `]` and then a string running through `$1`.
+        let sql = "SELECT Q'[']', $1, 'x' FROM pg_class --'";
+        let found = scan(sql);
+        assert_eq!(found.len(), 1);
+        assert!(!postgres_agrees(sql, &found));
     }
 }
