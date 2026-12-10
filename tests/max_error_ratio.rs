@@ -68,6 +68,48 @@ async fn failures_below_the_ratio_drop_their_rows() {
     assert_eq!(model.completion_calls(), ROWS);
 }
 
+/// Four partitions of five failing rows: no partition alone reaches the
+/// minimum, but the operator's tally is shared, so the statement fails.
+#[tokio::test]
+async fn partitions_share_one_tally() {
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+
+    let model = failing_model();
+    let ctx = SemcastContextBuilder::new(Arc::clone(&model) as Arc<dyn ModelProvider>).build();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let partitions: Vec<Vec<RecordBatch>> = (0..4_i64)
+        .map(|p| {
+            let ids: Vec<i64> = (p * 5..p * 5 + 5).collect();
+            let bodies: Vec<String> = ids
+                .iter()
+                .map(|id| format!("ticket {id} angry outage"))
+                .collect();
+            vec![
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(StringArray::from(bodies)),
+                    ],
+                )
+                .unwrap(),
+            ]
+        })
+        .collect();
+    ctx.register_table(
+        "tickets",
+        Arc::new(MemTable::try_new(schema, partitions).unwrap()),
+    )
+    .unwrap();
+    let error = rows(&ctx, ANGRY).await.unwrap_err().to_string();
+    assert!(error.contains("VerifyExec"), "{error}");
+}
+
 #[tokio::test]
 async fn a_small_query_is_not_judged() {
     let model = failing_model();

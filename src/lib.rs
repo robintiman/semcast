@@ -517,8 +517,9 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
 }
 
 /// `INVALIDATE VERDICTS`: select the keys the predicate picks from
-/// `semcast_verdicts`, delete them from the store, and answer with one row,
-/// `invalidated`. Statistics and pruning curves stay: they price plans and
+/// `semcast_verdicts`, delete them and every answer given in the same call
+/// ([`cache::table::with_companions`]) from the store, and answer with one
+/// row, `invalidated`. Statistics and pruning curves stay: they price plans and
 /// never decide a row.
 async fn invalidate_verdicts(ctx: &SessionContext, predicate: Option<&str>) -> Result<DataFrame> {
     let runtime = index::runtime(ctx)?;
@@ -538,9 +539,16 @@ async fn invalidate_verdicts(ctx: &SessionContext, predicate: Option<&str>) -> R
         keys.extend(column.iter().flatten().filter_map(cache::table::parse_hex));
     }
     let cache = Arc::clone(runtime.cache());
-    let deleted = tokio::task::spawn_blocking(move || cache.delete_many(&keys))
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let deleted = tokio::task::spawn_blocking(move || {
+        let selected: std::collections::HashSet<[u8; 16]> = keys.into_iter().collect();
+        if selected.is_empty() {
+            return 0;
+        }
+        let doomed = cache::table::with_companions(&cache.entries(), &selected);
+        cache.delete_many(&doomed)
+    })
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
         datafusion::arrow::datatypes::Field::new(
             "invalidated",

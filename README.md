@@ -653,8 +653,9 @@ INVALIDATE ALL VERDICTS;
 Every stored answer, one row each: `key`, `expr_id` (as `EXPLAIN` prints
 it), `type_version` (the condition or type unit), `field`, `value`,
 `model_id`, `prompt_version`, `is_error`, `created_at`. No document text.
-`INVALIDATE` deletes the rows its `WHERE` picks, so the next query asks
-again, and returns `invalidated`. A bare `INVALIDATE VERDICTS` is refused.
+`INVALIDATE` deletes the rows its `WHERE` picks, and every answer given in
+the same call (a verdict's P("yes"), a type unit's other fields), so the
+next query asks again; it returns `invalidated`. A bare `INVALIDATE VERDICTS` is refused.
 
 #### `SUBMIT`, `CANCEL JOB`, `job_result()`
 

@@ -80,7 +80,7 @@ impl ErrorTally {
             failed_now += 1;
             let mut first = self.first_error.lock().expect("error tally poisoned");
             if first.is_none() {
-                *first = Some(error.into());
+                *first = Some(clipped(error.into()));
             }
         }
         self.asked.fetch_add(asked as u64, Ordering::Relaxed);
@@ -114,6 +114,18 @@ impl ErrorTally {
     }
 }
 
+/// Most characters of the first error a failure message quotes: an
+/// unparseable answer may echo the document, and the message goes to the
+/// client.
+const MAX_QUOTED_ERROR: usize = 200;
+
+fn clipped(error: String) -> String {
+    match error.char_indices().nth(MAX_QUOTED_ERROR) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error,
+    }
+}
+
 /// The text of a failed model result, for [`ErrorTally::record`].
 pub fn describe<T>(result: &crate::Result<T>, unparseable: impl FnOnce(&T) -> String) -> String {
     match result {
@@ -139,6 +151,23 @@ mod tests {
         let tally = ErrorTally::new("VerifyExec", 0.5);
         tally.record(20, ["x"; 10]).unwrap();
         assert!(tally.record(0, ["x"]).is_err(), "11 of 20 is over half");
+    }
+
+    #[test]
+    fn the_quoted_error_is_clipped() {
+        let tally = ErrorTally::new("VerifyExec", 0.0);
+        let error = tally
+            .record(10, ["é".repeat(1000)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{}…", "é".repeat(MAX_QUOTED_ERROR))),
+            "{error}"
+        );
+        assert!(
+            !error.contains(&"é".repeat(MAX_QUOTED_ERROR + 1)),
+            "{error}"
+        );
     }
 
     #[test]

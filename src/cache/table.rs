@@ -114,6 +114,74 @@ impl TableProvider for VerdictsTable {
     }
 }
 
+/// The row keys `INVALIDATE VERDICTS` forgets for the `selected` ones: each
+/// with every answer given in the same call, so none outlives the one it came
+/// with. Those share instruction, input, model and prompt: a `MEANS` verdict
+/// and its P("yes") entry, a typed unit's fields. Left behind, a P("yes")
+/// measured with the old verdict would leave `CONFIDENCE` unscored for good
+/// once the new verdict differs (each entry keeps its first value), and a
+/// unit would mix two calls' fields.
+///
+/// A row stored before the store kept input digests can't be paired by
+/// input; such a verdict takes every undigested P("yes") entry of its
+/// question along, which costs a call where `CONFIDENCE` reads one again
+/// but never misreads one.
+pub fn with_companions(
+    entries: &[StoredVerdict],
+    selected: &std::collections::HashSet<[u8; 16]>,
+) -> Vec<[u8; 16]> {
+    use std::collections::HashSet;
+    let mut calls: HashSet<(&str, u128, &str, &str)> = HashSet::new();
+    let mut undigested: HashSet<(&str, String, &str, &str)> = HashSet::new();
+    for entry in entries.iter().filter(|e| selected.contains(&e.row_key)) {
+        match entry.input_digest {
+            Some(digest) => {
+                calls.insert((
+                    &entry.type_version,
+                    digest,
+                    &entry.model_id,
+                    &entry.prompt_version,
+                ));
+            }
+            None if !entry.field.ends_with(PROBABILITY_SUFFIX) => {
+                undigested.insert((
+                    &entry.type_version,
+                    format!("{}{PROBABILITY_SUFFIX}", entry.field),
+                    &entry.model_id,
+                    &entry.prompt_version,
+                ));
+            }
+            None => {}
+        }
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            selected.contains(&e.row_key)
+                || e.input_digest.is_some_and(|digest| {
+                    calls.contains(&(
+                        e.type_version.as_str(),
+                        digest,
+                        e.model_id.as_str(),
+                        e.prompt_version.as_str(),
+                    ))
+                })
+                || (e.input_digest.is_none()
+                    && undigested.contains(&(
+                        e.type_version.as_str(),
+                        e.field.clone(),
+                        e.model_id.as_str(),
+                        e.prompt_version.as_str(),
+                    )))
+        })
+        .map(|e| e.row_key)
+        .collect()
+}
+
+/// The field suffix of a verdict's P("yes") entry
+/// ([`crate::semir::probability_key`]).
+const PROBABILITY_SUFFIX: &str = ".yes_probability";
+
 /// A row key as `semcast_verdicts` prints it: 32 lowercase hex digits.
 pub fn hex(key: &[u8; 16]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -134,6 +202,54 @@ pub fn parse_hex(text: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict(field: &str, digest: Option<u128>, value: &str) -> StoredVerdict {
+        let key = crate::cache::CacheKey {
+            type_version: "angry".into(),
+            field: field.into(),
+            input_digest: digest.unwrap_or(0),
+            model_id: crate::model::ModelId("m".into()),
+            prompt_version: "means-v2".into(),
+        };
+        StoredVerdict {
+            row_key: crate::cache::row_key(&key),
+            type_version: key.type_version,
+            field: key.field,
+            model_id: key.model_id.0,
+            prompt_version: key.prompt_version,
+            input_digest: digest,
+            value: CachedValue::Value(value.into()),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_verdict_takes_the_answers_of_its_call_along() {
+        let entries = vec![
+            verdict("means", Some(1), "no"),
+            verdict("means.yes_probability", Some(1), "no 0.1"),
+            verdict("means", Some(2), "no"),
+            verdict("means.yes_probability", Some(2), "no 0.2"),
+        ];
+        let selected = std::collections::HashSet::from([entries[0].row_key]);
+        let doomed = with_companions(&entries, &selected);
+        assert_eq!(doomed.len(), 2, "{doomed:?}");
+        assert!(doomed.contains(&entries[1].row_key));
+        assert!(!doomed.contains(&entries[2].row_key));
+    }
+
+    #[test]
+    fn an_undigested_verdict_takes_its_questions_undigested_probabilities() {
+        let entries = vec![
+            verdict("means", None, "no"),
+            verdict("means.yes_probability", None, "no 0.1"),
+            verdict("means.yes_probability", Some(3), "no 0.3"),
+        ];
+        let selected = std::collections::HashSet::from([entries[0].row_key]);
+        let doomed = with_companions(&entries, &selected);
+        assert_eq!(doomed.len(), 2, "{doomed:?}");
+        assert!(!doomed.contains(&entries[2].row_key));
+    }
 
     #[test]
     fn hex_round_trips() {

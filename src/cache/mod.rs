@@ -119,6 +119,9 @@ pub struct StoredVerdict {
     pub field: String,
     pub model_id: String,
     pub prompt_version: String,
+    /// The digest of the input it answers; `None` for a row stored before
+    /// the store recorded it.
+    pub input_digest: Option<u128>,
     pub value: CachedValue,
     pub created_at: i64,
 }
@@ -229,6 +232,7 @@ impl SemanticCache for InMemoryCache {
                 field: key.field.clone(),
                 model_id: key.model_id.0.clone(),
                 prompt_version: key.prompt_version.clone(),
+                input_digest: Some(key.input_digest),
                 value: value.clone(),
                 created_at: created.get(key).copied().unwrap_or(0),
             })

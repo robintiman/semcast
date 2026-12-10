@@ -146,3 +146,59 @@ async fn invalidate_needs_a_where_or_all() {
         .to_string();
     assert!(error.contains("WHERE is required"), "{error}");
 }
+
+/// The P("yes") entry goes with its verdict: left behind, it keeps its
+/// first value, so a verdict that comes back different on re-asking leaves
+/// `CONFIDENCE()` unscored for good.
+async fn probability_follows_its_verdict(cache: Arc<dyn SemanticCache>) {
+    let ctx = tickets(
+        Arc::new(MockModel::answering_yes_to(["angry"])),
+        Arc::clone(&cache),
+    )
+    .await;
+    assert_eq!(count(&ctx, ANGRY).await, 2);
+    // Only the "no" verdict is picked; its probability ("no 0.1") goes too.
+    assert_eq!(
+        invalidate(&ctx, "INVALIDATE VERDICTS WHERE value = 'no'").await,
+        2
+    );
+
+    // The model (same id) now says yes to the calm one too.
+    let ctx = tickets(
+        Arc::new(MockModel::answering_yes_to(["angry", "calm"])),
+        cache,
+    )
+    .await;
+    let batches = semcast::sql(
+        &ctx,
+        "SELECT id, CONFIDENCE(body MEANS 'angry') AS c FROM tickets ORDER BY id",
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+    let scores = batches[0]
+        .column_by_name("c")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .unwrap()
+        .clone();
+    assert!(scores.is_valid(1), "the re-asked row is scored: {scores:?}");
+    assert!(scores.value(1) > 0.5, "{scores:?}");
+}
+
+#[tokio::test]
+async fn in_memory_probability_follows_its_verdict() {
+    probability_follows_its_verdict(Arc::new(InMemoryCache::default())).await;
+}
+
+#[tokio::test]
+async fn stored_probability_follows_its_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    probability_follows_its_verdict(Arc::new(
+        SqliteCache::open(dir.path().join("store.sqlite")).unwrap(),
+    ))
+    .await;
+}
