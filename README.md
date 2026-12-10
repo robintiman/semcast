@@ -456,7 +456,8 @@ stay stored, so a rerun resumes. Calls never pass the cap; cost may pass it by
 the input-token estimate error of requests in flight. `MAX_COST` needs a list
 price for the model, and refuses one without. `EXPLAIN` flags an estimate over
 the cap; the progress NOTICE shows spend. Composes with the other clauses, in
-any order; `SUBMIT` carries both.
+any order; `SUBMIT` carries both. Caps `CREATE SEMANTIC INDEX` and `REFRESH
+SEMANTIC VIEW/COLUMN` too. `DISCARD ALL` clears the connection defaults.
 
 ```sql
 SELECT id FROM tickets WHERE body MEANS 'the customer is angry'

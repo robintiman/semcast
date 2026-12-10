@@ -249,3 +249,175 @@ async fn an_index_embed_counts_as_a_call() {
     assert_eq!(model.embed_calls(), embeds);
     assert_eq!(model.completion_calls(), 0);
 }
+
+fn capped(calls: u64) -> semcast::model::QueryCaps {
+    semcast::model::QueryCaps {
+        max_calls: Some(calls),
+        max_cost_usd: None,
+    }
+}
+
+/// The clauses follow a `GROUP BY` too, where sqlparser would read `WITH`
+/// as the start of `WITH ROLLUP`.
+#[tokio::test]
+async fn the_clauses_follow_a_group_by() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    let grouped = "SELECT body MEANS 'angry' AS angry, count(*) FROM tickets GROUP BY 1";
+    let error = run(&ctx, &format!("{grouped} WITH MAX_CALLS 3"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.completion_calls(), 3);
+    // A cost cap over the unpriced mock is refused, before any call.
+    let error = run(
+        &ctx,
+        &format!("{grouped} WITH MAX_COST 0 WITH MAX_CALLS 20;"),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("list price"), "{error}");
+    let batches = run(&ctx, &format!("{grouped} WITH MAX_CALLS 20 -- done\n;"))
+        .await
+        .unwrap();
+    assert_eq!(rows(&batches), 2);
+    // WITH RECALL after a GROUP BY parses too.
+    run(
+        &ctx,
+        "SELECT id, count(*) FROM tickets WHERE body MEANS 'angry' GROUP BY id WITH RECALL 0.9",
+    )
+    .await
+    .unwrap();
+}
+
+/// `CREATE SEMANTIC INDEX` embeds: its clause, and a connection's default,
+/// cap it. The index it leaves behind embeds uncharged.
+#[tokio::test]
+async fn an_index_build_is_capped() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    let error = run(
+        &ctx,
+        "CREATE SEMANTIC INDEX ON tickets(body) WITH MAX_CALLS 0",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.embed_calls(), 0);
+    let error = semcast::sql_with_caps(&ctx, "CREATE SEMANTIC INDEX ON tickets(body)", capped(1))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.embed_calls(), 1, "the probe, then the cap");
+
+    run(
+        &ctx,
+        "CREATE SEMANTIC INDEX ON tickets(body) WITH MAX_CALLS 50",
+    )
+    .await
+    .unwrap();
+    // A query after the build: the index embeds outside the build's budget.
+    let batches = run(&ctx, QUERY).await.unwrap();
+    assert_eq!(rows(&batches), 4);
+}
+
+/// `REFRESH SEMANTIC VIEW` pays for every question the view asks: capped.
+#[tokio::test]
+async fn a_view_refresh_is_capped() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    run(&ctx, &format!("CREATE VIEW angry AS {QUERY}"))
+        .await
+        .unwrap();
+    let error = run(&ctx, "REFRESH SEMANTIC VIEW angry WITH MAX_CALLS 4")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.completion_calls(), 4);
+    let error = semcast::sql_with_caps(&ctx, "REFRESH SEMANTIC VIEW angry", capped(4))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.completion_calls(), 8);
+    // EXPLAIN REFRESH asks nothing under any cap, and the rest fits.
+    run(&ctx, "EXPLAIN REFRESH SEMANTIC VIEW angry WITH MAX_CALLS 0")
+        .await
+        .unwrap();
+    run(&ctx, "REFRESH SEMANTIC VIEW angry WITH MAX_CALLS 12")
+        .await
+        .unwrap();
+    assert_eq!(model.completion_calls(), 20);
+}
+
+#[tokio::test]
+async fn a_column_refresh_is_capped() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    run(
+        &ctx,
+        "ALTER TABLE tickets ADD SEMANTIC COLUMN angry AS (body MEANS 'angry') WITH MAX_CALLS 0",
+    )
+    .await
+    .unwrap();
+    let error = run(
+        &ctx,
+        "REFRESH SEMANTIC COLUMN tickets(angry) WITH MAX_CALLS 3",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.completion_calls(), 3);
+}
+
+#[tokio::test]
+async fn ddl_takes_only_the_caps() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    let error = run(
+        &ctx,
+        "CREATE SEMANTIC INDEX ON tickets(body) WITH RECALL 0.9",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("only WITH MAX_CALLS"), "{error}");
+    assert_eq!(model.embed_calls(), 0);
+}
+
+/// A capped statement runs on a copy of the session state; what it
+/// defines still lands in the session.
+#[tokio::test]
+async fn what_a_capped_statement_defines_outlives_it() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    run(
+        &ctx,
+        &format!("CREATE TABLE angry AS {QUERY} WITH MAX_CALLS 20"),
+    )
+    .await
+    .unwrap();
+    run(
+        &ctx,
+        &format!("CREATE VIEW angry_v AS {QUERY} WITH MAX_CALLS 1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(&run(&ctx, "SELECT * FROM angry").await.unwrap()), 4);
+    assert_eq!(rows(&run(&ctx, "SELECT * FROM angry_v").await.unwrap()), 4);
+
+    // A setting changed under a connection's default cap stays changed.
+    semcast::sql_with_caps(&ctx, "SET datafusion.execution.batch_size = 77", capped(5))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(ctx.state().config().options().execution.batch_size, 77);
+}

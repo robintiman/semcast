@@ -549,7 +549,7 @@ mod tests {
     /// tests drive it the way production does.
     fn ddl(sql: &str) -> SemanticDdl {
         match parse_semcast_statement(sql).unwrap() {
-            SemcastStatement::Ddl(ddl) => ddl,
+            SemcastStatement::Ddl(ddl, _) => ddl,
             SemcastStatement::Sql(statement, _) => {
                 panic!("expected DDL, parsed as SQL: {statement}")
             }
@@ -601,7 +601,7 @@ mod tests {
             ("DROP SEMANTIC TYPE Ticket", false),
             ("drop semantic type if exists Ticket;", true),
         ] {
-            let Ok(SemcastStatement::Ddl(ddl)) = parse_semcast_statement(sql) else {
+            let Ok(SemcastStatement::Ddl(ddl, _)) = parse_semcast_statement(sql) else {
                 panic!("{sql} is semantic DDL");
             };
             assert_eq!(

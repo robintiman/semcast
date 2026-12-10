@@ -501,9 +501,9 @@ pub fn render(counts: &FunnelCounts) -> String {
         }
         if let Some(max) = counts.budget_max_cost_micros {
             spent.push(format!(
-                "${:.4} of ${:.2}",
+                "${:.4} of ${}",
                 counts.budget_cost_micros as f64 / 1e6,
-                max as f64 / 1e6
+                crate::model::cap::dollars(max as f64 / 1e6)
             ));
         }
         parts.push(format!("budget: {}", spent.join(", ")));

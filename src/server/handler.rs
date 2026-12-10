@@ -84,6 +84,10 @@ impl SimpleQueryHandler for SemcastHandler {
                     };
                     responses.push(Response::Execution(Tag::new(tag)));
                 }
+                Route::DiscardAll => {
+                    router::apply_cap_setting(client.metadata_mut(), &router::CapSetting::ResetAll);
+                    responses.push(Response::Execution(Tag::new("DISCARD ALL")));
+                }
                 Route::ShowCap(setting) => {
                     let value = client
                         .metadata()

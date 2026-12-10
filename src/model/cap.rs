@@ -115,8 +115,8 @@ impl CallBudget {
         chat: bool,
         embeds: bool,
     ) -> Result<Arc<dyn ModelProvider>> {
-        let chat_price = pricing::price_per_mtok(&inner.id());
-        let embed_price = pricing::price_per_mtok(&inner.embed_id());
+        let chat_price = chain_price(&inner.id());
+        let embed_price = chain_price(&inner.embed_id());
         if self.caps.max_cost_usd.is_some() {
             let unpriced = if chat && chat_price.is_none() {
                 Some(inner.id())
@@ -187,9 +187,20 @@ pub fn describe(caps: QueryCaps) -> String {
         parts.push(format!("MAX_CALLS {calls}"));
     }
     if let Some(cost) = caps.max_cost_usd {
-        parts.push(format!("MAX_COST ${cost:.2}"));
+        parts.push(format!("MAX_COST ${}", dollars(cost)));
     }
     parts.join(", ")
+}
+
+/// `usd` to the cent, or to a hundredth of a cent when a cent would round
+/// it away: a `$0.005` cap reads as such, not as `$0.01`.
+pub fn dollars(usd: f64) -> String {
+    let cents = format!("{usd:.2}");
+    if (cents.parse::<f64>().unwrap_or(usd) - usd).abs() < 1e-9 {
+        cents
+    } else {
+        format!("{usd:.4}")
+    }
 }
 
 fn unpriced_error(model: &ModelId) -> SemcastError {
@@ -197,6 +208,19 @@ fn unpriced_error(model: &ModelId) -> SemcastError {
         "MAX_COST needs a list price for {model}, and semcast has none (see \
          model::pricing); cap it with MAX_CALLS instead"
     )))
+}
+
+/// What a request may cost on `model`: a fallback chain (`a+b`) may answer
+/// on any member, so it is priced at its dearest, and is unpriced if any
+/// member is. (Estimates price a chain by its primary; a cap can't.)
+fn chain_price(model: &ModelId) -> Option<(f64, f64)> {
+    model
+        .0
+        .split('+')
+        .map(|member| pricing::price_per_mtok(&ModelId(member.to_owned())))
+        .try_fold((0.0f64, 0.0f64), |(input, output), price| {
+            price.map(|(i, o)| (input.max(i), output.max(o)))
+        })
 }
 
 fn usd(tokens_in: usize, tokens_out: usize, (input, output): (f64, f64)) -> f64 {
@@ -230,16 +254,16 @@ pub struct BudgetedProvider {
 }
 
 impl BudgetedProvider {
-    fn price(&self, price: Option<(f64, f64)>) -> Result<(f64, f64)> {
+    fn price(&self, price: Option<(f64, f64)>, model: ModelId) -> Result<(f64, f64)> {
         match (price, self.budget.caps.max_cost_usd) {
             (Some(price), _) => Ok(price),
             (None, None) => Ok((0.0, 0.0)),
-            (None, Some(_)) => Err(unpriced_error(&self.inner.id())),
+            (None, Some(_)) => Err(unpriced_error(&model)),
         }
     }
 
     async fn embed_with(&self, texts: Vec<String>, queries: bool) -> Result<Vec<Embedding>> {
-        let price = self.price(self.embed_price)?;
+        let price = self.price(self.embed_price, self.inner.embed_id())?;
         let tokens = texts.iter().map(String::len).sum::<usize>() / CHARS_PER_TOKEN;
         let estimate = usd(tokens, 0, price);
         self.budget.reserve(estimate)?;
@@ -260,7 +284,7 @@ impl ModelProvider for BudgetedProvider {
     }
 
     async fn complete(&self, requests: Vec<CompletionRequest>) -> Vec<Result<Completion>> {
-        let price = match self.price(self.chat_price) {
+        let price = match self.price(self.chat_price, self.inner.id()) {
             Ok(price) => price,
             Err(error) => {
                 let message = error.to_string();
@@ -417,5 +441,23 @@ mod tests {
         assert_eq!(mock.completion_calls(), 2);
         assert!(matches!(answers[2], Err(SemcastError::BudgetExceeded(_))));
         assert!(budget.usage().cost_usd <= 0.0025);
+    }
+
+    #[test]
+    fn a_chain_is_capped_at_its_dearest_member() {
+        let id = |s: &str| ModelId(s.to_owned());
+        assert_eq!(
+            chain_price(&id("ollama/gemma+anthropic/claude-haiku-4-5")),
+            Some((1.0, 5.0))
+        );
+        assert_eq!(chain_price(&id("ollama/gemma")), Some((0.0, 0.0)));
+        assert_eq!(chain_price(&id("anthropic/claude-haiku-4-5+mock")), None);
+    }
+
+    #[test]
+    fn dollars_keep_sub_cent_caps() {
+        assert_eq!(dollars(0.5), "0.50");
+        assert_eq!(dollars(5.0), "5.00");
+        assert_eq!(dollars(0.005), "0.0050");
     }
 }

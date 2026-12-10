@@ -33,13 +33,14 @@ use datafusion::sql::parser::{DFParserBuilder, Statement};
 use crate::sql::SemcastDialect;
 use crate::sql::ddl::{self, SemanticDdl};
 use crate::sql::head::peek_nth_is_word;
-use crate::sql::recall::{TrailingClauses, trailing_clauses};
+use crate::sql::recall::{TrailingClauses, split_trailing_clauses, trailing_clauses};
 
 /// One parsed semcast statement.
 #[derive(Debug)]
 pub enum SemcastStatement {
-    /// `CREATE SEMANTIC INDEX / TYPE / PREDICATE` — executed, not planned.
-    Ddl(SemanticDdl),
+    /// `CREATE SEMANTIC INDEX / TYPE / PREDICATE` — executed, not planned —
+    /// and whatever trailing knobs it carried (only the caps apply to it).
+    Ddl(SemanticDdl, TrailingClauses),
     /// Everything else, plus whatever trailing knobs it carried.
     Sql(Statement, TrailingClauses),
 }
@@ -47,7 +48,13 @@ pub enum SemcastStatement {
 /// Parse exactly one semcast statement.
 pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
     let dialect = SemcastDialect::default();
-    let mut df_parser = DFParserBuilder::new(query).with_dialect(&dialect).build()?;
+    // Trailing knobs come off first, by token: sqlparser would read a `WITH`
+    // after `GROUP BY` as `WITH ROLLUP`, and the DDL parsers know no knobs.
+    let (query, stripped) = split_trailing_clauses(query, &dialect)?;
+    let ddl = |ddl: SemanticDdl| SemcastStatement::Ddl(ddl, stripped);
+    let mut df_parser = DFParserBuilder::new(query.as_str())
+        .with_dialect(&dialect)
+        .build()?;
 
     // The whole custom-DDL dispatch: two tokens of lookahead, no text
     // inspection. Requiring *unquoted* words keeps `"CREATE" "SEMANTIC"` —
@@ -58,7 +65,7 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
         let parser = &mut df_parser.parser;
         parser.next_token(); // CREATE
         parser.next_token(); // SEMANTIC
-        return ddl::parse_semantic_ddl(parser).map(SemcastStatement::Ddl);
+        return ddl::parse_semantic_ddl(parser).map(ddl);
     }
     if peek_nth_is_word(&df_parser.parser, 0, "DROP")
         && peek_nth_is_word(&df_parser.parser, 1, "SEMANTIC")
@@ -66,7 +73,7 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
         let parser = &mut df_parser.parser;
         parser.next_token(); // DROP
         parser.next_token(); // SEMANTIC
-        return ddl::parse_semantic_drop(parser).map(SemcastStatement::Ddl);
+        return ddl::parse_semantic_drop(parser).map(ddl);
     }
 
     // EXPLAIN's options belong to query plans; a refresh has no plan to
@@ -96,7 +103,7 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
         }
         parser.next_token(); // REFRESH
         parser.next_token(); // SEMANTIC
-        return ddl::parse_semantic_refresh(parser, explain).map(SemcastStatement::Ddl);
+        return ddl::parse_semantic_refresh(parser, explain).map(ddl);
     }
     if peek_nth_is_word(&df_parser.parser, 0, "ALTER")
         && peek_nth_is_word(&df_parser.parser, 1, "TABLE")
@@ -105,11 +112,11 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
         let parser = &mut df_parser.parser;
         parser.next_token(); // ALTER
         parser.next_token(); // TABLE
-        return ddl::parse_alter_semantic(parser).map(SemcastStatement::Ddl);
+        return ddl::parse_alter_semantic(parser).map(ddl);
     }
 
     let statement = df_parser.parse_statement()?;
-    let clauses = trailing_clauses(&mut df_parser.parser)?;
+    let clauses = trailing_clauses(&mut df_parser.parser)?.merge(stripped)?;
     Ok(SemcastStatement::Sql(statement, clauses))
 }
 
@@ -144,7 +151,7 @@ fn alters_a_semantic_column(parser: &datafusion::sql::sqlparser::parser::Parser)
 pub fn parse_statement_with_recall(query: &str) -> crate::Result<(Statement, TrailingClauses)> {
     match parse_semcast_statement(query)? {
         SemcastStatement::Sql(statement, clauses) => Ok((statement, clauses)),
-        SemcastStatement::Ddl(ddl) => Err(datafusion::error::DataFusionError::Plan(format!(
+        SemcastStatement::Ddl(ddl, _) => Err(datafusion::error::DataFusionError::Plan(format!(
             "expected a SQL statement, got semantic DDL: {ddl:?}"
         ))
         .into()),
@@ -157,7 +164,7 @@ mod tests {
 
     fn ddl_of(sql: &str) -> SemanticDdl {
         match parse_semcast_statement(sql).unwrap() {
-            SemcastStatement::Ddl(ddl) => ddl,
+            SemcastStatement::Ddl(ddl, _) => ddl,
             SemcastStatement::Sql(statement, _) => {
                 panic!("expected DDL, parsed as SQL: {statement}")
             }

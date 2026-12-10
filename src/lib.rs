@@ -126,10 +126,26 @@ pub(crate) async fn run_sql(
     // dispatches it on its own token stream; DDL is executed here rather than
     // planned, and yields an empty DataFrame like DataFusion's own DDL.
     let (mut statement, clauses) = match sql::parse_semcast_statement(&query)? {
-        sql::SemcastStatement::Ddl(ddl) => {
+        sql::SemcastStatement::Ddl(ddl, clauses) => {
+            if clauses.recall.is_some()
+                || clauses.confidence.is_some()
+                || clauses.similarity.is_some()
+            {
+                return Err(DataFusionError::Plan(
+                    "WITH RECALL, CONFIDENCE and SIMILARITY qualify a query; semantic DDL \
+                     takes only WITH MAX_CALLS and WITH MAX_COST"
+                        .to_owned(),
+                )
+                .into());
+            }
+            // The statements that ask the model (an index build, a refresh)
+            // run on a capped copy of the state, as a query does; the rest
+            // ask nothing, so a cap on them holds trivially.
+            let capped = capped_context(ctx, clauses.caps.or(defaults));
+            let paying = capped.as_ref().unwrap_or(ctx);
             return match ddl {
                 sql::ddl::SemanticDdl::CreateIndex { table, column } => {
-                    create_semantic_index(ctx, &table, &column, IndexOptions::default()).await?;
+                    create_semantic_index(paying, &table, &column, IndexOptions::default()).await?;
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
@@ -225,7 +241,7 @@ pub(crate) async fn run_sql(
                     explain: true,
                 } => semantic_column::explain_refresh(ctx, &table, &name).await,
                 sql::ddl::SemanticDdl::RefreshColumn { table, name, .. } => {
-                    semantic_column::refresh_column(ctx, &table, &name).await?;
+                    semantic_column::refresh_column(paying, &table, &name).await?;
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
@@ -234,7 +250,7 @@ pub(crate) async fn run_sql(
                     explain: true,
                 } => semantic_view::explain_refresh(ctx, &name).await,
                 sql::ddl::SemanticDdl::RefreshView { name, .. } => {
-                    semantic_view::refresh_view(ctx, &name).await?;
+                    semantic_view::refresh_view(paying, &name).await?;
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
@@ -247,19 +263,11 @@ pub(crate) async fn run_sql(
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
     // A capped statement runs on its own state, where the planner finds its
-    // budget. The catalogs are shared, so DDL (a CTAS) lands in the session.
-    let caps = clauses.caps.or(defaults);
-    let capped;
-    let ctx = if caps.is_set() {
-        let mut state = ctx.state();
-        state
-            .config_mut()
-            .set_extension(Arc::new(model::CallBudget::new(caps)));
-        capped = SessionContext::new_with_state(state);
-        &capped
-    } else {
-        ctx
-    };
+    // budget. The catalogs are shared, so DDL (a CTAS) lands in the session;
+    // what lives in the state itself is changed on the session's (below).
+    let session = ctx;
+    let capped = capped_context(ctx, clauses.caps.or(defaults));
+    let ctx = capped.as_ref().unwrap_or(ctx);
     if semantic_distinct && !sql::distinct::mark_semantic_distinct(&mut statement) {
         return Err(DataFusionError::Plan(
             "SEMANTIC only qualifies DISTINCT ON (<column>); a plain SEMANTIC \
@@ -318,11 +326,47 @@ pub(crate) async fn run_sql(
     if let Some(similarity) = clauses.similarity {
         plan = optimizer::distinct::apply_similarity(plan, similarity)?;
     }
+    // These change the session state itself, not a shared catalog, and ask
+    // nothing: on the capped copy they would be lost with it.
+    let ctx = if changes_session_state(&plan) {
+        session
+    } else {
+        ctx
+    };
     if matches!(plan, datafusion::logical_expr::LogicalPlan::Ddl(_)) {
         return catalog::execute_ddl(ctx, plan, text, record).await;
     }
     reject_semantic_dml(&plan)?;
     Ok(ctx.execute_logical_plan(plan).await?)
+}
+
+/// A copy of `ctx` whose state carries a fresh [`model::CallBudget`] for
+/// `caps`, or `None` when nothing is capped. The physical planner (and an
+/// index build) charge every model call to it.
+fn capped_context(ctx: &SessionContext, caps: model::QueryCaps) -> Option<SessionContext> {
+    caps.is_set().then(|| {
+        let mut state = ctx.state();
+        state
+            .config_mut()
+            .set_extension(Arc::new(model::CallBudget::new(caps)));
+        SessionContext::new_with_state(state)
+    })
+}
+
+/// Whether `plan` changes what the session state holds itself (a setting,
+/// a prepared statement, a function) rather than a catalog every copy of the
+/// state shares.
+fn changes_session_state(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::logical_expr::{DdlStatement, LogicalPlan, Statement};
+    matches!(
+        plan,
+        LogicalPlan::Statement(
+            Statement::SetVariable(_)
+                | Statement::ResetVariable(_)
+                | Statement::Prepare(_)
+                | Statement::Deallocate(_)
+        ) | LogicalPlan::Ddl(DdlStatement::CreateFunction(_) | DdlStatement::DropFunction(_))
+    )
 }
 
 /// `UPDATE`/`DELETE` hand the table only the predicates DataFusion can push

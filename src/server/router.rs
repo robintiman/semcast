@@ -21,6 +21,9 @@ pub enum Route<'a> {
     /// `SET semcast.max_calls = n`, `SET semcast.max_cost = '$x'`, or a
     /// `RESET` of them: this connection's default caps.
     SetCap(CapSetting),
+    /// `DISCARD ALL`: a pooler's reset between clients, which must not
+    /// hand one client's caps to the next.
+    DiscardAll,
     /// `SHOW semcast.max_calls` / `SHOW semcast.max_cost`.
     ShowCap(&'static str),
     /// A malformed cap setting; the message goes straight to the client.
@@ -277,6 +280,9 @@ pub fn classify(statement: &str) -> Route<'_> {
         // Covers `END` too.
         Statement::Commit { .. } => Route::NoOp("COMMIT"),
         Statement::Rollback { .. } => Route::NoOp("ROLLBACK"),
+        Statement::Discard {
+            object_type: datafusion::sql::sqlparser::ast::DiscardObject::ALL,
+        } => Route::DiscardAll,
         Statement::Discard { .. } => Route::NoOp("DISCARD"),
         Statement::Reset(reset) => match &reset.reset {
             Reset::ALL => Route::SetCap(CapSetting::ResetAll),
@@ -372,7 +378,8 @@ mod tests {
         assert_eq!(classify("START TRANSACTION"), Route::NoOp("BEGIN"));
         assert_eq!(classify("COMMIT"), Route::NoOp("COMMIT"));
         assert_eq!(classify("ROLLBACK"), Route::NoOp("ROLLBACK"));
-        assert_eq!(classify("DISCARD ALL"), Route::NoOp("DISCARD"));
+        assert_eq!(classify("DISCARD ALL"), Route::DiscardAll);
+        assert_eq!(classify("DISCARD PLANS"), Route::NoOp("DISCARD"));
         assert_eq!(classify("RESET datestyle"), Route::NoOp("RESET"));
     }
 

@@ -13,11 +13,17 @@
 //! `SEMANTIC DISTINCT ON`. Two more are caps, not fractions: `WITH MAX_CALLS
 //! n` and `WITH MAX_COST '$x'` bound what the statement may spend on model
 //! calls ([`crate::model::cap`]).
+//!
+//! The clauses are cut off the statement's text before it is parsed
+//! ([`split_trailing_clauses`]): left in place, sqlparser reads the `WITH`
+//! after a `GROUP BY` as the start of `WITH ROLLUP` and fails, and semantic
+//! DDL has no parse of its own to leave them to.
 
 use datafusion::error::DataFusionError;
+use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
-use datafusion::sql::sqlparser::tokenizer::Token;
+use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 /// The trailing knobs a statement carried.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -32,6 +38,119 @@ pub struct TrailingClauses {
     /// `WITH MAX_CALLS <n>` and `WITH MAX_COST '<$x>'` — hard caps on what
     /// the statement may spend on model calls.
     pub caps: crate::model::QueryCaps,
+}
+
+impl TrailingClauses {
+    /// Whether any knob was given.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// These clauses and `other`'s together; a knob both give is an error.
+    pub fn merge(self, other: TrailingClauses) -> crate::Result<TrailingClauses> {
+        fn one<T>(a: Option<T>, b: Option<T>, knob: &str) -> crate::Result<Option<T>> {
+            match (a, b) {
+                (Some(_), Some(_)) => Err(plan_error(format!("WITH {knob} given twice"))),
+                (a, b) => Ok(a.or(b)),
+            }
+        }
+        Ok(TrailingClauses {
+            recall: one(self.recall, other.recall, "RECALL")?,
+            confidence: one(self.confidence, other.confidence, "CONFIDENCE")?,
+            similarity: one(self.similarity, other.similarity, "SIMILARITY")?,
+            caps: crate::model::QueryCaps {
+                max_calls: one(self.caps.max_calls, other.caps.max_calls, "MAX_CALLS")?,
+                max_cost_usd: one(self.caps.max_cost_usd, other.caps.max_cost_usd, "MAX_COST")?,
+            },
+        })
+    }
+}
+
+/// The knobs a trailing `WITH` may name.
+const KNOBS: [&str; 5] = [
+    "recall",
+    "confidence",
+    "similarity",
+    "max_calls",
+    "max_cost",
+];
+
+/// Cut the trailing `WITH <knob> <value>` clauses off `query`, token by
+/// token, and parse them: the statement text before them, and what they
+/// say. A run is recognized only at the very end (before an optional `;`)
+/// and only for the known knobs, so a CTE's `WITH`, or a `WITH ROLLUP`,
+/// is never touched. Text the tokenizer can't read is returned whole, for
+/// the statement parser to report.
+pub fn split_trailing_clauses(
+    query: &str,
+    dialect: &dyn Dialect,
+) -> crate::Result<(String, TrailingClauses)> {
+    let Ok(tokens) = Tokenizer::new(dialect, query).tokenize_with_location() else {
+        return Ok((query.to_owned(), TrailingClauses::default()));
+    };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let mut end = significant.len();
+    while end > 0 && tokens[significant[end - 1]].token == Token::SemiColon {
+        end -= 1;
+    }
+    let word = |at: usize, wanted: &[&str]| match &tokens[significant[at]].token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            wanted.iter().any(|w| word.value.eq_ignore_ascii_case(w))
+        }
+        _ => false,
+    };
+    let mut cut = None;
+    // `<value>` is a number, a string, or a negative number (an error the
+    // clause parser words).
+    while let Some(value) = end.checked_sub(1) {
+        let value_start = match &tokens[significant[value]].token {
+            Token::Number(..)
+                if value > 0 && tokens[significant[value - 1]].token == Token::Minus =>
+            {
+                value - 1
+            }
+            Token::Number(..) | Token::SingleQuotedString(_) => value,
+            _ => break,
+        };
+        if value_start < 2 || !word(value_start - 1, &KNOBS) || !word(value_start - 2, &["with"]) {
+            break;
+        }
+        end = value_start - 2;
+        cut = Some(end);
+    }
+    let Some(cut) = cut else {
+        return Ok((query.to_owned(), TrailingClauses::default()));
+    };
+    // Nothing before the clauses: leave it to the statement parser to say so.
+    if cut == 0 {
+        return Ok((query.to_owned(), TrailingClauses::default()));
+    }
+    let offset = byte_offset(query, tokens[significant[cut]].span.start);
+    let mut parser = Parser::new(dialect)
+        .try_with_sql(&query[offset..])
+        .map_err(|error| plan_error(error.to_string()))?;
+    let clauses = trailing_clauses(&mut parser)?;
+    Ok((query[..offset].to_owned(), clauses))
+}
+
+/// The byte offset of a tokenizer location (1-based line and character
+/// column) in `text`.
+fn byte_offset(text: &str, at: Location) -> usize {
+    let (mut line, mut column) = (1, 1);
+    for (offset, ch) in text.char_indices() {
+        if line == at.line && column == at.column {
+            return offset;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    text.len()
 }
 
 /// Consume any trailing `WITH <knob> <value>` clauses, then the end of the
@@ -333,5 +452,64 @@ mod tests {
         assert!(error_of("SELECT 1 WITH MAX_COST 'five'").contains("dollar amount"));
         assert!(error_of("SELECT 1 WITH MAX_COST '-$1'").contains("dollar amount"));
         assert!(error_of("SELECT 1 WITH MAX_CALLS 1 WITH MAX_CALLS 2").contains("given twice"));
+        assert!(error_of("SELECT 1 WITH MAX_COST '$-1'").contains("dollar amount"));
+    }
+
+    #[test]
+    fn max_cost_spellings() {
+        for (query, usd) in [
+            ("SELECT 1 WITH MAX_COST '$5'", 5.0),
+            ("SELECT 1 WITH MAX_COST '5.00'", 5.0),
+            ("SELECT 1 WITH MAX_COST 0.25", 0.25),
+            ("SELECT 1 WITH MAX_COST 0", 0.0),
+        ] {
+            let clauses = parse_statement_with_recall(query).unwrap().1;
+            assert_eq!(clauses.caps.max_cost_usd, Some(usd), "{query}");
+        }
+    }
+
+    fn split(query: &str) -> (String, TrailingClauses) {
+        split_trailing_clauses(query, &crate::sql::SemcastDialect::default()).unwrap()
+    }
+
+    #[test]
+    fn clauses_are_cut_off_by_token() {
+        let (text, clauses) =
+            split("SELECT a FROM t GROUP BY a with recall 0.9 WITH MAX_CALLS 5 ;");
+        assert_eq!(text, "SELECT a FROM t GROUP BY a ");
+        assert_eq!(clauses.recall, Some(0.9));
+        assert_eq!(clauses.caps.max_calls, Some(5));
+        // A comment between them, and a newline before the clause.
+        let (text, clauses) = split("SELECT 1 -- note\nWITH /* c */ MAX_COST '$1'");
+        assert_eq!(text, "SELECT 1 -- note\n");
+        assert_eq!(clauses.caps.max_cost_usd, Some(1.0));
+        // Not trailing knobs: a CTE, WITH ROLLUP, a quoted name, a string
+        // that only looks like a clause.
+        for query in [
+            "WITH recall AS (SELECT 1) SELECT * FROM recall",
+            "SELECT a FROM t GROUP BY a WITH ROLLUP",
+            "SELECT a FROM t WITH \"recall\" 0.9",
+            "SELECT 'x WITH RECALL 0.9'",
+        ] {
+            let (text, clauses) = split(query);
+            assert_eq!(text, query);
+            assert!(clauses.is_empty(), "{query}");
+        }
+        // A bad value is still an error, worded by the clause parser.
+        let error = split_trailing_clauses(
+            "SELECT a FROM t GROUP BY a WITH MAX_CALLS -1",
+            &crate::sql::SemcastDialect::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("whole number"), "{error}");
+    }
+
+    #[test]
+    fn a_clause_parses_after_group_by() {
+        let (statement, clauses) =
+            parse_statement_with_recall("SELECT a, count(*) FROM t GROUP BY a WITH RECALL 0.8")
+                .unwrap();
+        assert!(statement.to_string().ends_with("GROUP BY a"), "{statement}");
+        assert_eq!(clauses.recall, Some(0.8));
     }
 }
