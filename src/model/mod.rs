@@ -12,6 +12,7 @@
 //! [`ReplayProvider`] answers `MEANS` from a recorded store, for evals.
 
 mod anthropic;
+pub mod cap;
 mod fallback;
 mod mock;
 mod ollama;
@@ -22,6 +23,7 @@ mod scheduler;
 mod voyage;
 
 pub use anthropic::{AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_URL};
+pub use cap::{BudgetUsage, BudgetedProvider, CallBudget, QueryCaps};
 pub use fallback::FallbackProvider;
 pub use mock::MockModel;
 pub use ollama::{
@@ -73,7 +75,8 @@ pub struct CompletionRequest {
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub text: String,
-    /// Token counts feed `EXPLAIN` cost estimates and the `BUDGET` cap.
+    /// Token counts feed `EXPLAIN` cost estimates and the `MAX_COST` cap
+    /// ([`cap`]).
     pub input_tokens: usize,
     pub output_tokens: usize,
     /// P("yes") among the yes/no answers the model weighed for its first

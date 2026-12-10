@@ -333,7 +333,7 @@ impl Grouper {
 
         let names = self
             .name_clusters(hashes, texts, &points, &clustering)
-            .await;
+            .await?;
         Ok(hashes
             .iter()
             .zip(&clustering.assignments)
@@ -348,7 +348,7 @@ impl Grouper {
         texts: &HashMap<u64, String>,
         points: &[Embedding],
         clustering: &Clustering,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let representatives =
             kmeans::representatives(points, clustering, REPRESENTATIVES_PER_CLUSTER);
         let members = clustering.members();
@@ -405,7 +405,11 @@ impl Grouper {
                 }
             }
         }
-        deduplicate(names)
+        // A budget stop is no unnamed group: it fails the statement.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
+        }
+        Ok(deduplicate(names))
     }
 
     /// Append the label column to a batch.

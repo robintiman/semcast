@@ -145,6 +145,16 @@ pub trait SemanticIndex: std::fmt::Debug + Send + Sync {
     ///
     /// [`doc_vectors`]: SemanticIndex::doc_vectors
     async fn vectors_of(&self, texts: Vec<String>) -> Result<HashMap<u64, Embedding>>;
+
+    /// This index, embedding through `wrap` of its embedder — how a capped
+    /// statement charges its query embeds and [`vectors_of`] to its budget
+    /// ([`crate::model::cap`]). `wrap` must keep the embedder's ids.
+    ///
+    /// [`vectors_of`]: SemanticIndex::vectors_of
+    fn rewrap_embedder(
+        &self,
+        wrap: &dyn Fn(Arc<dyn ModelProvider>) -> Result<Arc<dyn ModelProvider>>,
+    ) -> Result<Arc<dyn SemanticIndex>>;
 }
 
 /// Options for [`create_semantic_index`]. The defaults use the session's

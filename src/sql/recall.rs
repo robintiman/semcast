@@ -10,7 +10,9 @@
 //! index pre-filter under a `MEANS`, `WITH CONFIDENCE` turns that target into
 //! a certified lower bound rather than a point estimate, and `WITH SIMILARITY`
 //! sets how alike two documents must be to count as duplicates under a
-//! `SEMANTIC DISTINCT ON`. `BUDGET` is meant to land here too.
+//! `SEMANTIC DISTINCT ON`. Two more are caps, not fractions: `WITH MAX_CALLS
+//! n` and `WITH MAX_COST '$x'` bound what the statement may spend on model
+//! calls ([`crate::model::cap`]).
 
 use datafusion::error::DataFusionError;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -27,6 +29,9 @@ pub struct TrailingClauses {
     pub confidence: Option<f64>,
     /// `WITH SIMILARITY <f>` — the duplicate threshold for a semantic dedupe.
     pub similarity: Option<f64>,
+    /// `WITH MAX_CALLS <n>` and `WITH MAX_COST '<$x>'` — hard caps on what
+    /// the statement may spend on model calls.
+    pub caps: crate::model::QueryCaps,
 }
 
 /// Consume any trailing `WITH <knob> <value>` clauses, then the end of the
@@ -43,6 +48,24 @@ pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingCla
                 return Err(plan_error(format!("{EXPECTED_KNOB}, got {other}")));
             }
         };
+        let twice = || plan_error(format!("WITH {} given twice", knob.to_uppercase()));
+        match knob.as_str() {
+            "max_calls" => {
+                if clauses.caps.max_calls.is_some() {
+                    return Err(twice());
+                }
+                clauses.caps.max_calls = Some(parse_max_calls(parser)?);
+                continue;
+            }
+            "max_cost" => {
+                if clauses.caps.max_cost_usd.is_some() {
+                    return Err(twice());
+                }
+                clauses.caps.max_cost_usd = Some(parse_max_cost(parser)?);
+                continue;
+            }
+            _ => {}
+        }
         let slot = match knob.as_str() {
             "recall" => &mut clauses.recall,
             "confidence" => &mut clauses.confidence,
@@ -52,10 +75,7 @@ pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingCla
             }
         };
         if slot.is_some() {
-            return Err(plan_error(format!(
-                "WITH {} given twice",
-                knob.to_uppercase()
-            )));
+            return Err(twice());
         }
         *slot = Some(parse_fraction(parser, &knob.to_uppercase())?);
     }
@@ -67,7 +87,38 @@ pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingCla
     Ok(clauses)
 }
 
-const EXPECTED_KNOB: &str = "expected RECALL, CONFIDENCE or SIMILARITY after trailing WITH";
+const EXPECTED_KNOB: &str =
+    "expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST after trailing WITH";
+
+/// `MAX_CALLS` is a whole number of calls; 0 answers from the store only.
+fn parse_max_calls(parser: &mut Parser) -> crate::Result<u64> {
+    match parser.next_token().token {
+        Token::Number(number, _) => number.parse::<u64>().map_err(|_| {
+            plan_error(format!(
+                "WITH MAX_CALLS expects a whole number of calls, got {number}"
+            ))
+        }),
+        other => Err(plan_error(format!(
+            "WITH MAX_CALLS expects a whole number of calls, got {other}"
+        ))),
+    }
+}
+
+/// `MAX_COST` is US dollars: `'$0.50'`, `'0.50'` or `0.50`.
+fn parse_max_cost(parser: &mut Parser) -> crate::Result<f64> {
+    let token = parser.next_token().token;
+    let text = match &token {
+        Token::Number(number, _) => number.clone(),
+        Token::SingleQuotedString(text) => text.trim().trim_start_matches('$').trim().to_owned(),
+        _ => String::new(),
+    };
+    match text.parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd >= 0.0 => Ok(usd),
+        _ => Err(plan_error(format!(
+            "WITH MAX_COST expects a dollar amount such as '$5.00', got {token}"
+        ))),
+    }
+}
 
 /// Every knob is a fraction in `(0, 1]`; neither zero nor "more than all"
 /// means anything for a recall target, a confidence level, or a similarity
@@ -205,7 +256,7 @@ mod tests {
     fn trailing_with_that_is_not_a_known_knob_is_rejected() {
         let message = error_of("SELECT 1 WITH options");
         assert!(
-            message.contains("expected RECALL, CONFIDENCE or SIMILARITY"),
+            message.contains("expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST"),
             "got: {message}"
         );
     }
@@ -256,5 +307,31 @@ mod tests {
     fn the_same_knob_twice_is_rejected() {
         let message = error_of("SELECT 1 WITH RECALL 0.9 WITH RECALL 0.8");
         assert!(message.contains("given twice"), "got: {message}");
+    }
+
+    #[test]
+    fn parses_caps_in_any_order_beside_recall() {
+        for query in [
+            "SELECT 1 WITH MAX_CALLS 10 WITH RECALL 0.9 WITH MAX_COST '$0.50'",
+            "SELECT 1 WITH RECALL 0.9 WITH MAX_COST 0.5 WITH MAX_CALLS 10;",
+        ] {
+            let clauses = parse_statement_with_recall(query).unwrap().1;
+            assert_eq!(clauses.recall, Some(0.9));
+            assert_eq!(clauses.caps.max_calls, Some(10));
+            assert_eq!(clauses.caps.max_cost_usd, Some(0.5));
+        }
+        let clauses = parse_statement_with_recall("SELECT 1 with max_calls 0")
+            .unwrap()
+            .1;
+        assert_eq!(clauses.caps.max_calls, Some(0));
+    }
+
+    #[test]
+    fn bad_caps_are_clear_errors() {
+        assert!(error_of("SELECT 1 WITH MAX_CALLS 1.5").contains("whole number"));
+        assert!(error_of("SELECT 1 WITH MAX_CALLS -1").contains("whole number"));
+        assert!(error_of("SELECT 1 WITH MAX_COST 'five'").contains("dollar amount"));
+        assert!(error_of("SELECT 1 WITH MAX_COST '-$1'").contains("dollar amount"));
+        assert!(error_of("SELECT 1 WITH MAX_CALLS 1 WITH MAX_CALLS 2").contains("given twice"));
     }
 }

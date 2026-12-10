@@ -107,7 +107,9 @@ impl Scorer<'_> {
     /// P("yes") for each of `texts` (distinct), by [`doc_hash`]: from the
     /// cache where it has one, else asked. A document with no usable
     /// probability is absent: it passes the scorer stage.
-    pub(crate) async fn score(&self, texts: &[&str]) -> HashMap<u64, f32> {
+    ///
+    /// A budget stop is no missing probability: it fails the statement.
+    pub(crate) async fn score(&self, texts: &[&str]) -> crate::Result<HashMap<u64, f32>> {
         let scorer_id = self.scorer.id();
         let prompt = synthesize_means_prompt(self.condition);
         let mut scores = HashMap::new();
@@ -140,7 +142,7 @@ impl Scorer<'_> {
         }
         if self.health.no_logprobs.load(Ordering::Relaxed) {
             // Every row passes through; asking would buy nothing.
-            return scores;
+            return Ok(scores);
         }
         self.calls.add(requests.len());
         let completions = self.scorer.complete(requests).await;
@@ -186,7 +188,10 @@ impl Scorer<'_> {
                  switched off until restart and every row is verified",
             );
         }
-        scores
+        match crate::model::cap::budget_error(&completions) {
+            Some(error) => Err(error),
+            None => Ok(scores),
+        }
     }
 }
 
@@ -428,7 +433,7 @@ impl Scanner {
         // already knows their verdict, or calibration has nothing to read.
         let pool = draw_sample(&strings, self.label_budget());
         let sampled: HashSet<u64> = pool.iter().map(|text| doc_hash(text)).collect();
-        let scores = self.score(&strings, &sampled).await;
+        let scores = self.score(&strings, &sampled).await?;
         // The rows the scorer judges, before labels join the store: what
         // the pruning curve measures shares of.
         let mut seen = HashSet::new();
@@ -444,7 +449,7 @@ impl Scanner {
                 }
             }
         }
-        let (calibrated, labels) = self.calibrate(&pool, &scores).await;
+        let (calibrated, labels) = self.calibrate(&pool, &scores).await?;
         if let Some(key) = self.calibration.stats_key {
             let (mut scored, mut always) = (Vec::new(), 0);
             for (text, label) in &labels {
@@ -515,7 +520,11 @@ impl Scanner {
 
     /// The scorer's P("yes") for every distinct document, from the cache
     /// where it has one. A document with no usable probability is absent.
-    async fn score(&self, texts: &[&StringArray], sampled: &HashSet<u64>) -> HashMap<u64, f32> {
+    async fn score(
+        &self,
+        texts: &[&StringArray],
+        sampled: &HashSet<u64>,
+    ) -> crate::Result<HashMap<u64, f32>> {
         let mut asked: HashSet<u64> = HashSet::new();
         let mut distinct: Vec<&str> = Vec::new();
         for array in texts {
@@ -563,7 +572,7 @@ impl Scanner {
         &self,
         pool: &[String],
         scores: &HashMap<u64, f32>,
-    ) -> (Calibration, Vec<Label>) {
+    ) -> crate::Result<(Calibration, Vec<Label>)> {
         let calibration = &self.calibration;
         let labeler = Labeler {
             evidence: self.store.as_deref(),
@@ -586,7 +595,7 @@ impl Scanner {
             .map(|c| 1.0 - (1.0 - c) / looks as f64);
         while labelled < pool.len() {
             let tranche = (labelled + calibration.sample_size).min(pool.len());
-            labels.extend(labeler.label(&pool[labelled..tranche]).await);
+            labels.extend(labeler.label(&pool[labelled..tranche]).await?);
             labelled = tranche;
             let attempt = calibrate_threshold(
                 calibration.target_recall,
@@ -629,7 +638,7 @@ impl Scanner {
                  prunes nothing and every row is verified",
             );
         }
-        (calibrated, labels)
+        Ok((calibrated, labels))
     }
 
     fn evaluate_texts(&self, batch: &RecordBatch) -> Result<Arc<dyn Array>> {

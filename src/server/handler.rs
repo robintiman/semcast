@@ -73,6 +73,29 @@ impl SimpleQueryHandler for SemcastHandler {
         for statement in router::split_statements(query) {
             match router::classify(statement) {
                 Route::NoOp(tag) => responses.push(Response::Execution(Tag::new(tag))),
+                // This connection's default caps live in its own metadata,
+                // never in the shared context.
+                Route::SetCap(setting) => {
+                    router::apply_cap_setting(client.metadata_mut(), &setting);
+                    let tag = if crate::sql::head::leading_words(statement, 1) == ["RESET"] {
+                        "RESET"
+                    } else {
+                        "SET"
+                    };
+                    responses.push(Response::Execution(Tag::new(tag)));
+                }
+                Route::ShowCap(setting) => {
+                    let value = client
+                        .metadata()
+                        .get(setting)
+                        .cloned()
+                        .unwrap_or_else(|| "unlimited".to_owned());
+                    responses.push(encode::canned_response(setting, &value)?);
+                }
+                Route::SettingError(message) => {
+                    responses.push(Response::Error(error_info(message)));
+                    break;
+                }
                 Route::CannedTransactionIsolation => {
                     responses.push(encode::canned_response(
                         "transaction_isolation",
@@ -85,13 +108,15 @@ impl SimpleQueryHandler for SemcastHandler {
                         concat!("16.6 (semcast ", env!("CARGO_PKG_VERSION"), ")"),
                     )?);
                 }
-                Route::Submit(job_sql) => match self.submit(job_sql) {
-                    Ok(response) => responses.push(response),
-                    Err(error) => {
-                        responses.push(Response::Error(error));
-                        break;
+                Route::Submit(job_sql) => {
+                    match self.submit(job_sql, router::caps_from_settings(client.metadata())) {
+                        Ok(response) => responses.push(response),
+                        Err(error) => {
+                            responses.push(Response::Error(error));
+                            break;
+                        }
                     }
-                },
+                }
                 Route::CancelJob(id) => match self.cancel_job(&id) {
                     Ok(response) => responses.push(response),
                     Err(error) => {
@@ -136,7 +161,11 @@ impl SemcastHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let (events, mut progress) = mpsc::channel::<ProgressEvent>(16);
-        let mut execution = std::pin::pin!(self.engine.execute_statement(statement, events));
+        let caps = router::caps_from_settings(client.metadata());
+        let mut execution = std::pin::pin!(
+            self.engine
+                .execute_statement_with_caps(statement, events, caps)
+        );
         let outcome = loop {
             tokio::select! {
                 biased;
@@ -172,8 +201,12 @@ impl SemcastHandler {
 
     /// `SUBMIT <statement>` — register the job, spawn it, hand back its id
     /// without waiting for any of the work.
-    fn submit(&self, statement: &str) -> Result<Response, Box<ErrorInfo>> {
-        match self.engine.submit(statement) {
+    fn submit(
+        &self,
+        statement: &str,
+        caps: crate::model::QueryCaps,
+    ) -> Result<Response, Box<ErrorInfo>> {
+        match self.engine.submit_with_caps(statement, caps) {
             Ok(id) => encode::canned_response("job_id", &id).map_err(|e| error_info(e.to_string())),
             Err(error) => Err(Box::new(user_error(statement, &error))),
         }

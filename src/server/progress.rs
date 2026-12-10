@@ -113,6 +113,33 @@ pub struct FunnelCounts {
     pub rank_model_calls: usize,
     pub rank_cache_hits: usize,
     pub rank_rows_failed: usize,
+    /// The statement's `MAX_CALLS` / `MAX_COST` ([`crate::model::cap`]),
+    /// and what it has spent of them. Cost in millionths of a dollar.
+    pub has_budget: bool,
+    pub budget_max_calls: Option<u64>,
+    pub budget_max_cost_micros: Option<u64>,
+    pub budget_calls: u64,
+    pub budget_cost_micros: u64,
+}
+
+impl FunnelCounts {
+    /// Fill in what `budget` has spent of its caps.
+    pub fn with_budget(mut self, budget: Option<&crate::model::CallBudget>) -> Self {
+        if let Some(budget) = budget {
+            let caps = budget.caps();
+            let usage = budget.usage();
+            self.has_budget = true;
+            self.budget_max_calls = caps.max_calls;
+            self.budget_max_cost_micros = caps.max_cost_usd.map(micros);
+            self.budget_calls = usage.calls;
+            self.budget_cost_micros = micros(usage.cost_usd);
+        }
+        self
+    }
+}
+
+fn micros(usd: f64) -> u64 {
+    (usd * 1e6).round() as u64
 }
 
 impl FunnelCounts {
@@ -262,11 +289,13 @@ pub fn snapshot(plan: &Arc<dyn ExecutionPlan>) -> FunnelCounts {
 }
 
 /// A progress event if the counters moved since `last`, else `None`.
+/// `budget` is the statement's, when it is capped.
 pub fn snapshot_if_changed(
     plan: &Arc<dyn ExecutionPlan>,
     last: &mut FunnelCounts,
+    budget: Option<&crate::model::CallBudget>,
 ) -> Option<ProgressEvent> {
-    let now = snapshot(plan);
+    let now = snapshot(plan).with_budget(budget);
     if now == *last || !now.is_semantic() {
         return None;
     }
@@ -274,8 +303,11 @@ pub fn snapshot_if_changed(
     Some(ProgressEvent::Funnel(now))
 }
 
-pub fn final_totals(plan: &Arc<dyn ExecutionPlan>) -> Option<ProgressEvent> {
-    let counts = snapshot(plan);
+pub fn final_totals(
+    plan: &Arc<dyn ExecutionPlan>,
+    budget: Option<&crate::model::CallBudget>,
+) -> Option<ProgressEvent> {
+    let counts = snapshot(plan).with_budget(budget);
     counts.is_semantic().then_some(ProgressEvent::Done(counts))
 }
 
@@ -461,6 +493,20 @@ pub fn render(counts: &FunnelCounts) -> String {
                 counts.rank_unindexed_rows,
             ));
         }
+    }
+    if counts.has_budget {
+        let mut spent = Vec::new();
+        if let Some(max) = counts.budget_max_calls {
+            spent.push(format!("{} of {max} calls", counts.budget_calls));
+        }
+        if let Some(max) = counts.budget_max_cost_micros {
+            spent.push(format!(
+                "${:.4} of ${:.2}",
+                counts.budget_cost_micros as f64 / 1e6,
+                max as f64 / 1e6
+            ));
+        }
+        parts.push(format!("budget: {}", spent.join(", ")));
     }
     parts.join("; ")
 }

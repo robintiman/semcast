@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::Result;
+use crate::model::QueryCaps;
 use crate::server::engine::{QueryEngine, ResultTarget, StatementOutcome};
 use crate::server::progress::ProgressEvent;
 
@@ -25,6 +26,12 @@ impl QueryEngine {
     /// Register `sql` as a job and start it. Returns as soon as the record
     /// exists — none of the work is awaited.
     pub fn submit(self: &Arc<Self>, sql: &str) -> Result<String> {
+        self.submit_with_caps(sql, QueryCaps::default())
+    }
+
+    /// [`Self::submit`] under the submitting connection's default caps; a
+    /// `WITH MAX_CALLS` / `WITH MAX_COST` in `sql` rides along verbatim.
+    pub fn submit_with_caps(self: &Arc<Self>, sql: &str, caps: QueryCaps) -> Result<String> {
         let jobs = self.jobs().ok_or_else(|| {
             datafusion::error::DataFusionError::Plan(
                 "batch jobs are not enabled on this server".to_owned(),
@@ -41,13 +48,19 @@ impl QueryEngine {
         // The spawn happens under the registry lock so the abort handle is in
         // place before the task can start or a cancel can look for it.
         jobs.spawn_attached(&id, || {
-            tokio::spawn(run(engine, registry, spawned, sql)).abort_handle()
+            tokio::spawn(run(engine, registry, spawned, sql, caps)).abort_handle()
         });
         Ok(id)
     }
 }
 
-async fn run(engine: Arc<QueryEngine>, jobs: Arc<JobRegistry>, id: String, sql: String) {
+async fn run(
+    engine: Arc<QueryEngine>,
+    jobs: Arc<JobRegistry>,
+    id: String,
+    sql: String,
+    caps: QueryCaps,
+) {
     // Queued until a slot frees: running jobs share one model backend, so the
     // ceiling is deliberate rather than "however many were submitted".
     let _permit = match jobs.permits().acquire().await {
@@ -71,7 +84,12 @@ async fn run(engine: Arc<QueryEngine>, jobs: Arc<JobRegistry>, id: String, sql: 
     ));
 
     let outcome = engine
-        .execute_into(&sql, events, ResultTarget::Parquet(dir.join(RESULT_FILE)))
+        .execute_into(
+            &sql,
+            events,
+            ResultTarget::Parquet(dir.join(RESULT_FILE)),
+            caps,
+        )
         .await;
     // The sender is dropped by now, so this closes rather than hangs.
     let _ = drain.await;

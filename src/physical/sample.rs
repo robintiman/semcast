@@ -94,10 +94,12 @@ impl Labeler<'_> {
     /// counts the failure as a possible miss rather than pretending the
     /// document was never drawn. Failures are not cached, so the next
     /// calibration retries them.
-    pub(crate) async fn label(&self, sample: &[String]) -> Vec<Label> {
+    ///
+    /// A budget stop is no failed label: it fails the statement.
+    pub(crate) async fn label(&self, sample: &[String]) -> crate::Result<Vec<Label>> {
         let prompt = synthesize_means_prompt(self.condition);
         let inputs = sample.iter().map(|text| (text.clone(), text.clone()));
-        let labels = self.ask(inputs, &prompt, MEANS_PROMPT_VERSION).await;
+        let labels = self.ask(inputs, &prompt, MEANS_PROMPT_VERSION).await?;
         self.errors
             .add(labels.iter().filter(|(_, label)| label.is_none()).count());
         if let Some(evidence) = self.evidence {
@@ -107,7 +109,7 @@ impl Labeler<'_> {
                     .filter_map(|(text, label)| Some((text.as_str(), (*label)?))),
             );
         }
-        labels
+        Ok(labels)
     }
 
     /// What verify will answer for each document when it reads its chunks:
@@ -119,7 +121,10 @@ impl Labeler<'_> {
     /// store evidence: a chunked verdict is not the full-text answer.
     ///
     /// [`VerifyExec`]: crate::physical::VerifyExec
-    pub(crate) async fn chunked(&self, docs: &[(u64, Vec<String>)]) -> Vec<(u64, Option<bool>)> {
+    pub(crate) async fn chunked(
+        &self,
+        docs: &[(u64, Vec<String>)],
+    ) -> crate::Result<Vec<(u64, Option<bool>)>> {
         let prompt = synthesize_means_prompt_chunked(self.condition);
         let inputs = docs
             .iter()
@@ -136,7 +141,7 @@ impl Labeler<'_> {
         inputs: impl Iterator<Item = (K, String)>,
         prompt: &str,
         prompt_version: &str,
-    ) -> Vec<(K, Option<bool>)> {
+    ) -> crate::Result<Vec<(K, Option<bool>)>> {
         let model_id = self.model.id();
         // Answers in the order asked, whatever the cache held: a calibration
         // that splits its labels (the learned proxy's halves) must split the
@@ -201,9 +206,12 @@ impl Labeler<'_> {
                 },
             );
         }
-        answers
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error);
+        }
+        Ok(answers
             .into_iter()
             .map(|answer| answer.expect("every slot is answered"))
-            .collect()
+            .collect())
     }
 }

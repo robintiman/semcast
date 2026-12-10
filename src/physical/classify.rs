@@ -417,6 +417,10 @@ impl Classifier {
                 self.rows_unscored.add(1);
             }
         }
+        // A budget stop fails the statement; what was answered is stored.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
+        }
 
         let mut builder = Float64Builder::with_capacity(rows);
         for score in scores {
@@ -510,6 +514,10 @@ impl Classifier {
                 continue;
             };
             self.apply(pending_row, completion, &mut verdicts);
+        }
+        // A budget stop fails the statement; what was answered is stored.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
         }
         // Each branch a row was asked counts as one answer to that
         // condition, whether asked alone or fused with others.

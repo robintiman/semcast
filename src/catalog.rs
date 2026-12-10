@@ -812,7 +812,7 @@ async fn restore_entry(ctx: &SessionContext, entry: &Entry) -> Result<()> {
         EntryKind::SemanticIndex => crate::index::reattach_semantic_index(ctx, &entry.definition)
             .await
             .map(|_| ()),
-        _ => crate::run_sql(ctx, &entry.definition, false)
+        _ => crate::run_sql(ctx, &entry.definition, false, Default::default())
             .await
             .map(|_| ()),
     }

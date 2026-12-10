@@ -439,6 +439,30 @@ WITH RECALL 0.9 WITH CONFIDENCE 0.95;
 A sample without a single match certifies nothing: the stage keeps labeling,
 up to 256 rows, then prunes nothing.
 
+#### `WITH MAX_CALLS`, `WITH MAX_COST`
+
+```sql
+<statement> WITH MAX_CALLS <n>
+<statement> WITH MAX_COST '<$x>'
+SET semcast.max_calls = <n>;        -- this connection's default
+SET semcast.max_cost = '<$x>';      -- RESET to clear
+```
+
+Hard caps on what one statement sends to models: completions, scorer calls,
+calibration labels and embeddings alike. Stored answers and requests merged
+onto one in flight are free. A request past the cap fails the statement
+(`budget exceeded: …`) instead of shortening its result; answers it paid for
+stay stored, so a rerun resumes. Calls never pass the cap; cost may pass it by
+the input-token estimate error of requests in flight. `MAX_COST` needs a list
+price for the model, and refuses one without. `EXPLAIN` flags an estimate over
+the cap; the progress NOTICE shows spend. Composes with the other clauses, in
+any order; `SUBMIT` carries both.
+
+```sql
+SELECT id FROM tickets WHERE body MEANS 'the customer is angry'
+WITH RECALL 0.9 WITH MAX_CALLS 500 WITH MAX_COST '$0.50';
+```
+
 #### `RELEVANCE TO`
 
 ```sql
@@ -758,7 +782,7 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)
       instead of parallel `T[]` fields; `LEVEL` ordering semantics
-- [ ] `BUDGET` — hard cost caps per query
+- [x] `BUDGET` — hard cost caps per query (`WITH MAX_CALLS`, `WITH MAX_COST`)
 
 Want something moved up? [Open an issue](https://github.com/robintiman/semcast/issues).
 

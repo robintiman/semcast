@@ -88,13 +88,35 @@ pub fn semcast_context(model: Arc<dyn ModelProvider>) -> SessionContext {
 /// only accepts sqlparser's built-in dialects, so the custom syntax needs its
 /// own entry point; queries that call `means()` directly work through either.
 pub async fn sql(ctx: &SessionContext, query: &str) -> Result<DataFrame> {
-    run_sql(ctx, query, true).await
+    run_sql(ctx, query, true, model::QueryCaps::default()).await
+}
+
+/// [`sql`], capped by `defaults` (`MAX_CALLS`, `MAX_COST`) wherever the
+/// statement gives no `WITH MAX_CALLS` / `WITH MAX_COST` of its own — a
+/// connection's `SET semcast.max_calls`, say.
+///
+/// A capped statement plans and runs on its own copy of the session state,
+/// carrying a fresh [`model::CallBudget`]: the planner wraps every model its
+/// operators hold in it, and a request past the cap fails the statement
+/// ([`SemcastError::BudgetExceeded`]). Running the returned `DataFrame`
+/// twice spends from the same budget.
+pub async fn sql_with_caps(
+    ctx: &SessionContext,
+    query: &str,
+    defaults: model::QueryCaps,
+) -> Result<DataFrame> {
+    run_sql(ctx, query, true, defaults).await
 }
 
 /// [`sql`], saving what a DDL statement defines to the session's durable
 /// catalog when `record` is set. Restoring the catalog replays with it
 /// unset: the definitions are already saved.
-pub(crate) async fn run_sql(ctx: &SessionContext, text: &str, record: bool) -> Result<DataFrame> {
+pub(crate) async fn run_sql(
+    ctx: &SessionContext,
+    text: &str,
+    record: bool,
+    defaults: model::QueryCaps,
+) -> Result<DataFrame> {
     // `SEMANTIC` qualifies a select modifier, where sqlparser has no dialect
     // hook — remove the word, then mark what it qualified in the AST. Safe to
     // run ahead of the DDL branch: it only fires on `SEMANTIC DISTINCT`, and
@@ -223,6 +245,20 @@ pub(crate) async fn run_sql(ctx: &SessionContext, text: &str, record: bool) -> R
             };
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
+    };
+    // A capped statement runs on its own state, where the planner finds its
+    // budget. The catalogs are shared, so DDL (a CTAS) lands in the session.
+    let caps = clauses.caps.or(defaults);
+    let capped;
+    let ctx = if caps.is_set() {
+        let mut state = ctx.state();
+        state
+            .config_mut()
+            .set_extension(Arc::new(model::CallBudget::new(caps)));
+        capped = SessionContext::new_with_state(state);
+        &capped
+    } else {
+        ctx
     };
     if semantic_distinct && !sql::distinct::mark_semantic_distinct(&mut statement) {
         return Err(DataFusionError::Plan(

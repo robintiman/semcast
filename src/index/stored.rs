@@ -442,6 +442,7 @@ impl ChunkStore for SqliteChunkStore {
 }
 
 /// A semantic index whose chunks and vectors live in a [`ChunkStore`].
+#[derive(Clone)]
 pub struct StoredIndex {
     name: String,
     store: Arc<dyn ChunkStore>,
@@ -752,6 +753,16 @@ impl SemanticIndex for StoredIndex {
 
     async fn filter_scan(&self, query: &str, score_floor: f32) -> Result<FilterScan> {
         self.scored(query, score_floor).await
+    }
+
+    fn rewrap_embedder(
+        &self,
+        wrap: &dyn Fn(Arc<dyn ModelProvider>) -> Result<Arc<dyn ModelProvider>>,
+    ) -> Result<Arc<dyn SemanticIndex>> {
+        Ok(Arc::new(Self {
+            embedder: wrap(Arc::clone(&self.embedder))?,
+            ..self.clone()
+        }))
     }
 
     async fn search(&self, query: &str, params: &SearchParams) -> Result<Vec<ChunkHit>> {

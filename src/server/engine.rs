@@ -16,6 +16,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use crate::Result;
+use crate::model::QueryCaps;
 
 use super::jobs::JobRegistry;
 use super::progress::{self, ProgressEvent};
@@ -75,7 +76,21 @@ impl QueryEngine {
         sql: &str,
         events: mpsc::Sender<ProgressEvent>,
     ) -> Result<StatementOutcome> {
-        self.execute_into(sql, events, ResultTarget::Memory).await
+        self.execute_into(sql, events, ResultTarget::Memory, QueryCaps::default())
+            .await
+    }
+
+    /// [`Self::execute_statement`] under a connection's default caps
+    /// (`SET semcast.max_calls`), which the statement's own `WITH MAX_CALLS`
+    /// / `WITH MAX_COST` override.
+    pub async fn execute_statement_with_caps(
+        &self,
+        sql: &str,
+        events: mpsc::Sender<ProgressEvent>,
+        caps: QueryCaps,
+    ) -> Result<StatementOutcome> {
+        self.execute_into(sql, events, ResultTarget::Memory, caps)
+            .await
     }
 
     /// [`Self::execute_statement`] with the destination as a parameter.
@@ -84,9 +99,15 @@ impl QueryEngine {
         sql: &str,
         events: mpsc::Sender<ProgressEvent>,
         target: ResultTarget,
+        caps: QueryCaps,
     ) -> Result<StatementOutcome> {
         // DDL and CTAS execute eagerly in here; their DataFrame is empty.
-        let df = crate::sql(&self.ctx, sql).await?;
+        let df = crate::sql_with_caps(&self.ctx, sql, caps).await?;
+        // A capped statement's budget rides its own state.
+        let budget = df
+            .task_ctx()
+            .session_config()
+            .get_extension::<crate::model::CallBudget>();
         let plan = df.create_physical_plan().await?;
 
         for line in progress::funnel_summary(&plan) {
@@ -115,13 +136,13 @@ impl QueryEngine {
                     None => break,
                 },
                 _ = tick.tick(), if semantic => {
-                    if let Some(event) = progress::snapshot_if_changed(&plan, &mut last) {
+                    if let Some(event) = progress::snapshot_if_changed(&plan, &mut last, budget.as_deref()) {
                         let _ = events.send(event).await;
                     }
                 }
             }
         }
-        if let Some(event) = progress::final_totals(&plan) {
+        if let Some(event) = progress::final_totals(&plan, budget.as_deref()) {
             let _ = events.send(event).await;
         }
 

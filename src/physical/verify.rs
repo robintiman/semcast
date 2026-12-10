@@ -526,9 +526,16 @@ impl Verifier {
                         yes_probability,
                     );
                 }
+                // A budget stop fails the statement, below.
+                Err(error) if error.is_budget_exceeded() => {}
                 // Row-level failure: exclude and count, don't fail the query.
                 Ok((None, _)) | Err(_) => self.rows_dropped.add(1),
             }
+        }
+        // What was paid for is stored above; a budget stop is not a row
+        // failure, and a partial result would be a wrong one.
+        if let Some(error) = crate::model::cap::budget_error(&verdicts) {
+            return Err(error.into());
         }
         for (row, asked) in copies {
             let (source, ..) = pending[asked];
@@ -708,13 +715,17 @@ pub(crate) fn cache_unscored(cache: &dyn SemanticCache, key: &CacheKey, verdict:
 
 /// The answers in a batch the scheduler merged onto an identical request
 /// already in flight — counted as sent, but they cost no call. Progress
-/// reports subtract them.
+/// reports subtract them. A request a statement's budget refused was never
+/// sent either, and is counted here too.
 pub(crate) fn merged_calls(completions: &[crate::Result<crate::model::Completion>]) -> usize {
     completions
         .iter()
         .filter(|completion| match completion {
             Ok(completion) => completion.merged,
-            Err(error) => matches!(error, crate::SemcastError::MergedModel(_)),
+            Err(error) => matches!(
+                error,
+                crate::SemcastError::MergedModel(_) | crate::SemcastError::BudgetExceeded(_)
+            ),
         })
         .count()
 }

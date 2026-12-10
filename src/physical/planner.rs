@@ -22,7 +22,7 @@ use crate::index::registry::{SemcastRuntime, column_behind_casts, qualified_name
 use crate::logical::{
     SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode, SemFilterNode, SemRankNode,
 };
-use crate::model::ModelProvider;
+use crate::model::{CallBudget, ModelProvider};
 use crate::optimizer::calibrate::DEFAULT_CALIBRATION_SAMPLE;
 use crate::physical::index_scan::{CalibrationConfig, ChunkEvidence, IndexScanExec};
 use crate::physical::score_scan::ScorerHealth;
@@ -102,7 +102,25 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
         physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // A capped statement (`WITH MAX_CALLS` / `WITH MAX_COST`) carries a
+        // budget on its state: every model an operator holds charges it.
+        let budget = session_state.config().get_extension::<CallBudget>();
+        let charge = |model: &Arc<dyn ModelProvider>| -> Result<Arc<dyn ModelProvider>> {
+            match &budget {
+                Some(budget) => Ok(budget.wrap(Arc::clone(model), true, false)?),
+                None => Ok(Arc::clone(model)),
+            }
+        };
+        let charge_index = |index: Arc<dyn SemanticIndex>| -> Result<Arc<dyn SemanticIndex>> {
+            match &budget {
+                Some(budget) => {
+                    Ok(index.rewrap_embedder(&|embedder| budget.wrap(embedder, false, true))?)
+                }
+                None => Ok(index),
+            }
+        };
         if let Some(filter) = node.as_any().downcast_ref::<SemFilterNode>() {
+            let model = charge(&self.model)?;
             let text = planner.create_physical_expr(
                 &filter.text,
                 logical_inputs[0].schema(),
@@ -131,23 +149,29 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             let prompt_chars =
                 crate::physical::verify::synthesize_means_prompt(&filter.condition).len();
             let estimate = |index: bool, scorer: bool, chunks_per_row: Option<usize>| {
-                crate::optimizer::funnel::derive_funnel(&crate::optimizer::funnel::FunnelFacts {
-                    input_rows,
-                    index,
-                    scorer,
-                    chunks_per_row,
-                    prompt_chars,
-                    recall: filter.recall,
-                    certified: filter.confidence.is_some(),
-                    sample: DEFAULT_CALIBRATION_SAMPLE,
-                    label_budget: crate::optimizer::calibrate::CALIBRATION_LABEL_BUDGET,
-                    stats: self.cache.stats(stats_key),
-                    curve: self.cache.curve(crate::physical::verify::curve_key(
-                        stats_key,
-                        index && scorer && filter.recall.is_some(),
-                    )),
-                    model: self.model.id(),
-                })
+                let estimate = crate::optimizer::funnel::derive_funnel(
+                    &crate::optimizer::funnel::FunnelFacts {
+                        input_rows,
+                        index,
+                        scorer,
+                        chunks_per_row,
+                        prompt_chars,
+                        recall: filter.recall,
+                        certified: filter.confidence.is_some(),
+                        sample: DEFAULT_CALIBRATION_SAMPLE,
+                        label_budget: crate::optimizer::calibrate::CALIBRATION_LABEL_BUDGET,
+                        stats: self.cache.stats(stats_key),
+                        curve: self.cache.curve(crate::physical::verify::curve_key(
+                            stats_key,
+                            index && scorer && filter.recall.is_some(),
+                        )),
+                        model: self.model.id(),
+                    },
+                );
+                match &budget {
+                    Some(budget) => estimate.check_caps(budget.caps()),
+                    None => estimate,
+                }
             };
             let looked_up: Arc<dyn ExecutionPlan> = Arc::new(StoreLookupExec::new(
                 Arc::clone(&physical_inputs[0]),
@@ -162,7 +186,10 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             // under a recall target). No index
             // (or an unresolvable text expr) → verify-only, correct but full
             // price.
-            if let Some(index) = resolve_index(filter, logical_inputs[0].schema(), session_state) {
+            let index = resolve_index(filter, logical_inputs[0].schema(), session_state)
+                .map(charge_index)
+                .transpose()?;
+            if let Some(index) = index {
                 let params = index.search_params();
                 // WITH RECALL: the scan calibrates its own floor at execution
                 // time by labeling a sample — same model and cache as verify.
@@ -170,7 +197,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     target_recall,
                     confidence: filter.confidence,
                     sample_size: DEFAULT_CALIBRATION_SAMPLE,
-                    model: Arc::clone(&self.model),
+                    model: Arc::clone(&model),
                     cache: Arc::clone(&self.cache),
                     stats_key: Some(stats_key),
                 });
@@ -195,7 +222,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     .filter(|(scorer, _)| scorer.id() != self.model.id())
                     .filter(|_| has_calibration)
                 {
-                    scan = scan.with_scorer(Arc::clone(scorer), Arc::clone(health));
+                    scan = scan.with_scorer(charge(scorer)?, Arc::clone(health));
                     joint = true;
                 }
                 let scan = Arc::new(scan);
@@ -208,7 +235,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                         scan,
                         text,
                         filter.condition.clone(),
-                        Arc::clone(&self.model),
+                        Arc::clone(&model),
                         Arc::clone(&self.cache),
                         evidence,
                         params.chunks_per_doc,
@@ -218,7 +245,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                         scan,
                         text,
                         filter.condition.clone(),
-                        Arc::clone(&self.model),
+                        Arc::clone(&model),
                         Arc::clone(&self.cache),
                     )
                 };
@@ -248,13 +275,13 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                         input,
                         Arc::clone(&text),
                         filter.condition.clone(),
-                        Arc::clone(scorer),
+                        charge(scorer)?,
                         Arc::clone(health),
                         CalibrationConfig {
                             target_recall,
                             confidence: filter.confidence,
                             sample_size: DEFAULT_CALIBRATION_SAMPLE,
-                            model: Arc::clone(&self.model),
+                            model: Arc::clone(&model),
                             cache: Arc::clone(&self.cache),
                             stats_key: Some(stats_key),
                         },
@@ -267,7 +294,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 input,
                 text,
                 filter.condition.clone(),
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )
             .with_store_evidence(store)
@@ -282,7 +309,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
         if let Some(distinct) = node.as_any().downcast_ref::<SemDistinctNode>() {
             let schema = logical_inputs[0].schema();
             let text = planner.create_physical_expr(&distinct.text, schema, session_state)?;
-            let vectors = doc_vectors_for(&distinct.text, schema, session_state)?;
+            let vectors = doc_vectors_for(&distinct.text, schema, session_state, budget.as_ref())?;
             return Ok(Some(Arc::new(SemDistinctExec::new(
                 Arc::clone(&physical_inputs[0]),
                 text,
@@ -294,18 +321,20 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
         if let Some(cluster) = node.as_any().downcast_ref::<SemClusterNode>() {
             let schema = logical_inputs[0].schema();
             let text = planner.create_physical_expr(&cluster.text, schema, session_state)?;
-            let vectors = doc_vectors_for(&cluster.text, schema, session_state)?;
+            let vectors = doc_vectors_for(&cluster.text, schema, session_state, budget.as_ref())?;
+            let model = charge(&self.model)?;
             return Ok(Some(Arc::new(SemClusterExec::new(
                 Arc::clone(&physical_inputs[0]),
                 text,
                 cluster.k,
                 crate::logical::sem_cluster::label_column_name(cluster.id),
                 vectors,
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )?)));
         }
         if let Some(classify) = node.as_any().downcast_ref::<SemClassifyNode>() {
+            let model = charge(&self.model)?;
             let schema = logical_inputs[0].schema();
             let text = planner.create_physical_expr(&classify.text, schema, session_state)?;
             let guard = classify
@@ -321,7 +350,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 guard,
                 classify.output,
                 classify.column_names(),
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )?;
             // Every row reaches an unguarded label, so its answers are the
@@ -339,6 +368,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             return Ok(Some(Arc::new(exec)));
         }
         if let Some(rank) = node.as_any().downcast_ref::<SemRankNode>() {
+            let model = charge(&self.model)?;
             let text = planner.create_physical_expr(
                 &rank.text,
                 logical_inputs[0].schema(),
@@ -350,7 +380,9 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             // has no index either.
             let index = column_behind_casts(&rank.text)
                 .and_then(|column| qualified_name(column, logical_inputs[0].schema()).ok())
-                .and_then(|(table, field)| index_for(&table, &field, session_state));
+                .and_then(|(table, field)| index_for(&table, &field, session_state))
+                .map(charge_index)
+                .transpose()?;
             let chunks_per_doc = index
                 .as_ref()
                 .map_or(0, |index| index.search_params().chunks_per_doc);
@@ -362,11 +394,12 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 crate::logical::sem_rank::score_column_name(rank.id),
                 index,
                 chunks_per_doc,
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )?)));
         }
         if let Some(extract) = node.as_any().downcast_ref::<SemExtractNode>() {
+            let model = charge(&self.model)?;
             let source = planner.create_physical_expr(
                 &extract.source,
                 logical_inputs[0].schema(),
@@ -377,7 +410,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 source,
                 extract.target.clone(),
                 extract.id,
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )?)));
         }
@@ -407,19 +440,29 @@ fn doc_vectors_for(
     text: &datafusion::logical_expr::Expr,
     schema: &DFSchema,
     session_state: &SessionState,
+    budget: Option<&Arc<CallBudget>>,
 ) -> Result<DocVectors> {
     let index = column_behind_casts(text)
         .and_then(|column| qualified_name(column, schema).ok())
         .and_then(|(table, field)| index_for(&table, &field, session_state));
     if let Some(index) = index {
-        return Ok(DocVectors::Index(index));
+        return Ok(DocVectors::Index(match budget {
+            Some(budget) => {
+                index.rewrap_embedder(&|embedder| budget.wrap(embedder, false, true))?
+            }
+            None => index,
+        }));
     }
     let runtime = session_state
         .config()
         .get_extension::<SemcastRuntime>()
         .ok_or_else(|| DataFusionError::Plan("not a semcast session".to_owned()))?;
+    let embedder = match budget {
+        Some(budget) => budget.wrap(Arc::clone(runtime.embedder()), false, true)?,
+        None => Arc::clone(runtime.embedder()),
+    };
     Ok(DocVectors::Embed {
-        embedder: Arc::clone(runtime.embedder()),
+        embedder,
         store: Arc::clone(runtime.chunk_store()),
         dims: Arc::clone(runtime.embed_dims()),
     })
