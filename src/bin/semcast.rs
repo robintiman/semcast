@@ -7,7 +7,8 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use semcast::SemcastContextBuilder;
 use semcast::model::{
-    AnthropicProvider, ModelProvider, OllamaProvider, ReplayProvider, VoyageProvider,
+    AnthropicProvider, ModelProvider, OllamaProvider, OpenAiProvider, ReplayProvider,
+    VoyageProvider,
 };
 use semcast::server::{JobRegistry, QueryEngine, jobs, serve};
 
@@ -37,21 +38,28 @@ struct ServeArgs {
     port: u16,
     /// Which provider runs completions (MEANS verify, extraction).
     /// `ollama` (the default) runs locally; `anthropic` needs
-    /// ANTHROPIC_API_KEY exported; `replay` answers MEANS from a recorded
-    /// store (`--replay-store`), for evals.
+    /// ANTHROPIC_API_KEY exported; `openai` talks to any OpenAI-compatible
+    /// server (`--openai-base-url`, key in OPENAI_API_KEY) and needs
+    /// `--model`; `replay` answers MEANS from a recorded store
+    /// (`--replay-store`), for evals.
     #[arg(long, value_enum, default_value_t = CompletionProvider::Ollama)]
     provider: CompletionProvider,
     /// Chat model used to verify MEANS predicates. Defaults per provider:
-    /// claude-haiku-5-5 for `anthropic`, qwen3.8:27b for `ollama`. With
-    /// `replay`, the recorded model's id as stored (`ollama/gemma4:e4b`).
+    /// claude-haiku-5-5 for `anthropic`, qwen3.8:27b for `ollama`; required
+    /// for `openai`. With `replay`, the recorded model's id as stored
+    /// (`ollama/gemma4:e4b`).
     #[arg(long)]
     model: Option<String>,
-    /// Small Ollama chat model that pre-filters a MEANS no semantic index
-    /// covers, under WITH RECALL: it scores every row by its P(yes), and the
-    /// main model verifies only rows above a floor calibrated to the recall
-    /// target. Off if unset.
+    /// Small chat model that pre-filters a MEANS no semantic index covers,
+    /// under WITH RECALL: it scores every row by its P(yes), and the main
+    /// model verifies only rows above a floor calibrated to the recall
+    /// target. Off if unset. It must report logprobs.
     #[arg(long)]
     scorer_model: Option<String>,
+    /// Which provider serves `--scorer-model`: `ollama` (the default) or
+    /// `openai` (at `--openai-base-url`).
+    #[arg(long, value_enum, default_value_t = ScorerProvider::Ollama)]
+    scorer_provider: ScorerProvider,
     /// Ollama embedding model used by semantic indexes
     /// (with `--embed-provider ollama`).
     #[arg(long, default_value = semcast::model::DEFAULT_EMBED_MODEL)]
@@ -64,12 +72,26 @@ struct ServeArgs {
     #[arg(long, default_value_t = semcast::model::DEFAULT_OLLAMA_NUM_CTX)]
     ollama_num_ctx: usize,
     /// Which provider embeds text for semantic indexes. `ollama` (the
-    /// default) runs locally; `voyage` needs VOYAGE_API_KEY exported.
+    /// default) runs locally; `voyage` needs VOYAGE_API_KEY exported;
+    /// `openai` embeds with `--openai-embed-model` at `--openai-base-url`.
     #[arg(long, value_enum, default_value_t = EmbedProvider::Ollama)]
     embed_provider: EmbedProvider,
     /// Voyage embedding model (with `--embed-provider voyage`).
     #[arg(long, default_value = semcast::model::DEFAULT_VOYAGE_MODEL)]
     voyage_model: String,
+    /// Base URL of an OpenAI-compatible API (OpenAI, Azure
+    /// `https://<resource>.openai.azure.com/openai/v1`, vLLM, llama.cpp,
+    /// LiteLLM, ...), up to and including `/v1`. Its host is part of every
+    /// cached verdict's model id.
+    #[arg(long, default_value = semcast::model::DEFAULT_OPENAI_URL)]
+    openai_base_url: String,
+    /// Header OPENAI_API_KEY is sent in: `Authorization` sends a bearer
+    /// token; any other name (Azure's `api-key`) sends the key as is.
+    #[arg(long, default_value = "Authorization")]
+    openai_auth_header: String,
+    /// Embedding model, with `--embed-provider openai`.
+    #[arg(long)]
+    openai_embed_model: Option<String>,
     /// No longer used: semantic indexes live in the --store file (or in
     /// memory without one). Accepted so existing scripts keep starting.
     #[arg(long, hide = true)]
@@ -112,13 +134,21 @@ struct ServeArgs {
 enum CompletionProvider {
     Anthropic,
     Ollama,
+    Openai,
     Replay,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum EmbedProvider {
     Ollama,
+    Openai,
     Voyage,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScorerProvider {
+    Ollama,
+    Openai,
 }
 
 #[tokio::main]
@@ -139,6 +169,12 @@ async fn main() -> std::io::Result<()> {
         .with_num_ctx(args.ollama_num_ctx)
     };
 
+    let openai = |model: &str| {
+        OpenAiProvider::from_env(&args.openai_base_url, model)
+            .map(|provider| provider.with_auth_header(&args.openai_auth_header))
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    };
+
     // A missing API key fails here, before the listener binds — not lazily
     // at the first MEANS predicate or CREATE SEMANTIC INDEX.
     let model: Arc<dyn ModelProvider> = match args.provider {
@@ -150,6 +186,14 @@ async fn main() -> std::io::Result<()> {
                 anthropic = anthropic.with_model(model);
             }
             Arc::new(anthropic)
+        }
+        CompletionProvider::Openai => {
+            let Some(model) = &args.model else {
+                return Err(std::io::Error::other(
+                    "--provider openai needs --model (the model name the server knows)",
+                ));
+            };
+            Arc::new(openai(model)?)
         }
         CompletionProvider::Replay => {
             let (Some(store), Some(model)) = (&args.replay_store, &args.model) else {
@@ -178,8 +222,17 @@ async fn main() -> std::io::Result<()> {
                 .with_model(&args.voyage_model);
             builder = builder.with_embedder(Arc::new(voyage));
         }
+        EmbedProvider::Openai => {
+            let Some(embed_model) = &args.openai_embed_model else {
+                return Err(std::io::Error::other(
+                    "--embed-provider openai needs --openai-embed-model",
+                ));
+            };
+            builder =
+                builder.with_embedder(Arc::new(openai(embed_model)?.with_embed_model(embed_model)));
+        }
         // With an Ollama completion provider the session model already
-        // embeds; Anthropic and replay don't embed, so hand the builder a
+        // embeds; Anthropic, OpenAI and replay don't here, so hand the builder a
         // dedicated Ollama embedder (its chat model is never asked).
         EmbedProvider::Ollama => {
             if !matches!(args.provider, CompletionProvider::Ollama) {
@@ -192,11 +245,15 @@ async fn main() -> std::io::Result<()> {
         }
     }
     if let Some(scorer) = &args.scorer_model {
-        builder = builder.with_scorer(Arc::new(
-            OllamaProvider::new(scorer)
-                .with_base_url(&args.ollama_url)
-                .with_num_ctx(args.ollama_num_ctx),
-        ));
+        let scorer: Arc<dyn ModelProvider> = match args.scorer_provider {
+            ScorerProvider::Ollama => Arc::new(
+                OllamaProvider::new(scorer)
+                    .with_base_url(&args.ollama_url)
+                    .with_num_ctx(args.ollama_num_ctx),
+            ),
+            ScorerProvider::Openai => Arc::new(openai(scorer)?),
+        };
+        builder = builder.with_scorer(scorer);
     }
     if args.index_dir.is_some() {
         eprintln!(

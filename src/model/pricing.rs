@@ -4,7 +4,10 @@
 //! commonly pointed at, as published when this table was written. Batch
 //! discounts, prompt caching and partner pricing (Bedrock, Vertex) are not
 //! modelled, and a model not listed has no price — an estimate says
-//! "unknown" rather than guess.
+//! "unknown" rather than guess. OpenAI-compatible models (`openai/<host>/…`)
+//! are free on a loopback host (a server on this machine) and unknown
+//! elsewhere: the same id prefix covers OpenAI, Azure and every gateway, at
+//! different prices.
 
 use super::ModelId;
 
@@ -12,12 +15,17 @@ use super::ModelId;
 pub const PRICES_AS_OF: &str = "2026-11";
 
 /// USD per million input and output tokens for `model`, if known. A local
-/// Ollama model costs nothing; a fallback chain is priced by its primary,
-/// which answers everything it can.
+/// Ollama model costs nothing, as does an OpenAI-compatible server on a
+/// loopback host; a fallback chain is priced by its primary, which answers
+/// everything it can.
 pub fn price_per_mtok(model: &ModelId) -> Option<(f64, f64)> {
     let primary = model.0.split('+').next().unwrap_or_default();
     if primary.starts_with("ollama/") {
         return Some((0.0, 0.0));
+    }
+    if let Some(rest) = primary.strip_prefix("openai/") {
+        let host = rest.split('/').next().unwrap_or_default();
+        return is_loopback(host).then_some((0.0, 0.0));
     }
     let name = primary.strip_prefix("anthropic/")?;
     let price = match name {
@@ -32,6 +40,18 @@ pub fn price_per_mtok(model: &ModelId) -> Option<(f64, f64)> {
         _ => return None,
     };
     Some(price)
+}
+
+/// Whether `authority` (`host[:port]`) names this machine.
+fn is_loopback(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -56,5 +76,18 @@ mod tests {
             Some((1.0, 5.0)),
             "a chain is priced by its primary"
         );
+    }
+
+    #[test]
+    fn openai_compatible_is_free_on_loopback_only() {
+        for local in [
+            "openai/localhost:8080/qwen3",
+            "openai/127.0.0.1:8000/Qwen/Qwen3-8B",
+            "openai/[::1]:8080/m",
+        ] {
+            assert_eq!(price_per_mtok(&id(local)), Some((0.0, 0.0)), "{local}");
+        }
+        assert_eq!(price_per_mtok(&id("openai/api.openai.com/gpt-x")), None);
+        assert_eq!(price_per_mtok(&id("openai/vllm.internal:8000/m")), None);
     }
 }
