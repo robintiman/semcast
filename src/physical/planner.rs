@@ -20,8 +20,8 @@ use crate::cache::SemanticCache;
 use crate::index::SemanticIndex;
 use crate::index::registry::{SemcastRuntime, column_behind_casts, qualified_name};
 use crate::logical::{
-    SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode, SemFilterNode, SemJoinNode,
-    SemRankNode,
+    SemAggregateNode, SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode,
+    SemFilterNode, SemJoinNode, SemRankNode,
 };
 use crate::model::{CallBudget, ModelProvider};
 use crate::optimizer::calibrate::DEFAULT_CALIBRATION_SAMPLE;
@@ -30,8 +30,8 @@ use crate::physical::index_scan::{CalibrationConfig, ChunkEvidence, IndexScanExe
 use crate::physical::score_scan::ScorerHealth;
 use crate::physical::store_lookup::{StoreEvidence, StoreLookupExec};
 use crate::physical::{
-    DocVectors, ScoreScanExec, SemClassifyExec, SemClusterExec, SemDistinctExec, SemExtractExec,
-    SemJoinExec, SemRankExec, VerifyExec,
+    DocVectors, ScoreScanExec, SemAggregateExec, SemClassifyExec, SemClusterExec, SemDistinctExec,
+    SemExtractExec, SemJoinExec, SemRankExec, VerifyExec,
 };
 
 /// The default DataFusion planner plus semcast extension planning.
@@ -420,6 +420,36 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     crate::logical::sem_cluster::label_column_name(cluster.id),
                     vectors,
                     Arc::clone(&model),
+                    Arc::clone(&self.cache),
+                )?
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
+        }
+        if let Some(aggregate) = node.as_any().downcast_ref::<SemAggregateNode>() {
+            let schema = logical_inputs[0].schema();
+            let calls = aggregate
+                .calls
+                .iter()
+                .map(|call| {
+                    Ok(crate::physical::aggregate::AggCall {
+                        column: schema.index_of_column(&call.column)?,
+                        instruction: call.instruction.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let char_budget = session_state
+                .config()
+                .get_extension::<SemcastRuntime>()
+                .map_or(
+                    crate::physical::aggregate::DEFAULT_AGG_CHAR_BUDGET,
+                    |runtime| runtime.agg_char_budget(),
+                );
+            return Ok(Some(Arc::new(
+                SemAggregateExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    calls,
+                    char_budget,
+                    charge(&self.model)?,
                     Arc::clone(&self.cache),
                 )?
                 .with_max_error_ratio(self.max_error_ratio),

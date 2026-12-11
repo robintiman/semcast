@@ -61,6 +61,7 @@ SQL text
 | `a MEANS b` (join) | `dialect.rs`, `match_udf.rs` | `rewrite.rs` (`rewrite_semantic_join`) | `sem_join.rs` | `join.rs` |
 | `RELEVANCE TO` | `dialect.rs`, `rank.rs`, `rank_udf.rs` | `rank.rs` | `sem_rank.rs` | `rank.rs` |
 | `GROUP BY MEANING OF` | `cluster.rs`, `cluster_udf.rs` | `cluster.rs` | `sem_cluster.rs` | `cluster.rs` |
+| `sem_agg()` | `agg_udf.rs` | `aggregate.rs` (→ `ARRAY_AGG` + node) | `sem_aggregate.rs` | `aggregate.rs` |
 | `SEMANTIC DISTINCT ON` | `distinct.rs`, `distinct_udf.rs` | `distinct.rs` | `sem_distinct.rs` | `distinct.rs` |
 | `CAST`/`EXTRACT` typed | `typed.rs`, `extract_udf.rs` | `extract.rs` | `sem_extract.rs` | `extract.rs` |
 
@@ -130,7 +131,9 @@ candidates, and rows it doesn't cover are scored on full text).
 `MEANING OF` and `SEMANTIC DISTINCT ON` read document vectors (`EMBED`,
 `physical/doc_vectors.rs`): an index's own, and `SemanticIndex::vectors_of`
 for the rest, built the same way; a group's name is `AskType::Label`, keyed
-by its members (`answer_key_of_digest`). A semantic join's pair answer is
+by its members (`answer_key_of_digest`); so is a `sem_agg` answer
+(`AskType::Text`, `aggregate_answer_key`; partials apart and keyed by the
+char budget, whole answers not). A semantic join's pair answer is
 `AskType::Bool` keyed by the ordered pair (`pair_answer_key`, prompt version
 `match-v1`). Every answer key is built in
 `src/semir/`.

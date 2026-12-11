@@ -17,6 +17,7 @@
 //! [`SemFilterNode`]: crate::logical::SemFilterNode
 //! [`SemRankNode`]: crate::logical::SemRankNode
 
+pub mod agg_udf;
 pub mod cluster;
 pub mod cluster_udf;
 pub mod confidence_udf;

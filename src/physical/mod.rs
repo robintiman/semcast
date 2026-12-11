@@ -1,6 +1,7 @@
 //! Physical execution — `QueryPlanner`, `ExtensionPlanner`, and the custom
 //! `ExecutionPlan`s that actually spend model calls.
 
+pub mod aggregate;
 pub mod classify;
 pub mod cluster;
 pub mod distinct;
@@ -17,6 +18,7 @@ pub mod store_lookup;
 pub mod trace;
 pub mod verify;
 
+pub use aggregate::SemAggregateExec;
 pub use classify::SemClassifyExec;
 pub use cluster::SemClusterExec;
 pub use distinct::SemDistinctExec;

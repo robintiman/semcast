@@ -78,6 +78,10 @@ struct ServeArgs {
     /// documents (memory grows with it).
     #[arg(long, default_value_t = semcast::model::DEFAULT_OLLAMA_NUM_CTX)]
     ollama_num_ctx: usize,
+    /// Characters of text one `sem_agg` call reads; bigger groups are
+    /// map-reduced. Default: from `--ollama-num-ctx` with Ollama, else 48000.
+    #[arg(long)]
+    agg_char_budget: Option<usize>,
     /// Which provider embeds text for semantic indexes. `ollama` (the
     /// default) runs locally; `voyage` needs VOYAGE_API_KEY exported;
     /// `openai` embeds with `--openai-embed-model` at `--openai-base-url`.
@@ -256,6 +260,13 @@ async fn main() -> std::io::Result<()> {
         .with_max_in_flight(args.max_in_flight)
         .with_max_error_ratio(args.max_error_ratio)
         .with_max_join_pairs(args.max_join_pairs);
+    let agg_char_budget = args.agg_char_budget.or_else(|| {
+        matches!(args.provider, CompletionProvider::Ollama)
+            .then(|| semcast::physical::aggregate::agg_char_budget_for_context(args.ollama_num_ctx))
+    });
+    if let Some(chars) = agg_char_budget {
+        builder = builder.with_agg_char_budget(chars);
+    }
     match args.embed_provider {
         EmbedProvider::Voyage => {
             let voyage = VoyageProvider::from_env()
