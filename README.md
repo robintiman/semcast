@@ -745,9 +745,17 @@ applied, so resuming is not idempotent and stays your call.
 
 **Ingest**
 
-Query local Parquet and CSV by path, mount them as tables, or materialize
-them into memory. Paths resolve on the server. Object storage (s3) is on the
-roadmap.
+Query Parquet and CSV by path, mount them as tables, or materialize
+them into memory. Paths resolve on the server, and may be `s3://`, `gs://`,
+`az://`/`abfss://` or `http(s)://` URLs (`COPY ... TO` writes there too).
+Credentials come from the server's environment only: `AWS_*` (keys,
+`AWS_REGION`, `AWS_ENDPOINT` and `AWS_ALLOW_HTTP` for MinIO or R2,
+`AWS_SKIP_SIGNATURE` for a public bucket), `GOOGLE_*`, `AZURE_*`, or the
+cloud's instance metadata with `--instance-metadata-credentials`. `OPTIONS`
+or a `LOCATION` carrying credentials are refused, since definitions are
+saved as written. `AWS_PROFILE` is not read. `http(s)://` needs
+`--allow-http-locations`: it lets any client make the server fetch any URL
+it reaches (link-local and instance-metadata addresses stay refused).
 
 ```sql
 SELECT * FROM 'data/meetings.parquet';
@@ -757,6 +765,8 @@ CREATE EXTERNAL TABLE meetings STORED AS CSV LOCATION 'data/meetings.csv'
   OPTIONS ('format.delimiter' ';');            -- header on by default
 
 CREATE TABLE mem AS SELECT * FROM 'data/meetings.csv';
+
+CREATE EXTERNAL TABLE calls STORED AS PARQUET LOCATION 's3://bucket/calls/';
 ```
 
 **Index**
@@ -870,7 +880,7 @@ SELECT * FROM job_result('job_1753711331000_0000');
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result
 - [ ] Eval harness — calls saved and recall vs. the LLM-on-every-row baseline
-- [ ] Object storage (s3)
+- [x] Object storage — S3, GCS, Azure, http(s)
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product

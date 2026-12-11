@@ -20,6 +20,12 @@ futures = "0.3.32"
 linfa = "0.8.1"
 linfa-logistic = "0.8.1"
 ndarray = "0.16"
+# The version DataFusion uses: one object_store in the tree.
+object_store = "0.13"
+# object_store's own client (same version and features, so no new crates):
+# the guarded http(s) store builds it with a resolver that refuses
+# instance-metadata addresses (src/storage/guard.rs).
+reqwest012 = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2"], optional = true }
 pgwire = "0.40.4"
 reqwest = { version = "0.13.4", features = ["json"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
@@ -30,6 +36,18 @@ thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time", "signal", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[features]
+default = ["cloud"]
+# S3, GCS, Azure Blob and http(s) locations, configured from the environment.
+cloud = [
+  "object_store/aws",
+  "object_store/gcp",
+  "object_store/azure",
+  "object_store/http",
+  "dep:reqwest012",
+]
 
 [dev-dependencies]
 tempfile = "3.27.0"
