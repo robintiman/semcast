@@ -41,7 +41,14 @@ pub fn parse_rename(query: &str) -> Option<RenameTable> {
     let (RenameTableNameKind::To(new) | RenameTableNameKind::As(new)) = table_name;
 
     let from = table_reference(&alter.name)?;
-    let new_identifier = idents(new).last().map(normalize)?;
+    // Postgres takes a bare name only: the table stays in its schema. A
+    // qualified one falls through to DataFusion's error rather than land
+    // somewhere it didn't say.
+    let [new_identifier] = idents(new)
+        .map(normalize)
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()?;
     let to = match &from {
         TableReference::Full {
             catalog, schema, ..
@@ -119,6 +126,10 @@ mod tests {
         assert_eq!(parse_rename("ALTER TABLE t ADD COLUMN c INT"), None);
         assert_eq!(parse_rename("ALTER TABLE t RENAME COLUMN a TO b"), None);
         assert_eq!(parse_rename("not sql at all"), None);
+        assert_eq!(
+            parse_rename("ALTER TABLE public.a RENAME TO analytics.b"),
+            None
+        );
     }
 
     #[tokio::test]

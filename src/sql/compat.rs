@@ -129,6 +129,16 @@ async fn create_owned(
 /// back, and if even that fails (a third statement took the name in that
 /// instant) the loss is logged as an error.
 pub async fn drop_temporary_tables(ctx: &SessionContext, tables: &TemporaryTables) {
+    // Held throughout, in the order rename and `ADD SEMANTIC COLUMN` take
+    // them, so neither moves a table between finding and dropping it.
+    let catalog = crate::index::runtime(ctx)
+        .ok()
+        .and_then(|runtime| runtime.catalog().cloned());
+    let _guard = match &catalog {
+        Some(catalog) => Some(catalog.lock().await),
+        None => None,
+    };
+    let _alters = crate::semantic_column::ALTERS.lock().await;
     let tables = std::mem::take(&mut *tables.lock().expect("temporary tables poisoned"));
     for provider in tables {
         // Gone already: dropped by name, its rows freed.

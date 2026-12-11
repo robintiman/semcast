@@ -687,7 +687,23 @@ pub(crate) async fn rename_relation(
         ),
         None => None,
     };
-    ctx.deregister_table(from.clone())?;
+    // Not every statement that defines a name takes these locks (a CTAS
+    // runs without them): `from` may have been redefined while the catalog
+    // was read. Rename only the table that was checked.
+    match ctx.deregister_table(from.clone())? {
+        Some(current) if Arc::ptr_eq(&current, &provider) => {}
+        Some(current) => {
+            ctx.register_table(from.clone(), current)?;
+            return Err(refuse(format!(
+                "{from} was redefined while it was being renamed; nothing was renamed"
+            )));
+        }
+        None => {
+            return Err(refuse(format!(
+                "{from} was dropped while it was being renamed"
+            )));
+        }
+    }
     // Not every statement that defines a name takes the catalog lock (and
     // without a store there is none): one may have claimed `to` since the
     // check above, and registering over it fails. Put `from` back.
