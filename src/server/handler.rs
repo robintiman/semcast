@@ -1,14 +1,19 @@
 //! pgwire glue: the simple-protocol handler that splits, routes, and runs
 //! statements, pumping engine progress into NOTICE messages while model
-//! calls are in flight. All protocol types stay in this file and `mod.rs`.
+//! calls are in flight. The extended protocol (`extended.rs`) runs its
+//! statements through the same [`SemcastHandler::run_statement`].
 
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::SchemaRef;
 use futures::sink::{Sink, SinkExt};
 use pgwire::api::auth::noop::NoopStartupHandler;
-use pgwire::api::query::SimpleQueryHandler;
+use pgwire::api::portal::Format;
+use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{ClientInfo, ClientPortalStore, PgWireServerHandlers};
@@ -26,9 +31,16 @@ pub struct SemcastHandler {
     engine: Arc<QueryEngine>,
 }
 
+/// What `SHOW server_version` answers.
+pub(super) const SERVER_VERSION: &str = concat!("16.6 (semcast ", env!("CARGO_PKG_VERSION"), ")");
+
 impl SemcastHandler {
     pub fn new(engine: Arc<QueryEngine>) -> Self {
         Self { engine }
+    }
+
+    pub(super) fn engine(&self) -> &Arc<QueryEngine> {
+        &self.engine
     }
 }
 
@@ -55,6 +67,10 @@ impl PgWireServerHandlers for SemcastServer {
         Arc::clone(&self.handler)
     }
 
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        Arc::clone(&self.handler)
+    }
+
     fn startup_handler(&self) -> Arc<impl pgwire::api::auth::StartupHandler> {
         Arc::clone(&self.handler)
     }
@@ -72,7 +88,7 @@ impl SimpleQueryHandler for SemcastHandler {
         let mut responses = Vec::new();
         for statement in router::split_statements(query) {
             match router::classify(statement) {
-                Route::NoOp(tag) => responses.push(Response::Execution(Tag::new(tag))),
+                Route::NoOp(tag) => responses.push(noop_response(tag)),
                 // This connection's default caps live in its own metadata,
                 // never in the shared context.
                 Route::SetCap(setting) => {
@@ -107,10 +123,7 @@ impl SimpleQueryHandler for SemcastHandler {
                     )?);
                 }
                 Route::CannedServerVersion => {
-                    responses.push(encode::canned_response(
-                        "server_version",
-                        concat!("16.6 (semcast ", env!("CARGO_PKG_VERSION"), ")"),
-                    )?);
+                    responses.push(encode::canned_response("server_version", SERVER_VERSION)?);
                 }
                 Route::Submit(job_sql) => {
                     match self.submit(job_sql, router::caps_from_settings(client.metadata())) {
@@ -132,7 +145,10 @@ impl SimpleQueryHandler for SemcastHandler {
                     responses.push(Response::Error(error_info(message)));
                     break;
                 }
-                Route::Engine => match self.run_statement(client, statement).await? {
+                Route::Engine => match self
+                    .run_statement(client, statement, &Format::UnifiedText, None)
+                    .await?
+                {
                     Ok(response) => responses.push(response),
                     // Postgres aborts the rest of a multi-statement string
                     // on the first error.
@@ -154,10 +170,16 @@ impl SemcastHandler {
     /// Run one engine statement, forwarding progress as NOTICE messages
     /// while it executes. Statement failures come back as `Ok(Err(..))` so
     /// the caller can keep earlier statements' responses.
-    async fn run_statement<C>(
+    ///
+    /// Rows are encoded in `format`. `described` is the schema a client was
+    /// promised by Describe: rows are cast to it, since bound literals can
+    /// type a column differently from the placeholder that was described.
+    pub(super) async fn run_statement<C>(
         &self,
         client: &mut C,
         statement: &str,
+        format: &Format,
+        described: Option<&SchemaRef>,
     ) -> PgWireResult<Result<Response, ErrorInfo>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -192,14 +214,21 @@ impl SemcastHandler {
         }
         match outcome {
             Ok(StatementOutcome::Rows { schema, batches }) => {
-                Ok(Ok(encode::rows_response(&schema, &batches)?))
+                let (schema, batches) = match described {
+                    Some(described) => match conform(&schema, batches, described) {
+                        Ok(conformed) => conformed,
+                        Err(error) => return Ok(Err(*error_info(error.to_string()))),
+                    },
+                    None => (schema, batches),
+                };
+                Ok(Ok(encode::rows_response_as(&schema, &batches, format)?))
             }
             Ok(StatementOutcome::Command { tag }) => Ok(Ok(Response::Execution(Tag::new(&tag)))),
             // The interactive path always targets memory.
             Ok(StatementOutcome::Written { .. }) => {
                 unreachable!("interactive statements buffer in memory")
             }
-            Err(error) => Ok(Err(user_error(statement, &error))),
+            Err(error) => Ok(Err(user_error(&error))),
         }
     }
 
@@ -212,11 +241,11 @@ impl SemcastHandler {
     ) -> Result<Response, Box<ErrorInfo>> {
         match self.engine.submit_with_caps(statement, caps) {
             Ok(id) => encode::canned_response("job_id", &id).map_err(|e| error_info(e.to_string())),
-            Err(error) => Err(Box::new(user_error(statement, &error))),
+            Err(error) => Err(Box::new(user_error(&error))),
         }
     }
 
-    fn cancel_job(&self, id: &str) -> Result<Response, Box<ErrorInfo>> {
+    pub(super) fn cancel_job(&self, id: &str) -> Result<Response, Box<ErrorInfo>> {
         let jobs = self
             .engine
             .jobs()
@@ -228,7 +257,18 @@ impl SemcastHandler {
     }
 }
 
-fn error_info(message: impl Into<String>) -> Box<ErrorInfo> {
+/// A no-op's reply. `BEGIN`/`COMMIT` still do nothing, but the transaction
+/// status they report is what clients check (asyncpg refuses a cursor
+/// outside one), so they move it as Postgres would.
+pub(super) fn noop_response(tag: &str) -> Response {
+    match tag {
+        "BEGIN" => Response::TransactionStart(Tag::new(tag)),
+        "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(tag)),
+        _ => Response::Execution(Tag::new(tag)),
+    }
+}
+
+pub(super) fn error_info(message: impl Into<String>) -> Box<ErrorInfo> {
     Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
         "XX000".to_owned(),
@@ -240,12 +280,53 @@ fn notice(line: &str) -> NoticeResponse {
     ErrorInfo::new("NOTICE".to_owned(), "00000".to_owned(), line.to_owned()).into()
 }
 
-fn user_error(statement: &str, error: &crate::SemcastError) -> ErrorInfo {
-    let lower = statement.to_ascii_lowercase();
-    let message = if lower.contains("pg_catalog") || lower.contains("from pg_") {
-        "pg_catalog introspection is not supported yet (psql \\d commands won't work)".to_owned()
-    } else {
-        error.to_string()
+pub(super) fn user_error(error: &crate::SemcastError) -> ErrorInfo {
+    ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), error.to_string())
+}
+
+/// `batches` cast to the Postgres types Describe promised. A result whose
+/// column count differs (the table changed since Describe) is left as it
+/// is. A column described as untyped (`SELECT $1`: DataFusion's `Null`) was
+/// promised as `text`, so it is sent as text.
+fn conform(
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+    described: &SchemaRef,
+) -> datafusion::error::Result<(SchemaRef, Vec<RecordBatch>)> {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    if schema.fields().len() != described.fields().len() {
+        return Ok((SchemaRef::clone(schema), batches));
+    }
+    let target = |field: &Field| match field.data_type() {
+        DataType::Null => DataType::Utf8,
+        other => other.clone(),
     };
-    ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), message)
+    let same = schema
+        .fields()
+        .iter()
+        .zip(described.fields())
+        .all(|(have, want)| encode::pg_type(have.data_type()) == encode::pg_type(&target(want)));
+    if same {
+        return Ok((SchemaRef::clone(schema), batches));
+    }
+    let conformed: SchemaRef = Arc::new(Schema::new(
+        described
+            .fields()
+            .iter()
+            .map(|want| Field::new(want.name(), target(want), true))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = batches
+        .into_iter()
+        .map(|batch| {
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(conformed.fields())
+                .map(|(column, field)| cast(column, field.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RecordBatch::try_new(SchemaRef::clone(&conformed), columns)?)
+        })
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    Ok((conformed, batches))
 }

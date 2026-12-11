@@ -69,8 +69,16 @@ semcast serve --provider anthropic --embed-provider voyage    # hosted
 psql -h 127.0.0.1 -p 5433
 ```
 
-Simple query protocol only for now: `psql` works; DBeaver, JDBC and Grafana
-need the extended protocol (on the [roadmap](#roadmap)).
+Simple and extended query protocols, text and binary results, and a
+`pg_catalog` for introspection (`psql \d`, JDBC metadata, dbt's relation
+cache). Prepared statements bind `$n` anywhere, semantic operands included:
+
+```sql
+SELECT id FROM meetings WHERE transcript MEANS $1 WITH RECALL $2
+```
+
+A bound value is planned as the literal it stands for, so it shares cached
+verdicts with the same query typed out.
 
 Build from source:
 
@@ -836,7 +844,8 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [x] `REFRESH SEMANTIC INDEX` — embeds only new text, prunes text gone from the column
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
-- [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
+- [x] pgwire server with funnel progress as NOTICE messages
+- [x] Extended protocol (pgJDBC/DBeaver, psycopg, asyncpg, Grafana) and `pg_catalog`
 - [x] Ingestion — Parquet/CSV on disk: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
 - [x] Batch jobs — `SUBMIT` a statement, poll `semcast_jobs`, read `job_result()`
 - [x] Persistent, cross-session verdict cache and catalog — `--store`
@@ -861,7 +870,6 @@ SELECT * FROM job_result('job_1753711331000_0000');
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result
 - [ ] Eval harness — calls saved and recall vs. the LLM-on-every-row baseline
-- [ ] Extended protocol (DBeaver, Grafana, JDBC)
 - [ ] Object storage (s3)
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a

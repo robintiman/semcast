@@ -244,7 +244,12 @@ shared across connections, so `SET` must never reach it. `engine.rs` executes a
 statement into memory or Parquet, decoupled from the wire. `progress.rs` walks the
 running physical plan's `ExecutionPlan::metrics()` to emit funnel NOTICE lines —
 it reads metrics only, no hooks inside operators, so a new operator becomes
-visible by exposing counters. `jobs/` implements `SUBMIT`, the `semcast_jobs`
+visible by exposing counters. `extended.rs` is the extended protocol: bound
+values are written into the text as checked literals (`params.rs`) and the
+statement then takes the simple path, so semantic syntax and cache keys
+never see a `$n`; Describe plans without executing (`crate::plan`).
+`pg_catalog.rs` installs `datafusion-pg-catalog` and routes catalog queries
+through its Postgres compatibility parser. `jobs/` implements `SUBMIT`, the `semcast_jobs`
 table, and `job_result()`.
 
 ## Testing conventions
