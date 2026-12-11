@@ -105,6 +105,7 @@ Flags of `semcast serve`:
 | `--store` | memory only | SQLite file; see [Persistence](#persistence) |
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
+| `--max-join-pairs` | `10000` | a [semantic join](#semantic-join) asks every pair up to this many; beyond, top-k by embedding |
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
 | `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
@@ -598,6 +599,33 @@ fails, the query fails. Rows an index hasn't seen are embedded for the query
 too; if that fails, they fall back to exact-match dedupe rather than being
 collapsed on a guess — duplicates stay in, never data out.
 
+#### Semantic join
+
+```sql
+JOIN <t> ON <a.text> MEANS <b.text> [FOR '<relation>'] [AT MOST <n>]
+```
+
+An inner join a model decides: one yes/no call per candidate pair. Without
+`FOR`, the relation is "A and B refer to the same entity".
+
+| Candidates | When |
+|---|---|
+| every pair | distinct pairs ≤ `--max-join-pairs` (10000) |
+| each left text's `n` nearest right texts, by embedding | `AT MOST n`, or over the guard (`n` = 5) |
+| refused | over the guard with no embedder, or texts without a vector would exceed it |
+
+- Vectors: a semantic index on either column, else the session embedder.
+- Equality keys (`ON a.k = b.k AND …`) partition both sides first:
+  candidates, the guard and top-k all count within key groups.
+- Other `ON` conditions drop pairs before any call.
+- The pair is ordered (`a`, then `b`); answers are stored, so a repeat is free.
+- A failed or NULL pair is no match. `EXPLAIN` shows the mode and calls.
+
+```sql
+SELECT c.id, v.vid FROM companies c
+JOIN vendors v ON c.name MEANS v.vname AT MOST 3;
+```
+
 #### `CREATE SEMANTIC TYPE`
 
 ```sql
@@ -811,6 +839,9 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product
+- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
+      pair under a guard, else top-k blocking by embedding
+- [ ] Semantic join, next — listwise asks, `BLOCK BY`, `WITH RECALL`, outer joins
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)

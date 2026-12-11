@@ -122,6 +122,11 @@ struct ServeArgs {
     #[arg(long, default_value_t = semcast::physical::errors::DEFAULT_MAX_ERROR_RATIO,
           value_parser = parse_ratio)]
     max_error_ratio: f64,
+    /// A semantic join asks every pair of distinct texts up to this many
+    /// pairs; beyond it, each left text only its nearest right texts by
+    /// embedding (`AT MOST n`, default 5).
+    #[arg(long, default_value_t = semcast::physical::join::DEFAULT_MAX_JOIN_PAIRS)]
+    max_join_pairs: usize,
     /// Where batch job state and results are stored; temp dir if unset.
     /// Jobs submitted with `SUBMIT` survive the connection that started
     /// them, and finished jobs stay queryable across restarts.
@@ -249,7 +254,8 @@ async fn main() -> std::io::Result<()> {
         .with_fallback_models(fallbacks)
         .with_information_schema(true)
         .with_max_in_flight(args.max_in_flight)
-        .with_max_error_ratio(args.max_error_ratio);
+        .with_max_error_ratio(args.max_error_ratio)
+        .with_max_join_pairs(args.max_join_pairs);
     match args.embed_provider {
         EmbedProvider::Voyage => {
             let voyage = VoyageProvider::from_env()

@@ -26,6 +26,7 @@ pub mod distinct;
 pub mod distinct_udf;
 pub mod extract_udf;
 pub(crate) mod head;
+pub mod match_udf;
 pub mod means_udf;
 pub mod rank;
 pub mod rank_udf;

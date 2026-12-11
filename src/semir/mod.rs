@@ -6,7 +6,9 @@
 //! same `ASK`; `CAST(x AS T)` is `ASK(x, synth(T), T)`, asked per generation
 //! unit of `T` ([`typed_answer_key`]); `x RELEVANCE TO 'q'` is
 //! `ASK(x, 'q', SCORE)`, a 0–1 score; naming a `MEANING OF` group is an
-//! `ASK` of the group's members (`LABEL`).
+//! `ASK` of the group's members (`LABEL`); a semantic join's
+//! `a MEANS b [FOR 'p']` is `ASK((a, b), 'p', BOOL)`, asked of the ordered
+//! pair ([`pair_answer_key`]).
 //!
 //! An [`Ask`] has two identities, and keeping them apart is the point:
 //!
@@ -198,6 +200,31 @@ pub fn answer_key_of_digest(
     }
 }
 
+/// The digest naming an ordered pair of texts — the input of a semantic
+/// join's `ASK`. `left` is the `MEANS` left-hand side: `(a, b)` and `(b, a)`
+/// are different questions. Durable, like every part of a key.
+pub fn pair_digest(left: &str, right: &str) -> u128 {
+    stable_digest(&[b"pair", left.as_bytes(), right.as_bytes()])
+}
+
+/// The store key for a semantic join's answer about one ordered pair:
+/// [`answer_key_of_digest`] of [`pair_digest`], a yes/no answer. Durable.
+pub fn pair_answer_key(
+    instruction: &str,
+    left: &str,
+    right: &str,
+    model: &ModelId,
+    prompt_version: &str,
+) -> CacheKey {
+    answer_key_of_digest(
+        instruction,
+        AskType::Bool,
+        pair_digest(left, right),
+        model,
+        prompt_version,
+    )
+}
+
 /// The instruction a typed `ASK` is keyed under: one generation unit of a
 /// semantic type, as `<type>@<unit hash in hex>`. The unit hash covers its
 /// fields' names, types and docs ([`crate::types::unit_hash`]), so editing
@@ -322,6 +349,32 @@ mod tests {
         assert_eq!(key.input_digest, GOLDEN_INPUT);
     }
 
+    /// A pair's key must never change either: joins read stored answers.
+    #[test]
+    fn pair_key_matches_golden_shape() {
+        let key = pair_answer_key(
+            "A and B refer to the same entity",
+            "Acme Inc",
+            "ACME Corporation",
+            &model(),
+            "match-v1",
+        );
+        assert_eq!(key.type_version, "A and B refer to the same entity");
+        assert_eq!(key.field, "means");
+        assert_eq!(key.prompt_version, "match-v1");
+        assert_eq!(
+            key.input_digest,
+            stable_digest(&[b"pair", b"Acme Inc", b"ACME Corporation"])
+        );
+        assert_eq!(key.input_digest, GOLDEN_PAIR);
+        assert_ne!(
+            key.input_digest,
+            pair_digest("ACME Corporation", "Acme Inc"),
+            "the pair is ordered"
+        );
+    }
+
     const GOLDEN_QUESTION: u128 = 25513797799744841332576056727838765421;
     const GOLDEN_INPUT: u128 = 7014386744396058049177024359173512010;
+    const GOLDEN_PAIR: u128 = 46651577953619753508222714171348242706;
 }

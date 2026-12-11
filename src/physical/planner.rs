@@ -20,7 +20,8 @@ use crate::cache::SemanticCache;
 use crate::index::SemanticIndex;
 use crate::index::registry::{SemcastRuntime, column_behind_casts, qualified_name};
 use crate::logical::{
-    SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode, SemFilterNode, SemRankNode,
+    SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode, SemFilterNode, SemJoinNode,
+    SemRankNode,
 };
 use crate::model::{CallBudget, ModelProvider};
 use crate::optimizer::calibrate::DEFAULT_CALIBRATION_SAMPLE;
@@ -30,7 +31,7 @@ use crate::physical::score_scan::ScorerHealth;
 use crate::physical::store_lookup::{StoreEvidence, StoreLookupExec};
 use crate::physical::{
     DocVectors, ScoreScanExec, SemClassifyExec, SemClusterExec, SemDistinctExec, SemExtractExec,
-    SemRankExec, VerifyExec,
+    SemJoinExec, SemRankExec, VerifyExec,
 };
 
 /// The default DataFusion planner plus semcast extension planning.
@@ -326,6 +327,73 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 verify = verify.with_stats_key(stats_key);
             }
             return Ok(Some(Arc::new(verify)));
+        }
+        if let Some(join) = node.as_any().downcast_ref::<SemJoinNode>() {
+            let (left, right) = (logical_inputs[0].schema(), logical_inputs[1].schema());
+            let left_text = planner.create_physical_expr(&join.left_text, left, session_state)?;
+            let right_text =
+                planner.create_physical_expr(&join.right_text, right, session_state)?;
+            let residual = join
+                .residual
+                .as_ref()
+                .map(|residual| planner.create_physical_expr(residual, &join.schema, session_state))
+                .transpose()?;
+            let on = join
+                .on
+                .iter()
+                .map(|(l, r)| {
+                    Ok((
+                        planner.create_physical_expr(l, left, session_state)?,
+                        planner.create_physical_expr(r, right, session_state)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let runtime = session_state
+                .config()
+                .get_extension::<SemcastRuntime>()
+                .ok_or_else(|| DataFusionError::Plan("not a semcast session".to_owned()))?;
+            // Blocking compares both sides in one embedding space: an index
+            // over either column (whose embedder vectors the other side too),
+            // else the session embedder, else none.
+            let index = [(&join.left_text, left), (&join.right_text, right)]
+                .into_iter()
+                .find_map(|(text, schema)| {
+                    column_behind_casts(text)
+                        .and_then(|column| qualified_name(column, schema).ok())
+                        .and_then(|(table, field)| index_for(&table, &field, session_state))
+                })
+                .map(charge_index)
+                .transpose()?;
+            let vectors = match index {
+                Some(index) => Some(DocVectors::Index(index)),
+                None if runtime.embedder().embeds() => Some(DocVectors::Embed {
+                    embedder: match &budget {
+                        Some(budget) => budget.wrap(Arc::clone(runtime.embedder()), false, true)?,
+                        None => Arc::clone(runtime.embedder()),
+                    },
+                    store: Arc::clone(runtime.chunk_store()),
+                    dims: Arc::clone(runtime.embed_dims()),
+                }),
+                None => None,
+            };
+            return Ok(Some(Arc::new(
+                SemJoinExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    Arc::clone(&physical_inputs[1]),
+                    left_text,
+                    right_text,
+                    on,
+                    join.nulls_equal,
+                    residual,
+                    join.instruction.clone(),
+                    join.at_most,
+                    runtime.max_join_pairs(),
+                    vectors,
+                    charge(&self.model)?,
+                    Arc::clone(&self.cache),
+                )
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         if let Some(distinct) = node.as_any().downcast_ref::<SemDistinctNode>() {
             let schema = logical_inputs[0].schema();

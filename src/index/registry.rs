@@ -45,6 +45,9 @@ pub struct SemcastRuntime {
     /// so embedding outside an index (`MEANING OF` with none) probes it
     /// once per process, not once per query.
     embed_dims: Arc<Mutex<HashMap<String, usize>>>,
+    /// A semantic join asks every pair up to this many distinct text pairs,
+    /// and blocks by embedding beyond it.
+    max_join_pairs: std::sync::atomic::AtomicUsize,
 }
 
 impl SemcastRuntime {
@@ -59,6 +62,9 @@ impl SemcastRuntime {
             catalog: None,
             scorer: false,
             embed_dims: Arc::default(),
+            max_join_pairs: std::sync::atomic::AtomicUsize::new(
+                crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
+            ),
         }
     }
 
@@ -94,6 +100,18 @@ impl SemcastRuntime {
     /// Where semantic indexes keep their chunks and vectors.
     pub fn chunk_store(&self) -> &Arc<dyn crate::index::stored::ChunkStore> {
         &self.chunk_store
+    }
+
+    /// The semantic join guard: see the field.
+    pub fn max_join_pairs(&self) -> usize {
+        self.max_join_pairs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Change the semantic join guard for the queries planned from now on.
+    pub fn set_max_join_pairs(&self, pairs: usize) {
+        self.max_join_pairs
+            .store(pairs, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The vector size seen per embedder; see the field.

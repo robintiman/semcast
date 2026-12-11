@@ -42,6 +42,8 @@ pub struct MockModel {
     /// See [`MockModel::with_embed_id`]; `None` is the model id.
     embed_id: Option<String>,
     query_embeds: AtomicUsize,
+    /// See [`MockModel::without_embeddings`].
+    chat_only: bool,
 }
 
 type YesProbability = Arc<dyn Fn(&str) -> f32 + Send + Sync>;
@@ -190,6 +192,13 @@ impl MockModel {
         self
     }
 
+    /// Chat only, as Anthropic is: [`ModelProvider::embeds`] says no and
+    /// every embed call fails.
+    pub fn without_embeddings(mut self) -> Self {
+        self.chat_only = true;
+        self
+    }
+
     /// Sleep this long in every `complete` call. Real providers take seconds
     /// per batch; tests that need to observe a query *while it runs* — batch
     /// job progress, cancellation — need a mock that isn't instantaneous.
@@ -210,6 +219,10 @@ impl ModelProvider for MockModel {
             .clone()
             .map(ModelId)
             .unwrap_or_else(|| self.id())
+    }
+
+    fn embeds(&self) -> bool {
+        !self.chat_only
     }
 
     async fn embed_queries(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
@@ -279,6 +292,11 @@ impl ModelProvider for MockModel {
 
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
         self.embed_calls.fetch_add(1, Ordering::Relaxed);
+        if self.chat_only {
+            return Err(crate::SemcastError::Model(
+                "this mock is chat only: it cannot embed".to_owned(),
+            ));
+        }
         if texts.iter().any(|text| {
             self.failing_embeds
                 .iter()
