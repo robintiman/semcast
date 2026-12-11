@@ -45,16 +45,21 @@ pub async fn install(ctx: &SessionContext) -> Result<()> {
          FROM information_schema.tables \
          WHERE table_type = 'BASE TABLE' AND table_schema <> 'information_schema'"
             .to_owned(),
-        // `information_schema.views` lists base tables too, with a null
-        // definition — only a real view has one.
+        // `information_schema.views` lists every table, with whatever
+        // definition it has (an external table's `CREATE` too): keep the
+        // ones `information_schema.tables` calls views.
         format!(
             "CREATE OR REPLACE VIEW pg_views AS \
-             SELECT table_schema AS schemaname, table_name AS viewname, '' AS viewowner, \
-                    definition \
-             FROM information_schema.views \
-             WHERE definition IS NOT NULL \
-               AND table_schema <> 'information_schema' \
-               AND table_name NOT IN ({hidden})"
+             SELECT v.table_schema AS schemaname, v.table_name AS viewname, \
+                    '' AS viewowner, v.definition \
+             FROM information_schema.views AS v \
+             JOIN information_schema.tables AS t \
+               ON v.table_catalog = t.table_catalog \
+              AND v.table_schema = t.table_schema \
+              AND v.table_name = t.table_name \
+             WHERE t.table_type = 'VIEW' \
+               AND v.table_schema <> 'information_schema' \
+               AND v.table_name NOT IN ({hidden})"
         ),
         // No materialized views and no user functions, but dbt unions both in,
         // so they have to exist with the right shape.
@@ -159,13 +164,25 @@ mod tests {
             .collect()
             .await
             .unwrap();
+        let csv = tempfile::NamedTempFile::with_suffix(".csv").unwrap();
+        std::fs::write(csv.path(), "id\n1\n").unwrap();
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE ext STORED AS CSV LOCATION '{}'",
+            csv.path().display()
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
 
         // A table must not show up as a view: dbt would then hold two cache
         // entries for it and reach for `DROP VIEW` on a table.
+        // Nor an external table, which has a definition too.
         assert_eq!(rows(&ctx, "SELECT viewname FROM pg_views").await, vec!["v"]);
         assert_eq!(
             rows(&ctx, "SELECT tablename FROM pg_tables").await,
-            vec!["t"]
+            vec!["ext", "t"]
         );
     }
 

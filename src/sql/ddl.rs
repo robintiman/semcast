@@ -1,9 +1,12 @@
 //! `CREATE SEMANTIC INDEX / TYPE / PREDICATE` statements.
 //!
-//! DataFusion hook: a custom statement parser (sqlparser dialect extension)
-//! feeding a planner extension. `CREATE SEMANTIC INDEX` and `TYPE` are
-//! token-level parsers (no sqlparser `DataType` involvement); `PREDICATE`
-//! remains a not-implemented stub.
+//! The grammar only — hand-written token-level parsers with no sqlparser
+//! `DataType` involvement. `PREDICATE` remains a not-implemented stub.
+//!
+//! Recognizing these statements is not this module's job: [`crate::sql::statement`]
+//! owns the parser and dispatches to [`parse_semantic_ddl`] once the leading
+//! `CREATE SEMANTIC` has been consumed. That module also records why this is
+//! not a `Dialect::parse_statement` hook.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -20,6 +23,35 @@ pub enum SemanticDdl {
     CreateIndex { table: String, column: String },
     /// `CREATE SEMANTIC TYPE Name AS (...)`
     CreateType(SemanticType),
+    /// `DROP SEMANTIC TYPE [IF EXISTS] Name`
+    DropType { name: String, if_exists: bool },
+    /// `ALTER TABLE table ADD SEMANTIC COLUMN name AS (column MEANS 'condition')`
+    AddColumn {
+        table: String,
+        /// `ALTER TABLE IF EXISTS`: a missing table is no error.
+        table_if_exists: bool,
+        name: String,
+        /// The text column the question reads.
+        text: String,
+        condition: String,
+    },
+    /// `ALTER TABLE table DROP SEMANTIC COLUMN [IF EXISTS] name`
+    DropColumn {
+        table: String,
+        table_if_exists: bool,
+        name: String,
+        if_exists: bool,
+    },
+    /// `[EXPLAIN] REFRESH SEMANTIC COLUMN table(name)`: with `EXPLAIN`, what
+    /// the refresh would cost, without running it.
+    RefreshColumn {
+        table: String,
+        name: String,
+        explain: bool,
+    },
+    /// `[EXPLAIN] REFRESH SEMANTIC VIEW name`: pay ahead for every semantic
+    /// question the view asks, or with `EXPLAIN`, quote it.
+    RefreshView { name: String, explain: bool },
     /// `CREATE SEMANTIC PREDICATE name(params) AS template [CHEAP USING ...]`
     CreatePredicate {
         name: String,
@@ -31,35 +63,13 @@ pub enum SemanticDdl {
     },
 }
 
-/// Recognize a semantic DDL statement; `Ok(None)` means "not ours, let
-/// DataFusion parse it".
-pub fn parse_semantic_ddl(sql: &str) -> crate::Result<Option<SemanticDdl>> {
-    // Cheap gate so ordinary statements never pay for a second parse: the
-    // first two words must be CREATE SEMANTIC.
-    let mut words = sql.split_whitespace();
-    let prefix_matches = words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("create"))
-        && words
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("semantic"));
-    if !prefix_matches {
-        return Ok(None);
-    }
-
-    let mut parser = Parser::new(&GenericDialect {})
-        .try_with_sql(sql)
-        .map_err(|e| DataFusionError::Plan(format!("invalid CREATE SEMANTIC statement: {e}")))?;
-
-    expect_word(&mut parser, "CREATE").map_err(index_error)?;
-    expect_word(&mut parser, "SEMANTIC").map_err(index_error)?;
+/// Parse the tail of a semantic DDL statement — the leading `CREATE SEMANTIC`
+/// is already consumed by [`crate::sql::statement::parse_semcast_statement`],
+/// which is the only thing that decides whether a statement is ours.
+pub fn parse_semantic_ddl(parser: &mut Parser) -> crate::Result<SemanticDdl> {
     match parser.next_token().token {
-        Token::Word(word) if word.value.eq_ignore_ascii_case("index") => {
-            parse_create_index(&mut parser).map(Some)
-        }
-        Token::Word(word) if word.value.eq_ignore_ascii_case("type") => {
-            parse_create_type(&mut parser).map(Some)
-        }
+        Token::Word(word) if word.value.eq_ignore_ascii_case("index") => parse_create_index(parser),
+        Token::Word(word) if word.value.eq_ignore_ascii_case("type") => parse_create_type(parser),
         Token::Word(word) if word.value.eq_ignore_ascii_case("predicate") => {
             Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
                 "CREATE SEMANTIC PREDICATE is not implemented yet (needs template \
@@ -70,6 +80,166 @@ pub fn parse_semantic_ddl(sql: &str) -> crate::Result<Option<SemanticDdl>> {
         other => Err(index_error(format!(
             "expected INDEX, TYPE, or PREDICATE, got {other}"
         ))),
+    }
+}
+
+/// Parse the tail of a `DROP SEMANTIC` statement — the leading `DROP
+/// SEMANTIC` is already consumed. Only types can be dropped: an index goes
+/// with its table.
+pub fn parse_semantic_drop(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+    expect_word(parser, "TYPE").map_err(type_error)?;
+    let if_exists = parser.parse_keywords(&[
+        datafusion::sql::sqlparser::keywords::Keyword::IF,
+        datafusion::sql::sqlparser::keywords::Keyword::EXISTS,
+    ]);
+    let name = parser
+        .parse_identifier()
+        .map_err(|e| type_error(e.to_string()))?
+        .value;
+    let _ = parser.consume_token(&Token::SemiColon);
+    parser
+        .expect_token(&Token::EOF)
+        .map_err(|e| type_error(e.to_string()))?;
+    Ok(SemanticDdl::DropType { name, if_exists })
+}
+
+/// Parse the tail of `ALTER TABLE table {ADD | DROP} SEMANTIC COLUMN ...` —
+/// `ALTER TABLE` is already consumed; the dispatcher checked that `ADD
+/// SEMANTIC` or `DROP SEMANTIC` follows the table name.
+pub fn parse_alter_semantic(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+    let table_if_exists = parser.parse_keywords(&[
+        datafusion::sql::sqlparser::keywords::Keyword::IF,
+        datafusion::sql::sqlparser::keywords::Keyword::EXISTS,
+    ]);
+    let table = parse_table_name(parser).map_err(column_error)?;
+    let add = match parser.next_token().token {
+        Token::Word(word) if word.value.eq_ignore_ascii_case("add") => true,
+        Token::Word(word) if word.value.eq_ignore_ascii_case("drop") => false,
+        other => return Err(column_error(format!("expected ADD or DROP, got {other}"))),
+    };
+    expect_word(parser, "SEMANTIC").map_err(column_error)?;
+    expect_word(parser, "COLUMN").map_err(column_error)?;
+    let ddl = if add {
+        let name = parser
+            .parse_identifier()
+            .map_err(|e| column_error(e.to_string()))?;
+        expect_word(parser, "AS").map_err(column_error)?;
+        parser
+            .expect_token(&Token::LParen)
+            .map_err(|e| column_error(e.to_string()))?;
+        let text = parser
+            .parse_identifier()
+            .map_err(|e| column_error(e.to_string()))?;
+        expect_word(parser, "MEANS").map_err(column_error)?;
+        let condition = match parser.next_token().token {
+            Token::SingleQuotedString(condition) => condition,
+            other => {
+                return Err(column_error(format!(
+                    "expected the condition as a string literal, got {other}"
+                )));
+            }
+        };
+        parser
+            .expect_token(&Token::RParen)
+            .map_err(|e| column_error(e.to_string()))?;
+        SemanticDdl::AddColumn {
+            table,
+            table_if_exists,
+            name: normalized(name),
+            text: normalized(text),
+            condition,
+        }
+    } else {
+        let if_exists = parser.parse_keywords(&[
+            datafusion::sql::sqlparser::keywords::Keyword::IF,
+            datafusion::sql::sqlparser::keywords::Keyword::EXISTS,
+        ]);
+        let name = parser
+            .parse_identifier()
+            .map_err(|e| column_error(e.to_string()))?;
+        SemanticDdl::DropColumn {
+            table,
+            table_if_exists,
+            name: normalized(name),
+            if_exists,
+        }
+    };
+    let _ = parser.consume_token(&Token::SemiColon);
+    parser
+        .expect_token(&Token::EOF)
+        .map_err(|e| column_error(e.to_string()))?;
+    Ok(ddl)
+}
+
+/// Parse the tail of `REFRESH SEMANTIC COLUMN table(name)` or `REFRESH
+/// SEMANTIC VIEW name` — `REFRESH SEMANTIC` is already consumed.
+pub fn parse_semantic_refresh(parser: &mut Parser, explain: bool) -> crate::Result<SemanticDdl> {
+    if matches!(&parser.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("VIEW"))
+    {
+        parser.next_token();
+        let name = parse_table_name(parser).map_err(view_error)?;
+        let _ = parser.consume_token(&Token::SemiColon);
+        parser
+            .expect_token(&Token::EOF)
+            .map_err(|e| view_error(e.to_string()))?;
+        return Ok(SemanticDdl::RefreshView { name, explain });
+    }
+    expect_word(parser, "COLUMN").map_err(column_error)?;
+    let table = parse_table_name(parser).map_err(column_error)?;
+    parser
+        .expect_token(&Token::LParen)
+        .map_err(|e| column_error(e.to_string()))?;
+    let name = parser
+        .parse_identifier()
+        .map_err(|e| column_error(e.to_string()))?;
+    parser
+        .expect_token(&Token::RParen)
+        .map_err(|e| column_error(e.to_string()))?;
+    let _ = parser.consume_token(&Token::SemiColon);
+    parser
+        .expect_token(&Token::EOF)
+        .map_err(|e| column_error(e.to_string()))?;
+    Ok(SemanticDdl::RefreshColumn {
+        table,
+        name: normalized(name),
+        explain,
+    })
+}
+
+/// A possibly qualified table name, each part normalized, rejoined with `.`.
+fn parse_table_name(parser: &mut Parser) -> Result<String, String> {
+    let mut parts = vec![normalized(
+        parser.parse_identifier().map_err(|e| e.to_string())?,
+    )];
+    while parser.consume_token(&Token::Period) {
+        parts.push(normalized(
+            parser.parse_identifier().map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(parts.join("."))
+}
+
+fn view_error(message: impl Into<String>) -> crate::SemcastError {
+    crate::SemcastError::DataFusion(DataFusionError::Plan(format!(
+        "invalid semantic view statement: {}; expected [EXPLAIN] REFRESH SEMANTIC VIEW name",
+        message.into()
+    )))
+}
+
+fn column_error(message: impl Into<String>) -> crate::SemcastError {
+    crate::SemcastError::DataFusion(DataFusionError::Plan(format!(
+        "invalid semantic column statement: {}; expected ALTER TABLE t ADD SEMANTIC \
+         COLUMN name AS (column MEANS 'condition'), ALTER TABLE t DROP SEMANTIC COLUMN \
+         name, or [EXPLAIN] REFRESH SEMANTIC COLUMN t(name)",
+        message.into()
+    )))
+}
+
+/// An identifier as DataFusion resolves it: unquoted folds to lowercase.
+fn normalized(ident: datafusion::sql::sqlparser::ast::Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value,
+        None => ident.value.to_lowercase(),
     }
 }
 
@@ -95,8 +265,8 @@ fn parse_create_index(parser: &mut Parser) -> crate::Result<SemanticDdl> {
         .map_err(|e| index_error(e.to_string()))?;
 
     Ok(SemanticDdl::CreateIndex {
-        table: table.value,
-        column: column.value,
+        table: normalized(table),
+        column: normalized(column),
     })
 }
 
@@ -373,9 +543,21 @@ fn type_error(message: impl Into<String>) -> crate::SemcastError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::statement::{SemcastStatement, parse_semcast_statement};
 
+    /// The grammar is only reachable through the statement parser, so the
+    /// tests drive it the way production does.
     fn ddl(sql: &str) -> SemanticDdl {
-        parse_semantic_ddl(sql).unwrap().expect("recognized as DDL")
+        match parse_semcast_statement(sql).unwrap() {
+            SemcastStatement::Ddl(ddl, _) => ddl,
+            SemcastStatement::Sql(statement, _) => {
+                panic!("expected DDL, parsed as SQL: {statement}")
+            }
+        }
+    }
+
+    fn parse_err(sql: &str) -> crate::SemcastError {
+        parse_semcast_statement(sql).unwrap_err()
     }
 
     #[test]
@@ -394,10 +576,42 @@ mod tests {
         assert_eq!(
             ddl("  create Semantic INDEX on  Meetings ( Transcript ) ;"),
             SemanticDdl::CreateIndex {
+                table: "meetings".to_owned(),
+                column: "transcript".to_owned(),
+            },
+            "unquoted names fold to lowercase, as DataFusion resolves them",
+        );
+    }
+
+    #[test]
+    fn quoted_index_names_keep_their_case() {
+        assert_eq!(
+            ddl(r#"CREATE SEMANTIC INDEX ON "Meetings"("Transcript")"#),
+            SemanticDdl::CreateIndex {
                 table: "Meetings".to_owned(),
                 column: "Transcript".to_owned(),
             },
         );
+    }
+
+    #[test]
+    fn parses_drop_semantic_type() {
+        use crate::sql::statement::{SemcastStatement, parse_semcast_statement};
+        for (sql, if_exists) in [
+            ("DROP SEMANTIC TYPE Ticket", false),
+            ("drop semantic type if exists Ticket;", true),
+        ] {
+            let Ok(SemcastStatement::Ddl(ddl, _)) = parse_semcast_statement(sql) else {
+                panic!("{sql} is semantic DDL");
+            };
+            assert_eq!(
+                ddl,
+                SemanticDdl::DropType {
+                    name: "Ticket".to_owned(),
+                    if_exists
+                }
+            );
+        }
     }
 
     #[test]
@@ -412,34 +626,21 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_statements_are_not_ours() {
-        assert_eq!(parse_semantic_ddl("SELECT 1").unwrap(), None);
-        assert_eq!(
-            parse_semantic_ddl("CREATE TABLE t AS SELECT 1").unwrap(),
-            None,
-        );
-        assert_eq!(parse_semantic_ddl("").unwrap(), None);
-        assert_eq!(parse_semantic_ddl("CREATE").unwrap(), None);
-    }
-
-    #[test]
     fn malformed_index_statement_is_a_clear_error() {
-        let err = parse_semantic_ddl("CREATE SEMANTIC INDEX meetings(transcript)").unwrap_err();
-        let message = err.to_string();
+        let message = parse_err("CREATE SEMANTIC INDEX meetings(transcript)").to_string();
         assert!(message.contains("expected ON"), "got: {message}");
         assert!(
             message.contains("CREATE SEMANTIC INDEX ON table(column)"),
             "shows the expected shape: {message}",
         );
 
-        let err = parse_semantic_ddl("CREATE SEMANTIC INDEX ON meetings(transcript) garbage")
-            .unwrap_err();
+        let err = parse_err("CREATE SEMANTIC INDEX ON meetings(transcript) garbage");
         assert!(err.to_string().contains("EOF"), "got: {err}");
     }
 
     #[test]
     fn predicate_is_explicit_not_implemented() {
-        let err = parse_semantic_ddl("CREATE SEMANTIC PREDICATE p(t) AS t").unwrap_err();
+        let err = parse_err("CREATE SEMANTIC PREDICATE p(t) AS t");
         assert!(err.to_string().contains("not implemented"), "got: {err}");
     }
 
@@ -543,8 +744,7 @@ mod tests {
 
     #[test]
     fn duplicate_field_name_is_an_error() {
-        let err =
-            parse_semantic_ddl("CREATE SEMANTIC TYPE T AS (x TEXT 'a', x INT 'b')").unwrap_err();
+        let err = parse_err("CREATE SEMANTIC TYPE T AS (x TEXT 'a', x INT 'b')");
         assert!(
             err.to_string().contains("duplicate field name x"),
             "got: {err}"
@@ -553,15 +753,13 @@ mod tests {
 
     #[test]
     fn together_needs_at_least_two_members() {
-        let err =
-            parse_semantic_ddl("CREATE SEMANTIC TYPE T AS (TOGETHER (x TEXT 'a'))").unwrap_err();
+        let err = parse_err("CREATE SEMANTIC TYPE T AS (TOGETHER (x TEXT 'a'))");
         assert!(err.to_string().contains("at least two"), "got: {err}");
     }
 
     #[test]
     fn nested_type_reference_is_deferred() {
-        let err = parse_semantic_ddl("CREATE SEMANTIC TYPE T AS (sub OtherType 'a nested thing')")
-            .unwrap_err();
+        let err = parse_err("CREATE SEMANTIC TYPE T AS (sub OtherType 'a nested thing')");
         assert!(
             err.to_string().contains("nested semantic types"),
             "got: {err}"
@@ -570,7 +768,7 @@ mod tests {
 
     #[test]
     fn missing_doc_string_is_a_clear_error() {
-        let err = parse_semantic_ddl("CREATE SEMANTIC TYPE T AS (x TEXT)").unwrap_err();
+        let err = parse_err("CREATE SEMANTIC TYPE T AS (x TEXT)");
         assert!(err.to_string().contains("doc string"), "got: {err}");
     }
 }

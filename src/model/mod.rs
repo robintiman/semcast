@@ -6,16 +6,33 @@
 //! and free — the eval harness (roadmap step 5) baseline; [`OllamaProvider`]
 //! runs local models (and embeddings, for the index); [`AnthropicProvider`]
 //! is the hosted option for verify-quality answers; [`VoyageProvider`] is the
-//! hosted option for embeddings (its inverse: no completions).
+//! hosted option for embeddings (its inverse: no completions);
+//! [`OpenAiProvider`] speaks the OpenAI-compatible API that OpenAI, Azure,
+//! vLLM, llama.cpp, LiteLLM and others serve (completions and embeddings);
+//! [`ReplayProvider`] answers `MEANS` from a recorded store, for evals.
 
 mod anthropic;
+pub mod cap;
+mod fallback;
 mod mock;
 mod ollama;
+mod openai;
+pub mod pricing;
+mod replay;
+mod scheduler;
 mod voyage;
 
 pub use anthropic::{AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_URL};
+pub use cap::{BudgetUsage, BudgetedProvider, CallBudget, QueryCaps};
+pub use fallback::FallbackProvider;
 pub use mock::MockModel;
-pub use ollama::{DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL, DEFAULT_OLLAMA_URL, OllamaProvider};
+pub use ollama::{
+    DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL, DEFAULT_NUM_CTX as DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_OLLAMA_URL, OllamaProvider,
+};
+pub use openai::{DEFAULT_OPENAI_URL, OpenAiProvider};
+pub use replay::ReplayProvider;
+pub use scheduler::{DEFAULT_MAX_IN_FLIGHT, Scheduler, SchedulerStats};
 pub use voyage::{DEFAULT_VOYAGE_MODEL, DEFAULT_VOYAGE_URL, VoyageProvider};
 
 use std::time::{Duration, SystemTime};
@@ -49,20 +66,33 @@ pub struct CompletionRequest {
     /// constrained-decoding contract for typed extraction. `None` is today's
     /// free-form behavior (a `MEANS` yes/no verdict).
     pub schema: Option<serde_json::Value>,
+    /// Ask for the probability that the answer is "yes", read from the
+    /// first token's log-probabilities — for yes/no prompts (`MEANS`). A
+    /// provider that can't report them answers without one.
+    pub logprobs: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub text: String,
-    /// Token counts feed `EXPLAIN` cost estimates and the `BUDGET` cap.
+    /// Token counts feed `EXPLAIN` cost estimates and the `MAX_COST` cap
+    /// ([`cap`]).
     pub input_tokens: usize,
     pub output_tokens: usize,
+    /// P("yes") among the yes/no answers the model weighed for its first
+    /// token, when the request asked for `logprobs` and the provider can
+    /// tell. `None` otherwise.
+    pub yes_probability: Option<f32>,
+    /// This answer came from an identical request already in flight, so it
+    /// cost no call of its own. Set by the [`Scheduler`].
+    pub merged: bool,
 }
 
 pub type Embedding = Vec<f32>;
 
-/// A model endpoint. Batched by design: physical operators hand over whole
-/// record batches so providers can pipeline requests.
+/// A model endpoint. Operators hand over whole record batches; behind the
+/// session's [`Scheduler`], which paces and merges requests, a provider
+/// receives one request per `complete` call.
 ///
 /// `complete` returns one result per request — a single bad row must not fail
 /// the batch ("rows fail, queries don't").
@@ -72,7 +102,32 @@ pub trait ModelProvider: std::fmt::Debug + Send + Sync {
 
     async fn complete(&self, requests: Vec<CompletionRequest>) -> Vec<Result<Completion>>;
 
+    /// Embed documents: what an index stores and searches.
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Embedding>>;
+
+    /// The model behind [`embed`](Self::embed), which keys every stored
+    /// vector. A provider that chats with one model and embeds with another
+    /// must name the embedder here, or vectors outlive a chat model change
+    /// under the wrong name (and a new embedder reads the old one's).
+    fn embed_id(&self) -> ModelId {
+        self.id()
+    }
+
+    /// Whether [`embed`](Self::embed) can answer at all. A chat-only
+    /// provider (Anthropic) says no, so a fallback chain leaves it out of
+    /// the chain's [`embed_id`](Self::embed_id) and never asks it to embed.
+    fn embeds(&self) -> bool {
+        true
+    }
+
+    /// Embed search queries, to compare against [`embed`](Self::embed)'s
+    /// documents. Some embedders were trained to embed the two sides
+    /// differently (Voyage's `input_type`); the default embeds them alike.
+    /// A provider wrapping another must forward this and
+    /// [`embed_id`](Self::embed_id), or it silently drops them.
+    async fn embed_queries(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
+        self.embed(texts).await
+    }
 
     /// Preferred number of texts per embed request. The index groups chunks
     /// into windows of this size before calling [`embed`](Self::embed), so a
@@ -81,6 +136,25 @@ pub trait ModelProvider: std::fmt::Debug + Send + Sync {
     fn embed_batch_size(&self) -> usize {
         64
     }
+}
+
+/// P("yes") from a token's alternatives and their log-probabilities: the
+/// mass on "yes", over the mass on "yes" and "no", whatever the case or
+/// leading space. `None` when neither answer is among them — the model was
+/// about to say something else, and there is no probability to report.
+pub(crate) fn yes_probability(alternatives: &[(&str, f32)]) -> Option<f32> {
+    let (mut yes, mut no) = (0.0_f64, 0.0_f64);
+    for (token, logprob) in alternatives {
+        let word = token.trim().to_ascii_lowercase();
+        let mass = f64::from(*logprob).exp();
+        match word.as_str() {
+            "yes" => yes += mass,
+            "no" => no += mass,
+            _ => {}
+        }
+    }
+    let total = yes + no;
+    (total > 0.0).then(|| (yes / total) as f32)
 }
 
 /// How many requests an HTTP provider keeps in flight at once.
@@ -115,6 +189,42 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// fatal statuses (4xx other than 429/408/425) and exhausted retries surface as
 /// `SemcastError::Model`. `label` names the provider in log lines and errors.
 async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Result<Response> {
+    send_with_retry_detailed(label, build)
+        .await
+        .map_err(HttpFailure::into_error)
+}
+
+/// Why [`send_with_retry_detailed`] gave up: a status the server answered
+/// with (and its body), or a transport error. Lets a provider read a refusal
+/// (which parameter a server rejected) before turning it into an error.
+#[derive(Debug)]
+enum HttpFailure {
+    Status {
+        label: String,
+        status: StatusCode,
+        detail: String,
+    },
+    Transport(SemcastError),
+}
+
+impl HttpFailure {
+    fn into_error(self) -> SemcastError {
+        match self {
+            HttpFailure::Status {
+                label,
+                status,
+                detail,
+            } => SemcastError::Model(format!("{label} returned {status}: {detail}")),
+            HttpFailure::Transport(error) => error,
+        }
+    }
+}
+
+/// [`send_with_retry`], keeping a final non-2xx status and body apart.
+async fn send_with_retry_detailed(
+    label: &str,
+    build: impl Fn() -> RequestBuilder,
+) -> std::result::Result<Response, HttpFailure> {
     let mut attempt = 0;
     loop {
         match build().send().await {
@@ -140,9 +250,11 @@ async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Res
                     continue;
                 }
                 let detail = response.text().await.unwrap_or_default();
-                return Err(SemcastError::Model(format!(
-                    "{label} returned {status}: {detail}"
-                )));
+                return Err(HttpFailure::Status {
+                    label: label.to_owned(),
+                    status,
+                    detail,
+                });
             }
             Err(e) if attempt < MAX_RETRIES => {
                 let delay = backoff(attempt);
@@ -158,7 +270,9 @@ async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Res
                 attempt += 1;
             }
             Err(e) => {
-                return Err(SemcastError::Model(format!("{label} request failed: {e}")));
+                return Err(HttpFailure::Transport(SemcastError::Model(format!(
+                    "{label} request failed: {e}"
+                ))));
             }
         }
     }
@@ -266,5 +380,36 @@ mod tests {
         assert!(backoff(0) >= BASE_BACKOFF / 2);
         // By attempt 10 the exponential has saturated at the cap.
         assert!(backoff(10) >= MAX_BACKOFF / 2);
+    }
+}
+
+#[cfg(test)]
+mod yes_probability_tests {
+    use super::yes_probability;
+
+    #[test]
+    fn folds_spellings_and_renormalizes_over_yes_and_no() {
+        // Live gemma4 alternatives for "Is the sky blue?".
+        let p = yes_probability(&[
+            ("yes", -0.0048),
+            ("Yes", -5.53),
+            ("no", -7.26),
+            (" yes", -9.27),
+            ("No", -10.33),
+        ])
+        .unwrap();
+        assert!(p > 0.99 && p < 1.0, "{p}");
+    }
+
+    #[test]
+    fn an_even_split_is_one_half() {
+        let p = yes_probability(&[("yes", -0.7), ("no", -0.7), ("maybe", -0.1)]).unwrap();
+        assert!((p - 0.5).abs() < 1e-6, "{p}");
+    }
+
+    #[test]
+    fn no_yes_or_no_among_the_alternatives_is_no_probability() {
+        assert_eq!(yes_probability(&[("The", -0.1), ("I", -2.0)]), None);
+        assert_eq!(yes_probability(&[]), None);
     }
 }

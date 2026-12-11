@@ -15,12 +15,9 @@ use tokio_postgres::{AsyncMessage, NoTls, SimpleQueryMessage};
 async fn connect(
     model: Arc<dyn ModelProvider>,
 ) -> (tokio_postgres::Client, Arc<Mutex<Vec<String>>>) {
-    let index_root = tempfile::tempdir().unwrap();
     let ctx = SemcastContextBuilder::new(model)
-        .with_index_root(index_root.path())
         .with_information_schema(true)
         .build();
-    std::mem::forget(index_root); // keep Lance datasets alive for the test
     let ctx = Arc::new(ctx);
     // The served surface includes the shim, so tests get it too.
     semcast::server::pg_catalog::install(&ctx).await.unwrap();
@@ -85,8 +82,13 @@ async fn calibrated_funnel_round_trips_with_progress_notices() {
         ))
         .await
         .unwrap();
+    // Commented, because issue #17 was reported against exactly this path:
+    // a leading comment made the DDL fail to parse over the wire.
     client
-        .simple_query("CREATE SEMANTIC INDEX ON meetings(transcript)")
+        .simple_query(
+            "-- transcripts are long, so index them\n\
+             CREATE SEMANTIC INDEX ON meetings(transcript)",
+        )
         .await
         .unwrap();
 
@@ -204,7 +206,8 @@ async fn errors_abort_the_rest_of_a_multi_statement_string() {
 #[tokio::test]
 #[ignore = "requires a running Ollama server with a pulled model"]
 async fn live_ollama_means_query_over_the_wire() {
-    let model = std::env::var("SEMCAST_OLLAMA_MODEL").unwrap_or_else(|_| "gemma4:e4b".to_owned());
+    let model = std::env::var("SEMCAST_OLLAMA_MODEL")
+        .unwrap_or_else(|_| semcast::model::DEFAULT_CHAT_MODEL.to_owned());
     let (client, notices) = connect(Arc::new(semcast::model::OllamaProvider::new(model))).await;
 
     client
@@ -234,6 +237,103 @@ async fn live_ollama_means_query_over_the_wire() {
             .any(|n| n.contains("model calls")),
         "progress notices arrive from a live model",
     );
+}
+
+#[tokio::test]
+async fn a_connection_caps_its_own_statements() {
+    let (client, notices) = connect(Arc::new(MockModel::answering_yes_to(["sync"]))).await;
+    client
+        .simple_query(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'sync'), (2, 'other'), (3, 'more')) \
+             AS v(id, body)",
+        )
+        .await
+        .unwrap();
+    client
+        .simple_query("SET semcast.max_calls = 1")
+        .await
+        .unwrap();
+    let shown = client.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["1"]);
+    let error = client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'sync'")
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_owned();
+    assert!(message.contains("budget exceeded"), "{message}");
+
+    // The statement's own cap wins; the NOTICE reports what it spent.
+    let rows = client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'sync' WITH MAX_CALLS 10")
+        .await
+        .unwrap();
+    assert_eq!(single_column(&rows), vec!["1"]);
+    let notices = notices.lock().unwrap().clone();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with("funnel done") && n.contains("budget: 2 of 10 calls")),
+        "{notices:?}"
+    );
+
+    // RESET clears the default.
+    client
+        .simple_query("RESET semcast.max_calls")
+        .await
+        .unwrap();
+    client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'other'")
+        .await
+        .unwrap();
+}
+
+/// Caps are each connection's own, and `DISCARD ALL` (a pooler handing the
+/// connection to its next client) clears them.
+#[tokio::test]
+async fn caps_stay_with_their_connection() {
+    let model = Arc::new(MockModel::answering_yes_to(["sync"]));
+    let ctx = SemcastContextBuilder::new(model).build();
+    let engine = Arc::new(QueryEngine::new(Arc::new(ctx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, engine));
+    let open = || async move {
+        let (client, connection) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=test dbname=semcast"),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        client
+    };
+    let (capped, other) = (open().await, open().await);
+    capped
+        .simple_query(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'sync'), (2, 'other'), (3, 'more')) \
+             AS v(id, body)",
+        )
+        .await
+        .unwrap();
+    capped
+        .simple_query("SET semcast.max_calls = 0")
+        .await
+        .unwrap();
+    let query = "SELECT id FROM t WHERE body MEANS 'sync'";
+    assert!(capped.simple_query(query).await.is_err());
+    // The other connection never set a cap.
+    let rows = other.simple_query(query).await.unwrap();
+    assert_eq!(single_column(&rows), vec!["1"]);
+    let shown = other.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["unlimited"]);
+
+    capped.simple_query("DISCARD ALL").await.unwrap();
+    let shown = capped.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["unlimited"]);
+    capped
+        .simple_query("SELECT id FROM t WHERE body MEANS 'more'")
+        .await
+        .unwrap();
 }
 
 /// Replay of dbt's table materialization, statement for statement: stage the
@@ -290,14 +390,14 @@ async fn a_delete_that_would_empty_the_table_is_refused_over_the_wire() {
     let (client, _) = connect(Arc::new(MockModel::default())).await;
 
     for setup in [
-        "CREATE TABLE target AS SELECT * FROM (VALUES (1),(2),(3)) AS v(id)",
+        "CREATE TABLE model_rows AS SELECT * FROM (VALUES (1),(2),(3)) AS v(id)",
         "CREATE TABLE staging AS SELECT * FROM (VALUES (1)) AS v(id)",
     ] {
         client.simple_query(setup).await.unwrap();
     }
 
     let error = client
-        .simple_query("DELETE FROM target WHERE (id) IN (SELECT DISTINCT id FROM staging)")
+        .simple_query("DELETE FROM model_rows WHERE (id) IN (SELECT DISTINCT id FROM staging)")
         .await
         .expect_err("the delete is refused");
     let db_error = error.as_db_error().expect("server-side error");
@@ -308,7 +408,7 @@ async fn a_delete_that_would_empty_the_table_is_refused_over_the_wire() {
     );
 
     let rows = client
-        .simple_query("SELECT id FROM target ORDER BY id")
+        .simple_query("SELECT id FROM model_rows ORDER BY id")
         .await
         .unwrap();
     assert_eq!(single_column(&rows), vec!["1", "2", "3"]);
@@ -329,4 +429,50 @@ async fn the_relation_dependency_walk_answers_empty() {
         .await
         .unwrap();
     assert!(single_column(&rows).is_empty());
+}
+
+/// dbt's incremental staging table is `TEMPORARY`, which semcast holds as a
+/// plain table: it goes when the connection that made it closes, or every
+/// incremental run would leave one behind.
+#[tokio::test]
+async fn a_temporary_table_is_dropped_when_its_connection_closes() {
+    let ctx = Arc::new(SemcastContextBuilder::new(Arc::new(MockModel::default())).build());
+    let engine = Arc::new(QueryEngine::new(Arc::clone(&ctx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, engine));
+    let open = || async move {
+        let (client, connection) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=test dbname=semcast"),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        (client, tokio::spawn(connection))
+    };
+
+    let (client, connection) = open().await;
+    client
+        .simple_query("CREATE TEMPORARY TABLE staging AS SELECT 1 AS id")
+        .await
+        .unwrap();
+    client
+        .simple_query("CREATE TABLE kept AS SELECT 1 AS id")
+        .await
+        .unwrap();
+    assert!(ctx.table_exist("staging").unwrap());
+    drop(client);
+    connection.await.unwrap().unwrap();
+
+    for _ in 0..100 {
+        if !ctx.table_exist("staging").unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !ctx.table_exist("staging").unwrap(),
+        "the staging table is gone"
+    );
+    assert!(ctx.table_exist("kept").unwrap(), "a plain table stays");
 }

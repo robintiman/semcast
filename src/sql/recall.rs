@@ -1,68 +1,261 @@
-//! Trailing `WITH RECALL <target>` — statement-level syntax.
+//! Trailing `WITH <knob> <value>` clauses — statement-level syntax.
 //!
-//! The dialect can't carry it: infix `MEANS` desugars to a function call,
-//! and the recall target rides the whole statement, not one expression. So
-//! this is a wrapped-parser extension — parse the statement, then consume
-//! the clause if one trails it. [`crate::sql`] threads the target back into
-//! every `means()` call in the plan.
+//! The dialect can't carry these: infix `MEANS` desugars to a function call,
+//! and a recall target rides the whole statement, not one expression. So they
+//! are consumed after the statement, off the same parser
+//! ([`crate::sql::statement`]). [`crate::sql`] threads each value back into
+//! the calls it governs.
+//!
+//! Three knobs today, all fractions in `(0, 1]`: `WITH RECALL` calibrates the
+//! index pre-filter under a `MEANS`, `WITH CONFIDENCE` turns that target into
+//! a certified lower bound rather than a point estimate, and `WITH SIMILARITY`
+//! sets how alike two documents must be to count as duplicates under a
+//! `SEMANTIC DISTINCT ON`. Two more are caps, not fractions: `WITH MAX_CALLS
+//! n` and `WITH MAX_COST '$x'` bound what the statement may spend on model
+//! calls ([`crate::model::cap`]).
+//!
+//! The clauses are cut off the statement's text before it is parsed
+//! ([`split_trailing_clauses`]): left in place, sqlparser reads the `WITH`
+//! after a `GROUP BY` as the start of `WITH ROLLUP` and fails, and semantic
+//! DDL has no parse of its own to leave them to.
 
 use datafusion::error::DataFusionError;
-use datafusion::sql::parser::{DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
-use datafusion::sql::sqlparser::tokenizer::Token;
+use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
 
-use super::SemcastDialect;
+/// The trailing knobs a statement carried.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TrailingClauses {
+    /// `WITH RECALL <f>` — calibration target for the index pre-filter.
+    pub recall: Option<f64>,
+    /// `WITH CONFIDENCE <f>` — certify the recall target at this confidence
+    /// instead of estimating it. Needs a `RECALL` to certify.
+    pub confidence: Option<f64>,
+    /// `WITH SIMILARITY <f>` — the duplicate threshold for a semantic dedupe.
+    pub similarity: Option<f64>,
+    /// `WITH MAX_CALLS <n>` and `WITH MAX_COST '<$x>'` — hard caps on what
+    /// the statement may spend on model calls.
+    pub caps: crate::model::QueryCaps,
+}
 
-/// Parse exactly one statement plus an optional trailing `WITH RECALL <f>`.
-///
-/// Statements go through DataFusion's [`DFParserBuilder`] rather than a raw
-/// sqlparser `Parser` so DataFusion-only syntax — `CREATE EXTERNAL TABLE`,
-/// `COPY ... TO` — parses too; everything else delegates to sqlparser under
-/// [`SemcastDialect`].
-pub fn parse_statement_with_recall(query: &str) -> crate::Result<(Statement, Option<f64>)> {
-    let dialect = SemcastDialect::default();
-    let mut df_parser = DFParserBuilder::new(query).with_dialect(&dialect).build()?;
-    let statement = df_parser.parse_statement()?;
-    let parser = &mut df_parser.parser;
+impl TrailingClauses {
+    /// Whether any knob was given.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 
-    // The statement parse stops before a trailing WITH — only the
-    // multi-statement loop of `Parser::parse_sql` would reject it.
-    let recall = if parser.parse_keyword(Keyword::WITH) {
-        match parser.next_token().token {
-            Token::Word(word) if word.value.eq_ignore_ascii_case("recall") => {}
-            other => {
-                return Err(plan_error(format!(
-                    "expected RECALL after trailing WITH, got {other}"
-                )));
+    /// These clauses and `other`'s together; a knob both give is an error.
+    pub fn merge(self, other: TrailingClauses) -> crate::Result<TrailingClauses> {
+        fn one<T>(a: Option<T>, b: Option<T>, knob: &str) -> crate::Result<Option<T>> {
+            match (a, b) {
+                (Some(_), Some(_)) => Err(plan_error(format!("WITH {knob} given twice"))),
+                (a, b) => Ok(a.or(b)),
             }
         }
-        Some(parse_recall_target(parser)?)
-    } else {
-        None
+        Ok(TrailingClauses {
+            recall: one(self.recall, other.recall, "RECALL")?,
+            confidence: one(self.confidence, other.confidence, "CONFIDENCE")?,
+            similarity: one(self.similarity, other.similarity, "SIMILARITY")?,
+            caps: crate::model::QueryCaps {
+                max_calls: one(self.caps.max_calls, other.caps.max_calls, "MAX_CALLS")?,
+                max_cost_usd: one(self.caps.max_cost_usd, other.caps.max_cost_usd, "MAX_COST")?,
+            },
+        })
+    }
+}
+
+/// The knobs a trailing `WITH` may name.
+const KNOBS: [&str; 5] = [
+    "recall",
+    "confidence",
+    "similarity",
+    "max_calls",
+    "max_cost",
+];
+
+/// Cut the trailing `WITH <knob> <value>` clauses off `query`, token by
+/// token, and parse them: the statement text before them, and what they
+/// say. A run is recognized only at the very end (before an optional `;`)
+/// and only for the known knobs, so a CTE's `WITH`, or a `WITH ROLLUP`,
+/// is never touched. Text the tokenizer can't read is returned whole, for
+/// the statement parser to report.
+pub fn split_trailing_clauses(
+    query: &str,
+    dialect: &dyn Dialect,
+) -> crate::Result<(String, TrailingClauses)> {
+    let Ok(tokens) = Tokenizer::new(dialect, query).tokenize_with_location() else {
+        return Ok((query.to_owned(), TrailingClauses::default()));
     };
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let mut end = significant.len();
+    while end > 0 && tokens[significant[end - 1]].token == Token::SemiColon {
+        end -= 1;
+    }
+    let word = |at: usize, wanted: &[&str]| match &tokens[significant[at]].token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            wanted.iter().any(|w| word.value.eq_ignore_ascii_case(w))
+        }
+        _ => false,
+    };
+    let mut cut = None;
+    // `<value>` is a number, a string, or a negative number (an error the
+    // clause parser words).
+    while let Some(value) = end.checked_sub(1) {
+        let value_start = match &tokens[significant[value]].token {
+            Token::Number(..)
+                if value > 0 && tokens[significant[value - 1]].token == Token::Minus =>
+            {
+                value - 1
+            }
+            Token::Number(..) | Token::SingleQuotedString(_) => value,
+            _ => break,
+        };
+        if value_start < 2 || !word(value_start - 1, &KNOBS) || !word(value_start - 2, &["with"]) {
+            break;
+        }
+        end = value_start - 2;
+        cut = Some(end);
+    }
+    let Some(cut) = cut else {
+        return Ok((query.to_owned(), TrailingClauses::default()));
+    };
+    // Nothing before the clauses: leave it to the statement parser to say so.
+    if cut == 0 {
+        return Ok((query.to_owned(), TrailingClauses::default()));
+    }
+    let offset = byte_offset(query, tokens[significant[cut]].span.start);
+    let mut parser = Parser::new(dialect)
+        .try_with_sql(&query[offset..])
+        .map_err(|error| plan_error(error.to_string()))?;
+    let clauses = trailing_clauses(&mut parser)?;
+    Ok((query[..offset].to_owned(), clauses))
+}
+
+/// The byte offset of a tokenizer location (1-based line and character
+/// column) in `text`.
+fn byte_offset(text: &str, at: Location) -> usize {
+    let (mut line, mut column) = (1, 1);
+    for (offset, ch) in text.char_indices() {
+        if line == at.line && column == at.column {
+            return offset;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    text.len()
+}
+
+/// Consume any trailing `WITH <knob> <value>` clauses, then the end of the
+/// statement. Called with the parser left where the statement parse stopped.
+pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingClauses> {
+    // The statement parse stops before a trailing WITH — only the
+    // multi-statement loop of `Parser::parse_sql` would reject it. Loop, so
+    // a statement can carry more than one knob.
+    let mut clauses = TrailingClauses::default();
+    while parser.parse_keyword(Keyword::WITH) {
+        let knob = match parser.next_token().token {
+            Token::Word(word) => word.value.to_lowercase(),
+            other => {
+                return Err(plan_error(format!("{EXPECTED_KNOB}, got {other}")));
+            }
+        };
+        let twice = || plan_error(format!("WITH {} given twice", knob.to_uppercase()));
+        match knob.as_str() {
+            "max_calls" => {
+                if clauses.caps.max_calls.is_some() {
+                    return Err(twice());
+                }
+                clauses.caps.max_calls = Some(parse_max_calls(parser)?);
+                continue;
+            }
+            "max_cost" => {
+                if clauses.caps.max_cost_usd.is_some() {
+                    return Err(twice());
+                }
+                clauses.caps.max_cost_usd = Some(parse_max_cost(parser)?);
+                continue;
+            }
+            _ => {}
+        }
+        let slot = match knob.as_str() {
+            "recall" => &mut clauses.recall,
+            "confidence" => &mut clauses.confidence,
+            "similarity" => &mut clauses.similarity,
+            other => {
+                return Err(plan_error(format!("{EXPECTED_KNOB}, got {other}")));
+            }
+        };
+        if slot.is_some() {
+            return Err(twice());
+        }
+        *slot = Some(parse_fraction(parser, &knob.to_uppercase())?);
+    }
 
     let _ = parser.consume_token(&Token::SemiColon);
     parser
         .expect_token(&Token::EOF)
         .map_err(|e| plan_error(format!("unexpected trailing input: {e}")))?;
-    Ok((statement, recall))
+    Ok(clauses)
 }
 
-fn parse_recall_target(parser: &mut Parser) -> crate::Result<f64> {
+const EXPECTED_KNOB: &str =
+    "expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST after trailing WITH";
+
+/// `MAX_CALLS` is a whole number of calls; 0 answers from the store only.
+fn parse_max_calls(parser: &mut Parser) -> crate::Result<u64> {
+    match parser.next_token().token {
+        Token::Number(number, _) => number.parse::<u64>().map_err(|_| {
+            plan_error(format!(
+                "WITH MAX_CALLS expects a whole number of calls, got {number}"
+            ))
+        }),
+        other => Err(plan_error(format!(
+            "WITH MAX_CALLS expects a whole number of calls, got {other}"
+        ))),
+    }
+}
+
+/// `MAX_COST` is US dollars: `'$0.50'`, `'0.50'` or `0.50`.
+fn parse_max_cost(parser: &mut Parser) -> crate::Result<f64> {
+    let token = parser.next_token().token;
+    let text = match &token {
+        Token::Number(number, _) => number.clone(),
+        Token::SingleQuotedString(text) => text.trim().trim_start_matches('$').trim().to_owned(),
+        _ => String::new(),
+    };
+    match text.parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd >= 0.0 => Ok(usd),
+        _ => Err(plan_error(format!(
+            "WITH MAX_COST expects a dollar amount such as '$5.00', got {token}"
+        ))),
+    }
+}
+
+/// Every knob is a fraction in `(0, 1]`; neither zero nor "more than all"
+/// means anything for a recall target, a confidence level, or a similarity
+/// threshold.
+fn parse_fraction(parser: &mut Parser, knob: &str) -> crate::Result<f64> {
     let target = match parser.next_token().token {
         Token::Number(number, _) => number
             .parse::<f64>()
-            .map_err(|e| plan_error(format!("WITH RECALL expects a number, got {number}: {e}")))?,
+            .map_err(|e| plan_error(format!("WITH {knob} expects a number, got {number}: {e}")))?,
         other => {
             return Err(plan_error(format!(
-                "WITH RECALL expects a number in (0, 1], got {other}"
+                "WITH {knob} expects a number in (0, 1], got {other}"
             )));
         }
     };
     if !(target > 0.0 && target <= 1.0) {
         return Err(plan_error(format!(
-            "WITH RECALL must be in (0, 1], got {target}"
+            "WITH {knob} must be in (0, 1], got {target}"
         )));
     }
     Ok(target)
@@ -75,9 +268,15 @@ fn plan_error(message: String) -> crate::SemcastError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::statement::parse_statement_with_recall;
+    use datafusion::sql::parser::Statement;
 
     fn recall_of(query: &str) -> Option<f64> {
-        parse_statement_with_recall(query).unwrap().1
+        parse_statement_with_recall(query).unwrap().1.recall
+    }
+
+    fn similarity_of(query: &str) -> Option<f64> {
+        parse_statement_with_recall(query).unwrap().1.similarity
     }
 
     fn error_of(query: &str) -> String {
@@ -110,20 +309,20 @@ mod tests {
 
     #[test]
     fn works_under_explain() {
-        let (statement, recall) =
+        let (statement, clauses) =
             parse_statement_with_recall("EXPLAIN SELECT 1 WITH RECALL 0.9").unwrap();
         assert!(matches!(statement, Statement::Explain(_)));
-        assert_eq!(recall, Some(0.9));
+        assert_eq!(clauses.recall, Some(0.9));
     }
 
     #[test]
     fn parses_create_external_table() {
-        let (statement, recall) = parse_statement_with_recall(
+        let (statement, clauses) = parse_statement_with_recall(
             "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '/data/t.csv'",
         )
         .unwrap();
         assert!(matches!(statement, Statement::CreateExternalTable(_)));
-        assert_eq!(recall, None);
+        assert_eq!(clauses, TrailingClauses::default());
     }
 
     #[test]
@@ -173,8 +372,144 @@ mod tests {
     }
 
     #[test]
-    fn trailing_with_that_is_not_recall_is_rejected() {
+    fn trailing_with_that_is_not_a_known_knob_is_rejected() {
         let message = error_of("SELECT 1 WITH options");
-        assert!(message.contains("expected RECALL"), "got: {message}");
+        assert!(
+            message.contains("expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn parses_trailing_with_confidence() {
+        let clauses = parse_statement_with_recall(
+            "SELECT * FROM t WHERE x MEANS 'c' WITH RECALL 0.9 WITH CONFIDENCE 0.95",
+        )
+        .unwrap()
+        .1;
+        assert_eq!(clauses.recall, Some(0.9));
+        assert_eq!(clauses.confidence, Some(0.95));
+    }
+
+    #[test]
+    fn confidence_shares_the_range_check() {
+        assert!(error_of("SELECT 1 WITH CONFIDENCE 0").contains("must be in (0, 1]"));
+        assert!(error_of("SELECT 1 WITH CONFIDENCE 1.5").contains("must be in (0, 1]"));
+    }
+
+    #[test]
+    fn parses_trailing_with_similarity() {
+        assert_eq!(similarity_of("SELECT 1 WITH SIMILARITY 0.85"), Some(0.85));
+        assert_eq!(similarity_of("select 1 with similarity 0.5;"), Some(0.5));
+        assert_eq!(similarity_of("SELECT 1"), None);
+    }
+
+    #[test]
+    fn similarity_shares_the_range_check() {
+        assert!(error_of("SELECT 1 WITH SIMILARITY 0").contains("must be in (0, 1]"));
+        assert!(error_of("SELECT 1 WITH SIMILARITY 1.5").contains("must be in (0, 1]"));
+        assert!(error_of("SELECT 1 WITH SIMILARITY high").contains("expects a number"));
+    }
+
+    /// Both knobs can ride one statement — a dedupe over a filtered scan
+    /// wants a threshold *and* a recall target.
+    #[test]
+    fn knobs_compose() {
+        let clauses = parse_statement_with_recall("SELECT 1 WITH RECALL 0.9 WITH SIMILARITY 0.8")
+            .unwrap()
+            .1;
+        assert_eq!(clauses.recall, Some(0.9));
+        assert_eq!(clauses.similarity, Some(0.8));
+    }
+
+    #[test]
+    fn the_same_knob_twice_is_rejected() {
+        let message = error_of("SELECT 1 WITH RECALL 0.9 WITH RECALL 0.8");
+        assert!(message.contains("given twice"), "got: {message}");
+    }
+
+    #[test]
+    fn parses_caps_in_any_order_beside_recall() {
+        for query in [
+            "SELECT 1 WITH MAX_CALLS 10 WITH RECALL 0.9 WITH MAX_COST '$0.50'",
+            "SELECT 1 WITH RECALL 0.9 WITH MAX_COST 0.5 WITH MAX_CALLS 10;",
+        ] {
+            let clauses = parse_statement_with_recall(query).unwrap().1;
+            assert_eq!(clauses.recall, Some(0.9));
+            assert_eq!(clauses.caps.max_calls, Some(10));
+            assert_eq!(clauses.caps.max_cost_usd, Some(0.5));
+        }
+        let clauses = parse_statement_with_recall("SELECT 1 with max_calls 0")
+            .unwrap()
+            .1;
+        assert_eq!(clauses.caps.max_calls, Some(0));
+    }
+
+    #[test]
+    fn bad_caps_are_clear_errors() {
+        assert!(error_of("SELECT 1 WITH MAX_CALLS 1.5").contains("whole number"));
+        assert!(error_of("SELECT 1 WITH MAX_CALLS -1").contains("whole number"));
+        assert!(error_of("SELECT 1 WITH MAX_COST 'five'").contains("dollar amount"));
+        assert!(error_of("SELECT 1 WITH MAX_COST '-$1'").contains("dollar amount"));
+        assert!(error_of("SELECT 1 WITH MAX_CALLS 1 WITH MAX_CALLS 2").contains("given twice"));
+        assert!(error_of("SELECT 1 WITH MAX_COST '$-1'").contains("dollar amount"));
+    }
+
+    #[test]
+    fn max_cost_spellings() {
+        for (query, usd) in [
+            ("SELECT 1 WITH MAX_COST '$5'", 5.0),
+            ("SELECT 1 WITH MAX_COST '5.00'", 5.0),
+            ("SELECT 1 WITH MAX_COST 0.25", 0.25),
+            ("SELECT 1 WITH MAX_COST 0", 0.0),
+        ] {
+            let clauses = parse_statement_with_recall(query).unwrap().1;
+            assert_eq!(clauses.caps.max_cost_usd, Some(usd), "{query}");
+        }
+    }
+
+    fn split(query: &str) -> (String, TrailingClauses) {
+        split_trailing_clauses(query, &crate::sql::SemcastDialect::default()).unwrap()
+    }
+
+    #[test]
+    fn clauses_are_cut_off_by_token() {
+        let (text, clauses) =
+            split("SELECT a FROM t GROUP BY a with recall 0.9 WITH MAX_CALLS 5 ;");
+        assert_eq!(text, "SELECT a FROM t GROUP BY a ");
+        assert_eq!(clauses.recall, Some(0.9));
+        assert_eq!(clauses.caps.max_calls, Some(5));
+        // A comment between them, and a newline before the clause.
+        let (text, clauses) = split("SELECT 1 -- note\nWITH /* c */ MAX_COST '$1'");
+        assert_eq!(text, "SELECT 1 -- note\n");
+        assert_eq!(clauses.caps.max_cost_usd, Some(1.0));
+        // Not trailing knobs: a CTE, WITH ROLLUP, a quoted name, a string
+        // that only looks like a clause.
+        for query in [
+            "WITH recall AS (SELECT 1) SELECT * FROM recall",
+            "SELECT a FROM t GROUP BY a WITH ROLLUP",
+            "SELECT a FROM t WITH \"recall\" 0.9",
+            "SELECT 'x WITH RECALL 0.9'",
+        ] {
+            let (text, clauses) = split(query);
+            assert_eq!(text, query);
+            assert!(clauses.is_empty(), "{query}");
+        }
+        // A bad value is still an error, worded by the clause parser.
+        let error = split_trailing_clauses(
+            "SELECT a FROM t GROUP BY a WITH MAX_CALLS -1",
+            &crate::sql::SemcastDialect::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("whole number"), "{error}");
+    }
+
+    #[test]
+    fn a_clause_parses_after_group_by() {
+        let (statement, clauses) =
+            parse_statement_with_recall("SELECT a, count(*) FROM t GROUP BY a WITH RECALL 0.8")
+                .unwrap();
+        assert!(statement.to_string().ends_with("GROUP BY a"), "{statement}");
+        assert_eq!(clauses.recall, Some(0.8));
     }
 }

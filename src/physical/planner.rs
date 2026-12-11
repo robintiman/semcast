@@ -9,32 +9,51 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::common::DFSchema;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::session_state::SessionState;
-use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
+use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 
 use crate::cache::SemanticCache;
 use crate::index::SemanticIndex;
-use crate::index::registry::SemcastRuntime;
-use crate::logical::{SemExtractNode, SemFilterNode};
-use crate::model::ModelProvider;
+use crate::index::registry::{SemcastRuntime, column_behind_casts, qualified_name};
+use crate::logical::{
+    SemClassifyNode, SemClusterNode, SemDistinctNode, SemExtractNode, SemFilterNode, SemRankNode,
+};
+use crate::model::{CallBudget, ModelProvider};
 use crate::optimizer::calibrate::DEFAULT_CALIBRATION_SAMPLE;
 use crate::physical::index_scan::{CalibrationConfig, ChunkEvidence, IndexScanExec};
-use crate::physical::{SemExtractExec, VerifyExec};
+use crate::physical::score_scan::ScorerHealth;
+use crate::physical::store_lookup::{StoreEvidence, StoreLookupExec};
+use crate::physical::{
+    DocVectors, ScoreScanExec, SemClassifyExec, SemClusterExec, SemDistinctExec, SemExtractExec,
+    SemRankExec, VerifyExec,
+};
 
 /// The default DataFusion planner plus semcast extension planning.
 #[derive(Debug)]
 pub struct SemcastQueryPlanner {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
 }
 
 impl SemcastQueryPlanner {
     pub fn new(model: Arc<dyn ModelProvider>, cache: Arc<dyn SemanticCache>) -> Self {
-        Self { model, cache }
+        Self {
+            model,
+            cache,
+            scorer: None,
+        }
+    }
+
+    /// A cheap model whose P("yes") pre-filters an unindexed `MEANS` under
+    /// `WITH RECALL`; see [`ScoreScanExec`].
+    pub fn with_scorer(mut self, scorer: Option<Arc<dyn ModelProvider>>) -> Self {
+        self.scorer = scorer.map(|scorer| (scorer, Arc::new(ScorerHealth::default())));
+        self
     }
 }
 
@@ -49,6 +68,7 @@ impl QueryPlanner for SemcastQueryPlanner {
             SemcastExtensionPlanner {
                 model: Arc::clone(&self.model),
                 cache: Arc::clone(&self.cache),
+                scorer: self.scorer.clone(),
             },
         )]);
         let plan = planner
@@ -69,6 +89,7 @@ impl QueryPlanner for SemcastQueryPlanner {
 struct SemcastExtensionPlanner {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
 }
 
 #[async_trait]
@@ -81,55 +102,304 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
         physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // A capped statement (`WITH MAX_CALLS` / `WITH MAX_COST`) carries a
+        // budget on its state: every model an operator holds charges it.
+        let budget = session_state.config().get_extension::<CallBudget>();
+        let charge = |model: &Arc<dyn ModelProvider>| -> Result<Arc<dyn ModelProvider>> {
+            match &budget {
+                Some(budget) => Ok(budget.wrap(Arc::clone(model), true, false)?),
+                None => Ok(Arc::clone(model)),
+            }
+        };
+        let charge_index = |index: Arc<dyn SemanticIndex>| -> Result<Arc<dyn SemanticIndex>> {
+            match &budget {
+                Some(budget) => {
+                    Ok(index.rewrap_embedder(&|embedder| budget.wrap(embedder, false, true))?)
+                }
+                None => Ok(index),
+            }
+        };
         if let Some(filter) = node.as_any().downcast_ref::<SemFilterNode>() {
+            let model = charge(&self.model)?;
             let text = planner.create_physical_expr(
                 &filter.text,
                 logical_inputs[0].schema(),
                 session_state,
             )?;
+            // The store answers first: every row whose question it has
+            // already answered is settled before any pre-filter or call, and
+            // the later stages honour its "yes" (see `StoreLookupExec`).
+            let store = Arc::new(StoreEvidence::default());
+            // Where this condition's answers on this column are counted, by
+            // the stages that see an unbiased view of it.
+            let stats_key = crate::physical::verify::stats_key(
+                &filter.condition,
+                &self.model.id(),
+                &filter.text.to_string(),
+            );
+            // What the store has seen of this filter, for the estimate below.
+            let input_rows = match physical_inputs[0]
+                .partition_statistics(None)
+                .map(|s| s.num_rows)
+            {
+                Ok(datafusion::common::stats::Precision::Exact(rows))
+                | Ok(datafusion::common::stats::Precision::Inexact(rows)) => Some(rows),
+                _ => None,
+            };
+            let prompt_chars =
+                crate::physical::verify::synthesize_means_prompt(&filter.condition).len();
+            let estimate = |index: bool, scorer: bool, chunks_per_row: Option<usize>| {
+                let estimate = crate::optimizer::funnel::derive_funnel(
+                    &crate::optimizer::funnel::FunnelFacts {
+                        input_rows,
+                        index,
+                        scorer,
+                        chunks_per_row,
+                        prompt_chars,
+                        recall: filter.recall,
+                        certified: filter.confidence.is_some(),
+                        sample: DEFAULT_CALIBRATION_SAMPLE,
+                        label_budget: crate::optimizer::calibrate::CALIBRATION_LABEL_BUDGET,
+                        stats: self.cache.stats(stats_key),
+                        curve: self.cache.curve(crate::physical::verify::curve_key(
+                            stats_key,
+                            index && scorer && filter.recall.is_some(),
+                        )),
+                        model: self.model.id(),
+                    },
+                );
+                match &budget {
+                    Some(budget) => estimate.check_caps(budget.caps()),
+                    None => estimate,
+                }
+            };
+            let looked_up: Arc<dyn ExecutionPlan> = Arc::new(StoreLookupExec::new(
+                Arc::clone(&physical_inputs[0]),
+                Arc::clone(&text),
+                filter.condition.clone(),
+                self.model.id(),
+                Arc::clone(&self.cache),
+                Arc::clone(&store),
+            ));
             // Funnel when an index covers the filtered column: index scan
-            // prunes, verify reads the surviving rows' top chunks. No index
+            // prunes, verify reads the survivors (their top chunks only
+            // under a recall target). No index
             // (or an unresolvable text expr) → verify-only, correct but full
             // price.
-            if let Some(index) = resolve_index(filter, logical_inputs[0].schema(), session_state) {
+            let index = resolve_index(filter, logical_inputs[0].schema(), session_state)
+                .map(charge_index)
+                .transpose()?;
+            if let Some(index) = index {
                 let params = index.search_params();
                 // WITH RECALL: the scan calibrates its own floor at execution
                 // time by labeling a sample — same model and cache as verify.
                 let calibration = filter.recall.map(|target_recall| CalibrationConfig {
                     target_recall,
+                    confidence: filter.confidence,
                     sample_size: DEFAULT_CALIBRATION_SAMPLE,
-                    model: Arc::clone(&self.model),
+                    model: Arc::clone(&model),
                     cache: Arc::clone(&self.cache),
+                    stats_key: Some(stats_key),
                 });
                 let evidence = Arc::new(ChunkEvidence::default());
-                let scan = Arc::new(IndexScanExec::new(
-                    Arc::clone(&physical_inputs[0]),
+                let has_calibration = calibration.is_some();
+                let mut scan = IndexScanExec::new(
+                    looked_up,
                     Arc::clone(&text),
                     filter.condition.clone(),
                     index,
                     params,
                     calibration,
                     Arc::clone(&evidence),
-                ));
-                return Ok(Some(Arc::new(VerifyExec::new_with_evidence(
-                    scan,
-                    text,
-                    filter.condition.clone(),
-                    Arc::clone(&self.model),
-                    Arc::clone(&self.cache),
-                    evidence,
-                    params.chunks_per_doc,
-                ))));
+                )
+                .with_store_evidence(Arc::clone(&store));
+                let mut joint = false;
+                // An index and a scorer under a recall target: one funnel,
+                // both floors chosen together (`optimizer::joint`).
+                if let Some((scorer, health)) = self
+                    .scorer
+                    .as_ref()
+                    .filter(|(scorer, _)| scorer.id() != self.model.id())
+                    .filter(|_| has_calibration)
+                {
+                    scan = scan.with_scorer(charge(scorer)?, Arc::clone(health));
+                    joint = true;
+                }
+                let scan = Arc::new(scan);
+                // Verify reads chunks only where calibration measures what
+                // they lose (and falls back to full text when it is too
+                // much). Uncalibrated, nothing would: chunks miss matches
+                // whose evidence sits elsewhere, so verify reads full text.
+                let verify = if has_calibration {
+                    VerifyExec::new_with_evidence(
+                        scan,
+                        text,
+                        filter.condition.clone(),
+                        Arc::clone(&model),
+                        Arc::clone(&self.cache),
+                        evidence,
+                        params.chunks_per_doc,
+                    )
+                } else {
+                    VerifyExec::new(
+                        scan,
+                        text,
+                        filter.condition.clone(),
+                        Arc::clone(&model),
+                        Arc::clone(&self.cache),
+                    )
+                };
+                return Ok(Some(Arc::new(
+                    verify.with_store_evidence(store).with_estimate(estimate(
+                        true,
+                        joint,
+                        has_calibration.then_some(params.chunks_per_doc),
+                    )),
+                )));
             }
-            return Ok(Some(Arc::new(VerifyExec::new(
-                Arc::clone(&physical_inputs[0]),
+            // No index, but a scorer and a recall target: the scorer reads
+            // every row, verify reads those above a calibrated floor. Without
+            // a target there is nothing to calibrate against, and the scorer
+            // stays out of the way.
+            let mut input = looked_up;
+            let mut prefiltered = false;
+            // A scorer that is the session model would save nothing, and
+            // under one id its answers are the session model's verdicts.
+            let scorer = self
+                .scorer
+                .as_ref()
+                .filter(|(scorer, _)| scorer.id() != self.model.id());
+            if let (Some((scorer, health)), Some(target_recall)) = (scorer, filter.recall) {
+                input = Arc::new(
+                    ScoreScanExec::new(
+                        input,
+                        Arc::clone(&text),
+                        filter.condition.clone(),
+                        charge(scorer)?,
+                        Arc::clone(health),
+                        CalibrationConfig {
+                            target_recall,
+                            confidence: filter.confidence,
+                            sample_size: DEFAULT_CALIBRATION_SAMPLE,
+                            model: Arc::clone(&model),
+                            cache: Arc::clone(&self.cache),
+                            stats_key: Some(stats_key),
+                        },
+                    )
+                    .with_store_evidence(Arc::clone(&store)),
+                );
+                prefiltered = true;
+            }
+            let mut verify = VerifyExec::new(
+                input,
                 text,
                 filter.condition.clone(),
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
-            ))));
+            )
+            .with_store_evidence(store)
+            .with_estimate(estimate(false, prefiltered, None));
+            // Behind a scorer, verify sees mostly matches: its rate would
+            // mislead the optimizer, and calibration's labels count instead.
+            if !prefiltered {
+                verify = verify.with_stats_key(stats_key);
+            }
+            return Ok(Some(Arc::new(verify)));
+        }
+        if let Some(distinct) = node.as_any().downcast_ref::<SemDistinctNode>() {
+            let schema = logical_inputs[0].schema();
+            let text = planner.create_physical_expr(&distinct.text, schema, session_state)?;
+            let vectors = doc_vectors_for(&distinct.text, schema, session_state, budget.as_ref())?;
+            return Ok(Some(Arc::new(SemDistinctExec::new(
+                Arc::clone(&physical_inputs[0]),
+                text,
+                distinct.similarity,
+                crate::logical::sem_distinct::key_column_name(distinct.id),
+                vectors,
+            )?)));
+        }
+        if let Some(cluster) = node.as_any().downcast_ref::<SemClusterNode>() {
+            let schema = logical_inputs[0].schema();
+            let text = planner.create_physical_expr(&cluster.text, schema, session_state)?;
+            let vectors = doc_vectors_for(&cluster.text, schema, session_state, budget.as_ref())?;
+            let model = charge(&self.model)?;
+            return Ok(Some(Arc::new(SemClusterExec::new(
+                Arc::clone(&physical_inputs[0]),
+                text,
+                cluster.k,
+                crate::logical::sem_cluster::label_column_name(cluster.id),
+                vectors,
+                Arc::clone(&model),
+                Arc::clone(&self.cache),
+            )?)));
+        }
+        if let Some(classify) = node.as_any().downcast_ref::<SemClassifyNode>() {
+            let model = charge(&self.model)?;
+            let schema = logical_inputs[0].schema();
+            let text = planner.create_physical_expr(&classify.text, schema, session_state)?;
+            let guard = classify
+                .guard
+                .as_ref()
+                .map(|guard| planner.create_physical_expr(guard, schema, session_state))
+                .transpose()?;
+            let unguarded = guard.is_none();
+            let mut exec = SemClassifyExec::new(
+                Arc::clone(&physical_inputs[0]),
+                text,
+                classify.conditions.clone(),
+                guard,
+                classify.output,
+                classify.column_names(),
+                Arc::clone(&model),
+                Arc::clone(&self.cache),
+            )?;
+            // Every row reaches an unguarded label, so its answers are the
+            // condition's own rate on this column.
+            if unguarded {
+                let text = classify.text.to_string();
+                exec = exec.with_stats_keys(
+                    classify
+                        .conditions
+                        .iter()
+                        .map(|c| crate::physical::verify::stats_key(c, &self.model.id(), &text))
+                        .collect(),
+                );
+            }
+            return Ok(Some(Arc::new(exec)));
+        }
+        if let Some(rank) = node.as_any().downcast_ref::<SemRankNode>() {
+            let model = charge(&self.model)?;
+            let text = planner.create_physical_expr(
+                &rank.text,
+                logical_inputs[0].schema(),
+                session_state,
+            )?;
+            // An index only picks candidates: a computed expression, or a
+            // column no index covers, is scored row by row on its full text.
+            // A column that names no table (a subquery's computed column)
+            // has no index either.
+            let index = column_behind_casts(&rank.text)
+                .and_then(|column| qualified_name(column, logical_inputs[0].schema()).ok())
+                .and_then(|(table, field)| index_for(&table, &field, session_state))
+                .map(charge_index)
+                .transpose()?;
+            let chunks_per_doc = index
+                .as_ref()
+                .map_or(0, |index| index.search_params().chunks_per_doc);
+            return Ok(Some(Arc::new(SemRankExec::new(
+                Arc::clone(&physical_inputs[0]),
+                text,
+                rank.query.clone(),
+                rank.candidates(),
+                crate::logical::sem_rank::score_column_name(rank.id),
+                index,
+                chunks_per_doc,
+                Arc::clone(&model),
+                Arc::clone(&self.cache),
+            )?)));
         }
         if let Some(extract) = node.as_any().downcast_ref::<SemExtractNode>() {
+            let model = charge(&self.model)?;
             let source = planner.create_physical_expr(
                 &extract.source,
                 logical_inputs[0].schema(),
@@ -140,7 +410,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 source,
                 extract.target.clone(),
                 extract.id,
-                Arc::clone(&self.model),
+                Arc::clone(&model),
                 Arc::clone(&self.cache),
             )?)));
         }
@@ -157,25 +427,54 @@ fn resolve_index(
     schema: &DFSchema,
     session_state: &SessionState,
 ) -> Option<Arc<dyn SemanticIndex>> {
-    let column = column_behind_casts(&filter.text)?;
-    let (qualifier, field) = schema.qualified_field_from_column(column).ok()?;
-    let table = qualifier?.table();
-    let runtime = session_state.config().get_extension::<SemcastRuntime>()?;
-    runtime.index_for(table, field.name())
+    session_state
+        .config()
+        .get_extension::<SemcastRuntime>()?
+        .index_for_text(&filter.text, schema)
 }
 
-/// The column a text expression reads, seen through casts and aliases —
-/// type coercion wraps string columns in `CAST(... AS Utf8)` for the
-/// `means` UDF signature, and a cast between string types doesn't change
-/// which document the text is (both stages hash the evaluated text, so the
-/// index keys still line up). Anything else is a computed expression: no
-/// index.
-fn column_behind_casts(expr: &Expr) -> Option<&datafusion::common::Column> {
-    match expr {
-        Expr::Column(column) => Some(column),
-        Expr::Cast(cast) => column_behind_casts(&cast.expr),
-        Expr::TryCast(cast) => column_behind_casts(&cast.expr),
-        Expr::Alias(alias) => column_behind_casts(&alias.expr),
-        _ => None,
+/// The document vectors a set-level operator over `text` reads: an index
+/// over the column, or the column vectored with the session's embedder (a
+/// computed or subquery column has no index).
+fn doc_vectors_for(
+    text: &datafusion::logical_expr::Expr,
+    schema: &DFSchema,
+    session_state: &SessionState,
+    budget: Option<&Arc<CallBudget>>,
+) -> Result<DocVectors> {
+    let index = column_behind_casts(text)
+        .and_then(|column| qualified_name(column, schema).ok())
+        .and_then(|(table, field)| index_for(&table, &field, session_state));
+    if let Some(index) = index {
+        return Ok(DocVectors::Index(match budget {
+            Some(budget) => {
+                index.rewrap_embedder(&|embedder| budget.wrap(embedder, false, true))?
+            }
+            None => index,
+        }));
     }
+    let runtime = session_state
+        .config()
+        .get_extension::<SemcastRuntime>()
+        .ok_or_else(|| DataFusionError::Plan("not a semcast session".to_owned()))?;
+    let embedder = match budget {
+        Some(budget) => budget.wrap(Arc::clone(runtime.embedder()), false, true)?,
+        None => Arc::clone(runtime.embedder()),
+    };
+    Ok(DocVectors::Embed {
+        embedder,
+        store: Arc::clone(runtime.chunk_store()),
+        dims: Arc::clone(runtime.embed_dims()),
+    })
+}
+
+fn index_for(
+    table: &str,
+    column: &str,
+    session_state: &SessionState,
+) -> Option<Arc<dyn SemanticIndex>> {
+    session_state
+        .config()
+        .get_extension::<SemcastRuntime>()?
+        .index_for(table, column)
 }

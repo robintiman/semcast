@@ -17,7 +17,7 @@ use super::{Completion, CompletionRequest, Embedding, ModelId, ModelProvider};
 use crate::{Result, SemcastError};
 
 pub const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com";
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-haiku-4-5";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-haiku-5-5";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub struct AnthropicProvider {
@@ -111,6 +111,8 @@ impl AnthropicProvider {
             text,
             input_tokens: message.usage.input_tokens,
             output_tokens: message.usage.output_tokens,
+            yes_probability: None,
+            merged: false,
         })
     }
 }
@@ -126,6 +128,9 @@ fn request_body(model: &str, request: &CompletionRequest) -> serde_json::Value {
         "max_tokens": request.max_tokens,
         "system": request.system,
         "messages": [{"role": "user", "content": request.input}],
+        // Haiku 5.5 thinks by default, and thinking counts against
+        // max_tokens: a one-word verdict budget is spent before any text.
+        "thinking": {"type": "disabled"},
     });
     if let Some(schema) = &request.schema {
         body["output_config"] = json!({
@@ -154,6 +159,10 @@ impl ModelProvider for AnthropicProvider {
 
     async fn complete(&self, requests: Vec<CompletionRequest>) -> Vec<Result<Completion>> {
         super::complete_concurrently(requests, |req| self.complete_one(req)).await
+    }
+
+    fn embeds(&self) -> bool {
+        false
     }
 
     async fn embed(&self, _texts: Vec<String>) -> Result<Vec<Embedding>> {
@@ -241,10 +250,12 @@ mod tests {
             input: "in".to_owned(),
             max_tokens: 8,
             schema: None,
+            logprobs: false,
         };
         let body = request_body("claude-haiku-4-5", &request);
         assert_eq!(body["model"], "claude-haiku-4-5");
         assert_eq!(body["system"], "sys");
+        assert_eq!(body["thinking"]["type"], "disabled");
         assert!(body.get("output_config").is_none());
     }
 
@@ -256,6 +267,7 @@ mod tests {
             input: "in".to_owned(),
             max_tokens: 2048,
             schema: Some(schema.clone()),
+            logprobs: false,
         };
         let body = request_body("claude-haiku-4-5", &request);
         assert_eq!(body["output_config"]["format"]["type"], "json_schema");

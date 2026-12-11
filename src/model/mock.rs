@@ -1,7 +1,8 @@
 //! Deterministic in-process model for tests and the eval baseline.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -25,7 +26,25 @@ pub struct MockModel {
     inputs: Mutex<Vec<String>>,
     schemas: Mutex<Vec<Option<Value>>>,
     embed_calls: AtomicUsize,
+    /// Themes for [`MockModel::embedding_by_theme`]; empty means embed by
+    /// byte position instead.
+    themes: Vec<String>,
+    /// Artificial per-call delay; see [`MockModel::with_latency`].
+    latency: Option<Duration>,
+    /// Inputs containing any of these fail; see [`MockModel::failing_on`].
+    failing: Vec<String>,
+    /// See [`MockModel::failing_embeds_on`].
+    failing_embeds: Vec<String>,
+    /// See [`MockModel::with_yes_probability`].
+    yes_probability: Option<YesProbability>,
+    /// See [`MockModel::with_id`]; `None` is "mock".
+    id: Option<String>,
+    /// See [`MockModel::with_embed_id`]; `None` is the model id.
+    embed_id: Option<String>,
+    query_embeds: AtomicUsize,
 }
+
+type YesProbability = Arc<dyn Fn(&str) -> f32 + Send + Sync>;
 
 impl std::fmt::Debug for MockModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,15 +118,109 @@ impl MockModel {
     pub fn embed_calls(&self) -> usize {
         self.embed_calls.load(Ordering::Relaxed)
     }
+
+    /// Embed by theme rather than by bytes: dimension `i` is set when the
+    /// text contains `themes[i]`.
+    ///
+    /// The default embedding sums bytes by position, which after
+    /// normalization points almost every English sentence the same way — fine
+    /// for "is this document the query?", useless for "are these two
+    /// documents about the same thing". Tests that exercise *geometry*
+    /// (clustering, dedupe) need vectors that actually separate.
+    pub fn embedding_by_theme<I, S>(mut self, themes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.themes = themes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Fail the completion of any input containing one of `needles`, as a
+    /// provider outage or a refusal would. The failed request still counts
+    /// as a call: it was sent.
+    pub fn failing_on<I, S>(mut self, needles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.failing = needles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Fail an embed call whose texts include one containing any of
+    /// `needles`, as an embedder outage would. It still counts as a call.
+    pub fn failing_embeds_on<I, S>(mut self, needles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.failing_embeds = needles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Report `probability(input)` as P("yes") for yes/no requests that ask
+    /// for logprobs, instead of 0.9 for a yes and 0.1 for a no. The verdict
+    /// itself still follows the needles.
+    pub fn with_yes_probability(
+        mut self,
+        probability: impl Fn(&str) -> f32 + Send + Sync + 'static,
+    ) -> Self {
+        self.yes_probability = Some(Arc::new(probability));
+        self
+    }
+
+    /// Report this model id instead of "mock", so a test can stand up a
+    /// second model (a scorer, say) that the engine tells apart.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// How many [`ModelProvider::embed_queries`] calls were made (each also
+    /// counts in [`MockModel::embed_calls`]).
+    pub fn query_embed_calls(&self) -> usize {
+        self.query_embeds.load(Ordering::Relaxed)
+    }
+
+    /// Report this embedder id instead of the model id, as a provider that
+    /// chats and embeds with different models does.
+    pub fn with_embed_id(mut self, id: impl Into<String>) -> Self {
+        self.embed_id = Some(id.into());
+        self
+    }
+
+    /// Sleep this long in every `complete` call. Real providers take seconds
+    /// per batch; tests that need to observe a query *while it runs* — batch
+    /// job progress, cancellation — need a mock that isn't instantaneous.
+    pub fn with_latency(mut self, latency: Duration) -> Self {
+        self.latency = Some(latency);
+        self
+    }
 }
 
 #[async_trait]
 impl ModelProvider for MockModel {
     fn id(&self) -> ModelId {
-        ModelId("mock".to_owned())
+        ModelId(self.id.clone().unwrap_or_else(|| "mock".to_owned()))
+    }
+
+    fn embed_id(&self) -> ModelId {
+        self.embed_id
+            .clone()
+            .map(ModelId)
+            .unwrap_or_else(|| self.id())
+    }
+
+    async fn embed_queries(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
+        self.query_embeds.fetch_add(1, Ordering::Relaxed);
+        self.embed(texts).await
     }
 
     async fn complete(&self, requests: Vec<CompletionRequest>) -> Vec<Result<Completion>> {
+        if let Some(latency) = self.latency {
+            tokio::time::sleep(latency).await;
+        }
         self.calls.fetch_add(requests.len(), Ordering::Relaxed);
         {
             let mut inputs = self.inputs.lock().expect("inputs poisoned");
@@ -120,15 +233,43 @@ impl ModelProvider for MockModel {
         requests
             .into_iter()
             .map(|req| {
+                if self.failing.iter().any(|n| req.input.contains(n.as_str())) {
+                    return Err(crate::SemcastError::Model(
+                        "mock failure configured for this input".to_owned(),
+                    ));
+                }
+                let matched = || self.truthy.iter().any(|n| req.input.contains(n.as_str()));
                 let text = match (&self.json, &req.schema) {
                     (Some(responder), Some(_)) => responder(&req).to_string(),
-                    _ => {
-                        let matched = self.truthy.iter().any(|n| req.input.contains(n.as_str()));
-                        if matched { "yes" } else { "no" }.to_owned()
-                    }
+                    // A fused classify asks for one boolean per condition. The
+                    // needles say whether *this document* is truthy, so every
+                    // condition gets that same answer — the same verdict the
+                    // schemaless arm below would give, in the shape asked for.
+                    (None, Some(schema)) => match boolean_keys(schema) {
+                        Some(keys) => {
+                            let answer = Value::Bool(matched());
+                            Value::Object(
+                                keys.into_iter().map(|key| (key, answer.clone())).collect(),
+                            )
+                            .to_string()
+                        }
+                        None => if matched() { "yes" } else { "no" }.to_owned(),
+                    },
+                    _ => if matched() { "yes" } else { "no" }.to_owned(),
                 };
+                // A yes/no request with logprobs gets a probability that
+                // agrees with the verdict: 0.9 for yes, 0.1 for no, unless a
+                // test set its own.
+                let yes_probability =
+                    (req.logprobs && req.schema.is_none()).then(|| match &self.yes_probability {
+                        Some(probability) => probability(&req.input),
+                        None if matched() => 0.9,
+                        None => 0.1,
+                    });
                 Ok(Completion {
                     output_tokens: text.len() / 4 + 1,
+                    yes_probability,
+                    merged: false,
                     input_tokens: req.input.len() / 4,
                     text,
                 })
@@ -138,11 +279,60 @@ impl ModelProvider for MockModel {
 
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
         self.embed_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(texts.iter().map(|t| byte_histogram(t)).collect())
+        if texts.iter().any(|text| {
+            self.failing_embeds
+                .iter()
+                .any(|n| text.contains(n.as_str()))
+        }) {
+            return Err(crate::SemcastError::Model(
+                "mock embed failure configured for this input".to_owned(),
+            ));
+        }
+        Ok(texts
+            .iter()
+            .map(|t| {
+                if self.themes.is_empty() {
+                    byte_histogram(t)
+                } else {
+                    theme_vector(t, &self.themes)
+                }
+            })
+            .collect())
     }
 }
 
+/// The property names of an all-boolean object schema — the shape a fused
+/// classify asks for. `None` for any other schema (typed extraction), whose
+/// fields a bare yes/no mock has no business inventing values for.
+fn boolean_keys(schema: &Value) -> Option<Vec<String>> {
+    let properties = schema.get("properties")?.as_object()?;
+    if properties.is_empty() {
+        return None;
+    }
+    properties
+        .values()
+        .all(|field| field.get("type").and_then(Value::as_str) == Some("boolean"))
+        .then(|| properties.keys().cloned().collect())
+}
+
 const MOCK_EMBEDDING_DIM: usize = 16;
+
+/// One dimension per theme, set when the text mentions it. A text matching
+/// nothing lands on its own axis so it never silently joins a theme.
+fn theme_vector(text: &str, themes: &[String]) -> Embedding {
+    let mut v = vec![0.0_f32; MOCK_EMBEDDING_DIM];
+    let mut matched = false;
+    for (i, theme) in themes.iter().take(MOCK_EMBEDDING_DIM - 1).enumerate() {
+        if text.contains(theme.as_str()) {
+            v[i] = 1.0;
+            matched = true;
+        }
+    }
+    if !matched {
+        v[MOCK_EMBEDDING_DIM - 1] = 1.0;
+    }
+    v
+}
 
 fn byte_histogram(text: &str) -> Embedding {
     let mut v = vec![0.0_f32; MOCK_EMBEDDING_DIM];
@@ -162,6 +352,7 @@ mod tests {
             input: input.to_owned(),
             max_tokens: 64,
             schema,
+            logprobs: false,
         }
     }
 

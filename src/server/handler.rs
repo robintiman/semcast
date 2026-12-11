@@ -6,6 +6,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::catalog::TableProvider;
+use datafusion::sql::TableReference;
 use futures::sink::{Sink, SinkExt};
 use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::query::SimpleQueryHandler;
@@ -19,15 +21,51 @@ use tokio::sync::mpsc;
 
 use super::encode;
 use super::engine::{QueryEngine, StatementOutcome};
+use super::progress::ProgressEvent;
 use super::router::{self, Route};
 
 pub struct SemcastHandler {
     engine: Arc<QueryEngine>,
+    /// Tables this connection made with `CREATE TEMPORARY TABLE`, which the
+    /// shared context holds as plain tables (`sql::compat`), and the provider
+    /// each was bound to: dropped when the connection closes, unless the
+    /// name has been rebound since.
+    temporary: std::sync::Mutex<Vec<(TableReference, Arc<dyn TableProvider>)>>,
 }
 
 impl SemcastHandler {
     pub fn new(engine: Arc<QueryEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            temporary: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn remember_temporary_table(&self, statement: &str) {
+        let Some(name) = crate::sql::compat::temporary_table(statement) else {
+            return;
+        };
+        if let Ok(provider) = self.engine.context().table_provider(name.clone()).await {
+            self.temporary
+                .lock()
+                .expect("temporary tables poisoned")
+                .push((name, provider));
+        }
+    }
+
+    /// Drop the temporary tables this connection left behind.
+    async fn drop_temporary_tables(&self) {
+        let tables =
+            std::mem::take(&mut *self.temporary.lock().expect("temporary tables poisoned"));
+        let ctx = self.engine.context();
+        for (name, provider) in tables {
+            let current = ctx.table_provider(name.clone()).await;
+            if current.is_ok_and(|current| Arc::ptr_eq(&current, &provider))
+                && let Err(error) = ctx.deregister_table(name.clone())
+            {
+                tracing::warn!(%name, %error, "could not drop a temporary table");
+            }
+        }
     }
 }
 
@@ -46,6 +84,11 @@ impl SemcastServer {
         Self {
             handler: Arc::new(SemcastHandler::new(engine)),
         }
+    }
+
+    /// The connection has closed: drop what it held for itself.
+    pub async fn close(&self) {
+        self.handler.drop_temporary_tables().await;
     }
 }
 
@@ -72,6 +115,33 @@ impl SimpleQueryHandler for SemcastHandler {
         for statement in router::split_statements(query) {
             match router::classify(statement) {
                 Route::NoOp(tag) => responses.push(Response::Execution(Tag::new(tag))),
+                // This connection's default caps live in its own metadata,
+                // never in the shared context.
+                Route::SetCap(setting) => {
+                    router::apply_cap_setting(client.metadata_mut(), &setting);
+                    let tag = if crate::sql::head::leading_words(statement, 1) == ["RESET"] {
+                        "RESET"
+                    } else {
+                        "SET"
+                    };
+                    responses.push(Response::Execution(Tag::new(tag)));
+                }
+                Route::DiscardAll => {
+                    router::apply_cap_setting(client.metadata_mut(), &router::CapSetting::ResetAll);
+                    responses.push(Response::Execution(Tag::new("DISCARD ALL")));
+                }
+                Route::ShowCap(setting) => {
+                    let value = client
+                        .metadata()
+                        .get(setting)
+                        .cloned()
+                        .unwrap_or_else(|| "unlimited".to_owned());
+                    responses.push(encode::canned_response(setting, &value)?);
+                }
+                Route::SettingError(message) => {
+                    responses.push(Response::Error(error_info(message)));
+                    break;
+                }
                 Route::CannedTransactionIsolation => {
                     responses.push(encode::canned_response(
                         "transaction_isolation",
@@ -89,8 +159,31 @@ impl SimpleQueryHandler for SemcastHandler {
                         &super::pg_catalog::RELATION_DEPENDENCY_COLUMNS,
                     )?);
                 }
-                Route::Engine => match self.run_statement(client, statement).await? {
+                Route::Submit(job_sql) => {
+                    match self.submit(job_sql, router::caps_from_settings(client.metadata())) {
+                        Ok(response) => responses.push(response),
+                        Err(error) => {
+                            responses.push(Response::Error(error));
+                            break;
+                        }
+                    }
+                }
+                Route::CancelJob(id) => match self.cancel_job(&id) {
                     Ok(response) => responses.push(response),
+                    Err(error) => {
+                        responses.push(Response::Error(error));
+                        break;
+                    }
+                },
+                Route::JobError(message) => {
+                    responses.push(Response::Error(error_info(message)));
+                    break;
+                }
+                Route::Engine => match self.run_statement(client, statement).await? {
+                    Ok(response) => {
+                        self.remember_temporary_table(statement).await;
+                        responses.push(response);
+                    }
                     // Postgres aborts the rest of a multi-statement string
                     // on the first error.
                     Err(error) => {
@@ -121,26 +214,30 @@ impl SemcastHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let (events, mut progress) = mpsc::channel::<String>(16);
-        let mut execution = std::pin::pin!(self.engine.execute_statement(statement, events));
+        let (events, mut progress) = mpsc::channel::<ProgressEvent>(16);
+        let caps = router::caps_from_settings(client.metadata());
+        let mut execution = std::pin::pin!(
+            self.engine
+                .execute_statement_with_caps(statement, events, caps)
+        );
         let outcome = loop {
             tokio::select! {
                 biased;
                 outcome = &mut execution => break outcome,
-                line = progress.recv() => {
-                    if let Some(line) = line {
+                event = progress.recv() => {
+                    if let Some(event) = event {
                         // `send`, not `feed`: flush immediately so progress
                         // shows while the model runs.
                         client
-                            .send(PgWireBackendMessage::NoticeResponse(notice(&line)))
+                            .send(PgWireBackendMessage::NoticeResponse(notice(&event.line())))
                             .await?;
                     }
                 }
             }
         };
-        while let Ok(line) = progress.try_recv() {
+        while let Ok(event) = progress.try_recv() {
             client
-                .send(PgWireBackendMessage::NoticeResponse(notice(&line)))
+                .send(PgWireBackendMessage::NoticeResponse(notice(&event.line())))
                 .await?;
         }
         match outcome {
@@ -148,9 +245,45 @@ impl SemcastHandler {
                 Ok(Ok(encode::rows_response(&schema, &batches)?))
             }
             Ok(StatementOutcome::Command { tag }) => Ok(Ok(Response::Execution(Tag::new(&tag)))),
+            // The interactive path always targets memory.
+            Ok(StatementOutcome::Written { .. }) => {
+                unreachable!("interactive statements buffer in memory")
+            }
             Err(error) => Ok(Err(user_error(statement, &error))),
         }
     }
+
+    /// `SUBMIT <statement>` — register the job, spawn it, hand back its id
+    /// without waiting for any of the work.
+    fn submit(
+        &self,
+        statement: &str,
+        caps: crate::model::QueryCaps,
+    ) -> Result<Response, Box<ErrorInfo>> {
+        match self.engine.submit_with_caps(statement, caps) {
+            Ok(id) => encode::canned_response("job_id", &id).map_err(|e| error_info(e.to_string())),
+            Err(error) => Err(Box::new(user_error(statement, &error))),
+        }
+    }
+
+    fn cancel_job(&self, id: &str) -> Result<Response, Box<ErrorInfo>> {
+        let jobs = self
+            .engine
+            .jobs()
+            .ok_or_else(|| error_info("batch jobs are not enabled on this server"))?;
+        match jobs.cancel(id) {
+            Ok(()) => Ok(Response::Execution(Tag::new("CANCEL JOB"))),
+            Err(message) => Err(error_info(message)),
+        }
+    }
+}
+
+fn error_info(message: impl Into<String>) -> Box<ErrorInfo> {
+    Box::new(ErrorInfo::new(
+        "ERROR".to_owned(),
+        "XX000".to_owned(),
+        message.into(),
+    ))
 }
 
 fn notice(line: &str) -> NoticeResponse {

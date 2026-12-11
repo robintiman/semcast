@@ -5,15 +5,16 @@
 //! dbt needs it: the table materialization builds `<model>__dbt_tmp`, renames
 //! the live relation to `<model>__dbt_backup`, renames the temp into place,
 //! then drops the backup. Views rename through the same statement.
+//!
+//! This module only parses; [`crate::catalog::rename_relation`] applies the
+//! rename, carrying a saved definition over to the new name.
 
-use datafusion::execution::context::SessionContext;
 use datafusion::sql::TableReference;
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, Ident, ObjectName, ObjectNamePart, RenameTableNameKind, Statement,
 };
 use datafusion::sql::sqlparser::parser::Parser;
 
-use crate::Result;
 use crate::sql::SemcastDialect;
 
 /// A parsed rename. Postgres keeps a renamed relation in its original schema
@@ -51,16 +52,7 @@ pub fn parse_rename(query: &str) -> Option<RenameTable> {
     Some(RenameTable { from, to })
 }
 
-/// Swap the provider from one name to the other. Errors if `from` is unknown
-/// or `to` is taken, matching Postgres.
-pub async fn apply_rename(ctx: &SessionContext, rename: &RenameTable) -> Result<()> {
-    let provider = ctx.table_provider(rename.from.clone()).await?;
-    ctx.deregister_table(rename.from.clone())?;
-    ctx.register_table(rename.to.clone(), provider)?;
-    Ok(())
-}
-
-fn table_reference(name: &ObjectName) -> Option<TableReference> {
+pub(crate) fn table_reference(name: &ObjectName) -> Option<TableReference> {
     let parts: Vec<String> = idents(name).map(normalize).collect();
     match parts.as_slice() {
         [table] => Some(TableReference::bare(table.clone())),

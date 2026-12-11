@@ -16,7 +16,7 @@
 
 <div align="center">
   <p align="center">
-    A semantic SQL query engine you connect to with any Postgres client.
+    A semantic SQL query engine you connect to with a Postgres client.
     <br />
     <br />
     <a href="https://github.com/robintiman/semcast/issues/new?labels=bug">Report Bug</a>
@@ -37,13 +37,19 @@ typed fields from it, index it by similarity.
 
 Pick a provider:
 
-* **Anthropic** (default for completions) — `export ANTHROPIC_API_KEY=...`;
-  defaults to Haiku, the right tier for one-word verify calls. No embeddings,
-  so pair with Ollama or Voyage to index.
-* **Voyage** (default for embeddings) — `export VOYAGE_API_KEY=...`; hosted
-  embeddings for the semantic index.
-* **Ollama** (local, free) — `ollama pull gemma4:e4b` plus `nomic-embed-text`.
-  Select with `--provider ollama --embed-provider ollama`.
+* **Ollama** (default, local, free) — `ollama pull qwen3.8:27b` plus
+  `nomic-embed-text`. Completions and embeddings, no API key. The default
+  model is 17 GB and wants about 24 GB of memory at the default 32k context;
+  on a smaller machine pass `--model gemma4:e4b`.
+* **Anthropic** — `export ANTHROPIC_API_KEY=...`; defaults to `claude-haiku-5-5`, the right
+  tier for one-word verify calls. No embeddings, so pair with Ollama or Voyage
+  to index. Select with `--provider anthropic`.
+* **Voyage** — `export VOYAGE_API_KEY=...`; hosted embeddings for the semantic
+  index. Select with `--embed-provider voyage`.
+* **OpenAI-compatible** (OpenAI, Azure, vLLM, llama.cpp, LiteLLM, Bedrock,
+  Vertex) — `--provider openai --model <name>`, plus `--openai-base-url` for
+  anything but OpenAI. Key in `OPENAI_API_KEY` (optional for a local server).
+  Embeds with `--embed-provider openai --openai-embed-model <name>`.
 
 ### Installation
 
@@ -55,16 +61,16 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/robintiman/semcast/rele
 
 Or download a tarball from the
 [latest release](https://github.com/robintiman/semcast/releases/latest).
-Then start the server and connect with any Postgres client:
+Then start the server and connect with a Postgres client:
 
 ```sh
-semcast serve                                             # Anthropic + Voyage
-semcast serve --provider ollama --embed-provider ollama   # fully local
+semcast serve                                                 # fully local (Ollama)
+semcast serve --provider anthropic --embed-provider voyage    # hosted
 psql -h 127.0.0.1 -p 5433
 ```
 
-`semcast serve --help` lists the knobs: `--port` (5433), `--provider`,
-`--model`, `--embed-provider`, `--embed-model`, `--ollama-url`, `--index-dir`.
+Simple query protocol only for now: `psql` works; DBeaver, JDBC and Grafana
+need the extended protocol (on the [roadmap](#roadmap)).
 
 Build from source:
 
@@ -75,11 +81,59 @@ cargo test                                         # full suite, no network
 cargo test --test live_ollama -- --ignored         # end-to-end against local Ollama
 ```
 
+### Configuration
+
+Flags of `semcast serve`:
+
+| Flag | Default | |
+|------|---------|---|
+| `--host` | `127.0.0.1` | listen address |
+| `--port` | `5433` | leaves a local Postgres on 5432 alone |
+| `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
+| `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
+| `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
+| `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
+| `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
+| `--embed-model` | `nomic-embed-text` | Ollama embedding model |
+| `--voyage-model` | `voyage-4-large` | Voyage embedding model |
+| `--openai-base-url` | `https://api.openai.com/v1` | any OpenAI-compatible API; Azure: `https://<resource>.openai.azure.com/openai/v1`. Its host and path (less a trailing `/v1`) are part of the cached model id |
+| `--openai-auth-header` | `Authorization` | header for `OPENAI_API_KEY`: bearer token, or the raw key in any other header (Azure: `api-key`) |
+| `--openai-embed-model` | — | required with `--embed-provider openai` |
+| `--ollama-url` | `http://localhost:11434` | |
+| `--ollama-num-ctx` | `32768` | context Ollama is asked for, in tokens; a longer input fails its row instead of being silently truncated. Raise it for long documents (memory grows with it) |
+| `--store` | memory only | SQLite file; see [Persistence](#persistence) |
+| `--jobs-dir` | temp dir | batch job state and results |
+| `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
+| `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
+| `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
+
+### Persistence
+
+Set `--store semcast.db` to keep state across restarts:
+
+* **Verdicts.** One paid for once is free after the restart.
+* **Definitions.** Databases, schemas, external tables, views, semantic types,
+  semantic indexes and semantic columns come back.
+* **Indexes** come back without re-embedding: their vectors are kept in the
+  same file, keyed by the embedding model, so changing `--model` keeps them
+  and changing `--embed-model` needs a new `CREATE SEMANTIC INDEX`. An index
+  saved by v0.4.1 or earlier, which keyed them by the chat model, is rebuilt
+  once on restore. Set `--jobs-dir` to a directory that outlives the temp dir to
+  keep job results too.
+* **Not kept:** in-memory tables (`CREATE TABLE ... AS`) and the views and
+  indexes over them.
+
+A view must read files by absolute path (`FROM '/data/t.csv'`) or through an
+external table. A definition that fails to restore, such as a table whose file
+is gone or a view whose table was dropped, is logged and kept until the name
+is defined again or dropped (`DROP ... IF EXISTS`).
+
 ## Usage
 
 ### SQL reference
 
-Everything semcast adds to SQL. All other SQL is DataFusion, unchanged. See full SQL reference [here](https://datafusion.apache.org/user-guide/sql/index.html).
+Everything semcast adds to SQL. All other SQL is DataFusion, unchanged: see
+[DataFusion's SQL reference](https://datafusion.apache.org/user-guide/sql/index.html).
 
 #### `MEANS`
 
@@ -87,15 +141,215 @@ Everything semcast adds to SQL. All other SQL is DataFusion, unchanged. See full
 <text_column> MEANS '<natural-language condition>'
 ```
 
-True when a model reading the text would say the condition holds. Allowed
-only as a top-level `AND` conjunct of `WHERE`. Any predicates in the same `WHERE` run first, so the model only sees
-their survivors.
+True when a model reading the text would say the condition holds. As a
+top-level `AND` conjunct of `WHERE` it filters, and only there can it prune
+(index, scorer, `WITH RECALL`). Other predicates in the same `WHERE` run
+first, so the model only sees their survivors.
 
 ```sql
 SELECT meeting_id, title FROM meetings
 WHERE held_at >= CAST('2026-01-01' AS TIMESTAMP)
   AND transcript MEANS 'discussed the launch of offline sync in Atlas';
 ```
+
+A question asked before is answered from the store first: every row whose
+verdict is stored skips the model, a stored match is never pruned by the index,
+and a stored full-text answer beats the excerpt-based check an index under
+`WITH RECALL` would otherwise run. `EXPLAIN` shows the lookup (`StoreLookupExec: ask=…`), and the progress
+notice says how many rows the store answered.
+
+`EXPLAIN` also prices each `MEANS` filter before it runs: on its verify line,
+`expect, before stored answers, ~N verify calls (P% reach verify, from
+history) + L labels, session model ~$X at list price`. The share reaching
+verify comes from the filter's last calibration on that column; with no
+history it is the ceiling, every row. It can't know which rows the store
+already holds, so a repeat query usually costs less. An index with a scorer
+shows verify-equivalent calls (scorer calls weighted in), and only the
+session model is priced.
+
+Several `MEANS` in one `WHERE` are ordered by what they cost, not by the order
+you wrote them: one whose column has a semantic index prunes for free, so it
+runs before one that pays for every row. Among the rest, the store remembers
+how often each condition matched and how long its texts were, so the one that
+drops the most rows per call runs first. With no history, written order
+stands. History grows as queries run, so `EXPLAIN` shows the order a query
+would use now, and a later run may choose another.
+
+Several over the *same* column are asked in **one call per row** instead of one
+call per predicate per surviving row — the same fusion a `CASE` gets. An
+indexed column keeps its stack instead, since pruning rows beats a floor of one
+call each. Fused verdicts are cached under their own key, so a query that fuses
+does not reuse verdicts cached by a single-condition query.
+
+Under a `LIMIT` with no `ORDER BY`, a single `MEANS` filter stops asking once
+it has the rows: each partition asks twice the limit plus any offset (at least
+32 rows), then twice as many each round until enough match. `ORDER BY … LIMIT`
+still asks every row, since the top row can be any of them, and so does a
+`MEANS` fused with another `MEANS` or under `NOT`, `OR` or `CONFIDENCE()`.
+
+`MEANS` also works anywhere else an expression does: under `NOT` or `OR`, as a
+`GROUP BY` key, inside an aggregate or window function. There it can't prune,
+so every row reaching it is asked; `EXPLAIN` shows the cost. In
+`a OR x MEANS '…'`, rows `a` already matches skip the model. Text that is NULL
+has no verdict (NULL, as with `LIKE`), so `NOT` doesn't keep it.
+
+```sql
+SELECT id FROM tickets
+WHERE priority = 'urgent' OR body MEANS 'threatens to cancel';
+
+SELECT CASE WHEN body MEANS 'customer is angry' THEN 'angry' ELSE 'calm' END
+         AS mood, count(*)
+FROM tickets GROUP BY 1;
+```
+
+Refused, because the `MEANS` would have to stay inside a join — compute it as
+a column in a subquery first:
+
+* on the kept side of an outer join's `ON` (`t` in
+  `t LEFT JOIN c ON … AND t.body MEANS …`);
+* inside a correlated subquery (`EXISTS`, `IN`) that reads the outer query's
+  columns or shares an `OR` with the correlation.
+
+`UPDATE` and `DELETE` refuse `MEANS`, `CONFIDENCE()` and subqueries in their
+`WHERE` (DataFusion would apply them to every row). Keep the other rows
+instead:
+
+```sql
+CREATE TABLE open_tickets AS SELECT * FROM tickets
+WHERE id NOT IN (SELECT id FROM tickets WHERE body MEANS 'resolved');
+```
+
+#### `CREATE SEMANTIC INDEX`
+
+```sql
+CREATE SEMANTIC INDEX ON <table>(<column>);
+```
+
+Chunks each value, embeds the chunks, keeps the vectors in the store (or in
+memory without `--store`), and gives `MEANS`
+a cheap stage: one embedding call per query prunes non-candidates by vector
+similarity, and the verify model reads only the survivors. Under `WITH
+RECALL` it may read each survivor's top-3 chunks instead of the whole
+document (see below). Optional, but highly recommended: without one,
+`MEANS` asks about every row, `RELEVANCE TO` scores every row, and `GROUP BY
+MEANING OF` and `SEMANTIC DISTINCT ON` embed the column at query time.
+
+No `DROP` or `REFRESH` yet: run it again to rebuild after a load.
+
+#### `MEANS` in a `SELECT` list
+
+```sql
+<text_column> MEANS '<condition>'                    -- a boolean column
+CASE WHEN <text_column> MEANS '<condition>' THEN ... -- a label
+```
+
+The same operator, used to label rather than to filter. Every condition over
+one column is fused into **one model call per row**, so a three-branch `CASE`
+costs what a one-branch one does. `CASE` semantics are unchanged:
+first-match-wins, `ELSE`, and a failed row falls through instead of failing the
+query.
+
+Ordinary `WHEN` conditions before the first `MEANS` branch run first — rows
+they already claimed cost nothing.
+
+```sql
+SELECT id, CASE WHEN status = 'closed'             THEN 'archived'
+                WHEN body MEANS 'customer is angry' THEN 'escalate'
+                WHEN body MEANS 'asks about pricing' THEN 'sales'
+                ELSE 'other' END AS route
+FROM tickets;
+
+SELECT id, body MEANS 'customer is angry' AS is_angry FROM tickets;
+```
+
+Each column answers exactly what the same `MEANS` answers in a `WHERE`, so
+verdicts are shared: filter first and label after, and the labelling is free.
+No index is used — labelling every row prunes nothing.
+
+#### `CONFIDENCE()`
+
+```sql
+CONFIDENCE(<text_column> MEANS '<condition>')   -- a DOUBLE in [0, 1]
+```
+
+The model's probability that the `MEANS` holds, read from its yes/no answer.
+Goes wherever `MEANS` does. One model call per row,
+never fused, and shared with the same `MEANS` in a `WHERE`: whichever runs
+first pays.
+
+```sql
+SELECT id, CONFIDENCE(body MEANS 'customer is angry') AS anger
+FROM tickets
+WHERE CONFIDENCE(body MEANS 'customer is angry') > 0.8
+ORDER BY anger DESC;
+```
+
+NULL when the text is NULL, the call fails, or the provider reports no
+probabilities (Ollama does; Anthropic and OpenAI's reasoning models don't). `ORDER BY … DESC` puts NULLs
+first; add `NULLS LAST`. Not to be confused with `WITH CONFIDENCE`, which
+qualifies a recall target.
+
+#### Semantic columns
+
+```sql
+ALTER TABLE <table> ADD SEMANTIC COLUMN <name> AS (<text_column> MEANS '<condition>');
+ALTER TABLE <table> DROP SEMANTIC COLUMN [IF EXISTS] <name>;
+REFRESH SEMANTIC COLUMN <table>(<name>);
+EXPLAIN REFRESH SEMANTIC COLUMN <table>(<name>);
+```
+
+A named `MEANS`, read like any column. Nothing is stored in the table: reading
+the column asks the question for every row that has no stored answer yet, and
+the answers are kept, so the second read is free. It is the same question as
+the `MEANS` it names — `WHERE angry` plans exactly like
+`WHERE body MEANS 'the customer is angry'`, index and all, and either pays for
+the other. `REFRESH` pays ahead of time, for every row.
+
+```sql
+ALTER TABLE tickets ADD SEMANTIC COLUMN angry AS (body MEANS 'the customer is angry');
+SELECT id, angry FROM tickets;
+SELECT count(*) FROM tickets WHERE angry;
+```
+
+`EXPLAIN REFRESH` shows the bill before you pay it, asking the model nothing:
+rows, distinct texts, how many the store already answers, how many would be
+asked, the estimated tokens, and the estimated cost at the model's list price
+(NULL for a model semcast has no price for; $0 for Ollama or an OpenAI-compatible server on localhost; a fallback chain at
+its first model's price). Estimates: four characters a token, each answer at
+its output cap (an upper bound), list prices as of `prices_as_of`, no batch or
+cache discounts. A text that repeats within a batch is asked once.
+
+Saved with `--store` on a saved table, and dropped with its table. Writes go
+to the table underneath: `INSERT` names its columns (`INSERT INTO tickets (id,
+body) ...`), since a semantic column has no value to give; `UPDATE` can't set
+one; and `DELETE`/`UPDATE` can't filter on one, as they can't on `MEANS`.
+
+#### Refreshing a view
+
+```sql
+REFRESH SEMANTIC VIEW <view>;
+EXPLAIN REFRESH SEMANTIC VIEW <view>;
+```
+
+Any view that asks a semantic question can be paid for ahead of time, so a
+dashboard reading it gets stored answers. `REFRESH` reads the view to the
+end, asking what the store hasn't answered; the next read of the same rows
+asks nothing.
+
+```sql
+CREATE VIEW angry AS SELECT id FROM tickets WHERE body MEANS 'the customer is angry';
+EXPLAIN REFRESH SEMANTIC VIEW angry;
+REFRESH SEMANTIC VIEW angry;
+```
+
+`EXPLAIN REFRESH` asks nothing and returns one row per question the view
+asks (`MEANS`, a `CASE` label, `CONFIDENCE`), with the column it reads and
+the same counts and estimates as a semantic column's. It is an upper bound:
+it counts every text of that column, as if no filter came before the
+question, so after a refresh `to_ask` stays above zero by the texts that
+filter skipped. A question over a computed expression shows NULL counts, as
+do `RELEVANCE TO`, `MEANING OF`, `SEMANTIC DISTINCT ON` and `CAST`, whose cost
+isn't one yes/no per text; they are listed, and a refresh pays for them.
 
 #### `WITH RECALL`
 
@@ -107,22 +361,223 @@ Requires a `MEANS`. Calibrates the index-pruning
 threshold instead of guessing it. The scan labels a sample of surviving rows and sets the floor so
 the given fraction of true matches survive. Without it, thresholds are best-effort.
 
+The labels also train a small classifier over vectors the index already
+holds, and the scan thresholds its probability instead of raw similarity — no
+extra embedding or model call. Too few labels, or all one class, and it falls
+back to similarity.
+
+The target covers the whole funnel, not just the floor. On an indexed column
+verify reads each row's best chunks, so calibration also asks that chunked
+question of every sampled match (one call each): a match it misses, or fails
+on, counts as lost. If chunks lose too many matches to meet the target,
+verify reads the full text for that query, and the progress notice says so.
+Without `WITH RECALL` nothing measures that loss, so verify always reads the
+full text.
+
+The target is the statement's. With several `MEANS` filters that can lose
+matches (an index or a scorer under each), each gets an equal share of the
+allowed loss: `WITH RECALL 0.9` over two such filters asks 0.95 of each, and
+`WITH CONFIDENCE` is split the same way. A filter verified on full text loses
+nothing and takes no share. `EXPLAIN` shows each filter's share. Once every
+such filter has been calibrated before, the shares follow how much each one
+pruned at each recall level: the loss goes where giving up recall drops the
+most rows, and a filter whose pruning barely changes keeps its full recall.
+Under `WITH CONFIDENCE` the shares stay equal: the history is a point
+estimate, and a certified floor is stricter. Because history grows, a
+repeated query may split differently, and return different rows, than its
+first run did, always within the target. A view
+can't carry `WITH RECALL`; put it on the query that reads the view.
+
 ```sql
 SELECT meeting_id FROM meetings
 WHERE transcript MEANS 'discussed offline sync'
 WITH RECALL 0.9;
 ```
 
-#### `CREATE SEMANTIC INDEX`
+No index on the column? Start the server with `--scorer-model <small
+model>` and `WITH RECALL` uses it instead: the scorer reads every row and
+gives its P("yes"), the main model labels a sample, and only rows above the
+calibrated floor reach the main model. A row the scorer can't score is
+verified anyway. Without `WITH RECALL` the scorer is never asked.
+
+A column with both an index and a scorer gets one funnel: the index floor,
+then the scorer's, chosen together on one sample. The pair that meets the
+target at the least expected cost wins: a strong index may need no scorer,
+and a weak one can let the scorer do the pruning. `EXPLAIN` shows `then
+scorer=… (floors chosen jointly)`.
+
+#### `WITH CONFIDENCE`
 
 ```sql
-CREATE SEMANTIC INDEX ON <table>(<column>);
+<statement> WITH RECALL <fraction> WITH CONFIDENCE <fraction>
 ```
 
-Chunks each value, embeds the chunks into a Lance dataset, and gives `MEANS`
-a cheap stage: one embedding call per query prunes non-candidates by vector
-similarity, and the verify model reads each survivor's top-3 chunks instead
-of the whole document. Optional but highly recommended. 
+Requires a `WITH RECALL`. Turns the target from a point estimate on the sample
+into a bound certified for the population: the floor is the highest whose
+exact (Clopper–Pearson) lower bound on recall clears the target. Recall only
+falls as the floor rises, so picking the floor from the same sample needs no
+correction; drawing more labels does, so each tranche is tested at a share
+of the confidence. A certified target thresholds raw similarity: the learned
+proxy halves the labels a bound can use, so it is tried only for an estimate,
+and only when it ranks better than similarity on the labels it trains on.
+
+Certifying costs more and prunes less — that is the trade. The sample grows a
+tranche at a time until the bound clears, and if it never does, the funnel
+widens to keep every match it can rather than reporting a number it cannot
+defend. `EXPLAIN` says which promise a plan makes: *estimated* or *certified
+at*.
+
+`WITH RECALL 1 WITH CONFIDENCE …` is rejected — no finite sample proves that
+every match survives. Ask for 0.99.
+
+```sql
+SELECT meeting_id FROM meetings
+WHERE transcript MEANS 'discussed offline sync'
+WITH RECALL 0.9 WITH CONFIDENCE 0.95;
+```
+
+A sample without a single match certifies nothing: the stage keeps labeling,
+up to 256 rows, then prunes nothing.
+
+#### `WITH MAX_CALLS`, `WITH MAX_COST`
+
+```sql
+<statement> WITH MAX_CALLS <n>
+<statement> WITH MAX_COST '<$x>'
+SET semcast.max_calls = <n>;        -- this connection's default
+SET semcast.max_cost = '<$x>';      -- RESET to clear
+```
+
+Hard caps on what one statement sends to models: completions, scorer calls,
+calibration labels and embeddings alike. Stored answers and requests merged
+onto one in flight are free. A request past the cap fails the statement
+(`budget exceeded: …`) instead of shortening its result; answers it paid for
+stay stored, so a rerun resumes. Calls never pass the cap; cost may pass it by
+the input-token estimate error of requests in flight. `MAX_COST` needs a list
+price for the model, and refuses one without. `EXPLAIN` flags an estimate over
+the cap; the progress NOTICE shows spend. Composes with the other clauses, in
+any order; `SUBMIT` carries both. Caps `CREATE SEMANTIC INDEX` and `REFRESH
+SEMANTIC VIEW/COLUMN` too. `DISCARD ALL` clears the connection defaults.
+
+```sql
+SELECT id FROM tickets WHERE body MEANS 'the customer is angry'
+WITH RECALL 0.9 WITH MAX_CALLS 500 WITH MAX_COST '$0.50';
+```
+
+#### `RELEVANCE TO`
+
+```sql
+ORDER BY <text_column> RELEVANCE TO '<natural-language query>' LIMIT <k>
+relevance(<text_column>, '<natural-language query>')   -- the score, as a value
+```
+
+Orders rows by how well the text answers the query, best first: the model
+scores each row 0–1. `LIMIT` is required.
+
+With a semantic index, two stages: the index picks 4× `k` candidates (at
+least 32) by similarity, then one model call each scores their best chunks.
+Cost tracks `k`, not the table, and the result is an approximate top-`k`: an
+indexed row the index didn't surface as a candidate can't win. A row added
+after the index was built is scored on its full text, one call each, until
+the index is rebuilt.
+
+Without an index (or over a computed expression), every row is scored on its
+full text: one model call per distinct text, an exact top-`k`.
+
+A NULL text, or a row the model failed to score, gets a NULL score, which
+sorts last unless the query says `NULLS FIRST`: ordered by the `RELEVANCE
+TO`/`relevance()` itself, by a select-list alias of an expression over it,
+or by such an alias from a subquery or CTE in the `FROM`. Ordering by
+position (`ORDER BY 2`) or across a `UNION` takes SQL's default; write
+`NULLS LAST` there. An index is found by table name: rank `FROM meetings`,
+not `FROM meetings m … m.transcript`, or every row is scored on its full
+text.
+
+```sql
+SELECT meeting_id, title FROM meetings
+ORDER BY transcript RELEVANCE TO 'offline sync' LIMIT 10;
+
+SELECT meeting_id, relevance(transcript, 'offline sync') AS score
+FROM meetings ORDER BY score DESC LIMIT 10;
+```
+
+The two forms are the same plan; `relevance()` also makes the score a value
+you can select. A bare `ORDER BY relevance(...)` sorts best-first — write
+`ASC` for worst-first.
+
+#### `GROUP BY MEANING OF`
+
+```sql
+GROUP BY MEANING OF <text_column> [INTO <k>] [AS <label>]
+meaning_of(<text_column> [, <k>])   -- the label, as a value
+```
+
+Groups rows by what they are about, when you don't already know the
+categories. Two stages: each document's vector (the mean of its chunks') is
+clustered, then one model call per group reads its most central documents
+and names it. Model cost tracks the number of groups, not rows.
+
+A semantic index supplies the vectors it already paid for. Without one (or
+over a computed column), the column is embedded the same way (the session's
+embedder, default chunking), and the chunk vectors are stored, so the next
+query reads them back. The groups match an index's built with those
+defaults; an index changes the cost.
+
+`INTO k` fixes the group count; without it, semcast sweeps a few values and
+keeps the best-separated. Clustering is seeded, so the same corpus always
+gives the same groups. The operator blocks — which group a row belongs to is
+a fact about the whole table.
+
+```sql
+SELECT topic, count(*) FROM meetings
+GROUP BY MEANING OF transcript INTO 8 AS topic;
+```
+```
+         topic                | count
+------------------------------+-------
+ Billing errors and refunds   |     3
+ Offline sync launch timing   |     3
+```
+
+`AS` names the label column so the `SELECT` list can use it. Rows the index
+hasn't seen are embedded for the query and join a group (if that embedding
+fails, they get a NULL label and the NOTICE says so); a NULL text gets a NULL
+label rather than disappearing. Use `ONEOF` on a
+[semantic type](#create-semantic-type) instead when you already know the
+categories — it's one call per row.
+
+#### `SEMANTIC DISTINCT ON`
+
+```sql
+SELECT SEMANTIC DISTINCT ON (<text_column>) ... [WITH SIMILARITY <fraction>]
+```
+
+Collapses rows that say the same thing. The cheapest thing semcast does —
+**no model calls at all**: document vectors say how alike two documents are,
+and "duplicate" is a threshold on that.
+
+`WITH SIMILARITY` sets that threshold, defaulting to `0.9`. Higher is
+stricter. Otherwise this is Postgres's `DISTINCT ON`: one row survives per
+group, and `ORDER BY` decides which.
+
+```sql
+SELECT SEMANTIC DISTINCT ON (body) id, body FROM notes
+WITH SIMILARITY 0.8;
+```
+```
+ id |                     body
+----+----------------------------------------------
+  1 | my refund has still not arrived
+  4 | the product launch slipped to the fourth quarter
+  5 | an outage took the dashboard down for an hour
+```
+
+With a semantic index, the vectors it paid for are read back; without one
+(or over a computed column), the column is embedded the way an index would
+be, and the chunk vectors are stored for the next query; if the embedder
+fails, the query fails. Rows an index hasn't seen are embedded for the query
+too; if that fails, they fall back to exact-match dedupe rather than being
+collapsed on a guess — duplicates stay in, never data out.
 
 #### `CREATE SEMANTIC TYPE`
 
@@ -149,6 +604,8 @@ semcast synthesizes the prompt and constrains decoding.
 Fields are extracted independently. `TOGETHER` groups (two or more fields) are generated in
 one shot, never pruned apart.
 
+Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+
 #### `CAST` and `EXTRACT`
 
 ```sql
@@ -166,12 +623,36 @@ SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;
 SELECT EXTRACT(products TEXT[] 'product names discussed' FROM transcript) FROM meetings;
 ```
 
+#### `SUBMIT`, `CANCEL JOB`, `job_result()`
+
+```sql
+SUBMIT <statement>                 -- returns a job_id
+SELECT ... FROM semcast_jobs       -- status, rows, model_calls, progress, error, ...
+SELECT * FROM job_result('<job_id>')
+CANCEL JOB '<job_id>'
+```
+
+Runs one statement detached from the connection, so a dropped link doesn't
+throw away model calls already made. `status` is `queued`, `running`,
+`succeeded`, `failed`, `cancelled` or `interrupted`.
+
+Results are Parquet under `--jobs-dir`, so they never have to fit in memory
+and finished jobs stay queryable across restarts. `--max-concurrent-jobs`
+caps how many run at once; the rest wait in `queued`. Set it to what your
+provider serves concurrently — against a single local model, more jobs is
+slower, not faster.
+
+A restart marks a job still in flight as `interrupted` rather than re-running
+it: a job can be a CTAS or `CREATE SEMANTIC INDEX` that already partly
+applied, so resuming is not idempotent and stays your call.
+
 ### Examples
 
-**Ingest** 
+**Ingest**
 
-Local Parquet and CSV, mount them as tables, or materialize into memory. Paths resolve on
-the server. Object storage (s3) is on the roadmap.
+Query local Parquet and CSV by path, mount them as tables, or materialize
+them into memory. Paths resolve on the server. Object storage (s3) is on the
+roadmap.
 
 ```sql
 SELECT * FROM 'data/meetings.parquet';
@@ -189,7 +670,7 @@ CREATE TABLE mem AS SELECT * FROM 'data/meetings.csv';
 CREATE SEMANTIC INDEX ON meetings(transcript);
 ```
 
-**Query** 
+**Query**
 
 The date filter runs free, the index prunes by similarity, the
 model verifies the few survivors.
@@ -220,7 +701,7 @@ FROM meetings
 WHERE transcript MEANS 'discussed the launch of offline sync in Atlas';
 ```
 
-**Persist** 
+**Persist**
 
 Save results as tables or files:
 
@@ -232,10 +713,39 @@ CREATE TABLE launches AS
 COPY launches TO 'out/launches.parquet' STORED AS PARQUET;
 ```
 
+**Run it as a batch job**
+
+A `MEANS` predicate is one model call per surviving row, and
+`CREATE SEMANTIC INDEX` embeds a whole corpus — runs that take minutes to
+hours. `SUBMIT` detaches the work from the connection, so a dropped link
+doesn't throw away model calls already made:
+
+```sql
+SUBMIT SELECT meeting_id, title FROM meetings
+       WHERE transcript MEANS 'discussed the launch of offline sync in Atlas'
+       WITH RECALL 0.9;
+```
+```
+         job_id
+-------------------------
+ job_1753711331000_0000
+```
+
+Disconnect, come back later, and poll with ordinary SQL — `semcast_jobs` is a
+real table, so it filters, sorts, and joins like any other:
+
+```sql
+SELECT status, rows, model_calls, progress
+FROM semcast_jobs
+WHERE job_id = 'job_1753711331000_0000';
+
+SELECT * FROM job_result('job_1753711331000_0000');
+```
+
 **dbt**
 
-Stock `dbt-postgres` — no adapter to install. Set `dbname: datafusion`, the
-catalog dbt qualifies every relation with:
+Stock `dbt-postgres`, no adapter. Set `dbname: datafusion`, the catalog dbt
+qualifies every relation with:
 
 ```yaml
 semcast:
@@ -250,7 +760,7 @@ semcast:
       password: ""
 ```
 
-`MEANS` goes straight in a model:
+Semcast syntax goes straight in a model:
 
 ```sql
 select meeting_id, title
@@ -260,29 +770,46 @@ where transcript MEANS 'discussed launching offline sync in Atlas'
 
 Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral/incremental
 (`append`). Not yet: `docs generate` (needs the full `pg_catalog`), the
-`delete+insert` and `merge` incremental strategies (DataFusion drops subquery
-predicates in `DELETE`/`UPDATE`, so semcast refuses them rather than rewrite
-every row). Tables live in server memory — restarting drops them.
+`delete+insert` and `merge` incremental strategies (semcast refuses
+`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+are gone after a restart; views and external tables come back with
+`--store`, and so do verdicts, so a rebuild asks the model nothing it
+already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
+refuses a table that has a semantic index or saved semantic columns.
 
 ## Roadmap
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
-- [x] `CREATE SEMANTIC INDEX` on Lance — vector pre-filter stage
+- [x] `CREATE SEMANTIC INDEX` — vector pre-filter stage, vectors kept in the store
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
 - [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
 - [x] Ingestion — Parquet/CSV on disk: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
-- [x] dbt — stock `dbt-postgres` against the `pg_catalog` shim: `run`, `test`, `seed`, `snapshot`
-- [ ] Persistent, cross-session verdict cache
+- [x] Batch jobs — `SUBMIT` a statement, poll `semcast_jobs`, read `job_result()`
+- [x] Persistent, cross-session verdict cache and catalog — `--store`
+- [x] Rank — `ORDER BY … RELEVANCE TO … LIMIT k` and `relevance()`: with an
+      index, similarity picks the candidates and a rerank pass orders them;
+      without one, every row is scored
+- [x] Classify — `MEANS` in a `SELECT` list or a `CASE` branch, all branches
+      fused into one model call per row
+- [x] Semantic columns — `ALTER TABLE … ADD SEMANTIC COLUMN … AS (… MEANS …)`,
+      a named question whose answers are stored; `REFRESH SEMANTIC COLUMN`
+- [x] View refresh — `[EXPLAIN] REFRESH SEMANTIC VIEW v`: pay ahead for every
+      semantic question a view asks, or quote it first
+- [x] `CONFIDENCE(… MEANS …)` — the model's P("yes") as a column, sharing the
+      `MEANS` cache
+- [x] Cluster — `GROUP BY MEANING OF … INTO k`, one model call per group,
+      auto-`k` by silhouette sweep
+- [x] Semantic dedupe — `SEMANTIC DISTINCT ON … WITH SIMILARITY`, no model
+      calls at all
+- [x] dbt — stock `dbt-postgres` against a `pg_catalog` shim: `run`, `test`,
+      `seed`, `snapshot`
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result
 - [ ] Eval harness — calls saved and recall vs. the LLM-on-every-row baseline
 - [ ] Extended protocol (DBeaver, Grafana, JDBC)
 - [ ] Object storage (s3)
-- [ ] Classify / rank / cluster — semantic `CASE`, `GROUP BY MEANING OF`,
-      `SEMANTIC DISTINCT`, and `ORDER BY … RELEVANCE TO … LIMIT k` as a two-stage
-      funnel: index similarity picks the candidates, a rerank pass orders them
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product
@@ -293,7 +820,7 @@ every row). Tables live in server memory — restarting drops them.
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)
       instead of parallel `T[]` fields; `LEVEL` ordering semantics
-- [ ] `BUDGET` — hard cost caps per query
+- [x] `BUDGET` — hard cost caps per query (`WITH MAX_CALLS`, `WITH MAX_COST`)
 
 Want something moved up? [Open an issue](https://github.com/robintiman/semcast/issues).
 
@@ -323,18 +850,7 @@ Project Link: [https://github.com/robintiman/semcast](https://github.com/robinti
 
 * [LOTUS](https://github.com/lotus-data/lotus) — pioneered the calibrated-cascade technique
 * [Apache DataFusion](https://datafusion.apache.org/) — the query engine semcast extends
-* [Lance](https://lancedb.github.io/lance/) — backs the semantic index
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[contributors-shield]: https://img.shields.io/github/contributors/robintiman/semcast.svg?style=for-the-badge
-[contributors-url]: https://github.com/robintiman/semcast/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/robintiman/semcast.svg?style=for-the-badge
-[forks-url]: https://github.com/robintiman/semcast/network/members
-[stars-shield]: https://img.shields.io/github/stars/robintiman/semcast.svg?style=for-the-badge
-[stars-url]: https://github.com/robintiman/semcast/stargazers
-[issues-shield]: https://img.shields.io/github/issues/robintiman/semcast.svg?style=for-the-badge
-[issues-url]: https://github.com/robintiman/semcast/issues
-[license-shield]: https://img.shields.io/github/license/robintiman/semcast.svg?style=for-the-badge
-[license-url]: https://github.com/robintiman/semcast/blob/main/LICENSE
 [bug-url]: https://github.com/robintiman/semcast/issues/new?labels=bug
 [feature-url]: https://github.com/robintiman/semcast/issues/new?labels=enhancement
