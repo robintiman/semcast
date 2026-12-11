@@ -83,6 +83,11 @@ impl QueryEngine {
         self
     }
 
+    /// The session every connection shares.
+    pub fn context(&self) -> &Arc<SessionContext> {
+        &self.ctx
+    }
+
     pub fn jobs(&self) -> Option<&Arc<JobRegistry>> {
         self.jobs.as_ref()
     }
@@ -193,6 +198,12 @@ impl QueryEngine {
             },
             None => match crate::plan(&self.ctx, sql).await? {
                 Planned::Plan(plan, _) => *plan,
+                Planned::Rename(_) => {
+                    return Ok(Shape {
+                        parameters: HashMap::new(),
+                        columns: None,
+                    });
+                }
                 Planned::SemanticDdl(ddl, _) => {
                     use crate::sql::ddl::SemanticDdl;
                     let columns = match ddl {

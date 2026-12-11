@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use datafusion::common::TableReference;
 use datafusion::dataframe::DataFrame;
+use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{DdlStatement, LogicalPlan};
 use rusqlite::{Connection, params};
@@ -187,6 +188,31 @@ impl Catalog {
                     params![name],
                     |row| row.get(0),
                 )
+                .map_err(store_err)
+        })
+        .await
+        .map_err(|error| SemcastError::Store(error.to_string()))?
+    }
+
+    /// The saved definition of the relation of resolved name `name`, and
+    /// whether any semantic column is saved on it.
+    async fn relation_definition(&self, name: &str) -> Result<Option<(String, bool)>> {
+        use rusqlite::OptionalExtension;
+        let connection = Arc::clone(&self.connection);
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let connection = connection.lock().expect("catalog lock poisoned");
+            // substr, not LIKE: a name may hold `%` or `_`.
+            connection
+                .query_row(
+                    "SELECT definition, EXISTS (SELECT 1 FROM catalog \
+                         WHERE kind = 'semantic_column' \
+                           AND substr(name, 1, length(?2)) = ?2) \
+                     FROM catalog WHERE kind = 'relation' AND name = ?1",
+                    params![name, format!("{name}(")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
                 .map_err(store_err)
         })
         .await
@@ -573,6 +599,243 @@ async fn forget_relation(
     .await
 }
 
+/// `name`, a connection's temporary table, was deregistered: drop its
+/// semantic indexes from the session, unless a same-named table elsewhere
+/// still uses them. Never the catalog, which never saved it.
+pub(crate) async fn forget_in_session(ctx: &SessionContext, name: &TableReference) {
+    if let Ok(runtime) = crate::index::runtime(ctx)
+        && !bare_name_in_use(ctx, name.table())
+    {
+        runtime.unregister_indexes(name.table()).await;
+    }
+}
+
+/// `ALTER TABLE from RENAME TO to`: rebind `from`'s provider to `to`, and
+/// move a saved definition with it, its name rewritten, so the relation
+/// comes back under the new name after a restart.
+///
+/// Errors, changing nothing, if `from` is unknown or `to` is taken (as
+/// Postgres does), and if `from` carries something keyed by its name that
+/// can't follow it: a semantic index (the index map and its chunks are keyed
+/// by table name) or a semantic column saved in the catalog. Semantic
+/// columns on an unsaved table move with the provider that holds them.
+///
+/// Views that read `from` are not rewritten. In the session they keep the
+/// provider they were planned over; a saved one reads names, so after a
+/// restart it reads whatever `from` names then, or fails to restore and is
+/// kept, as after a `DROP`. That is what dbt's swap wants: the model's name
+/// is rebound at once, and its saved views read the new table.
+pub(crate) async fn rename_relation(
+    ctx: &SessionContext,
+    rename: &crate::sql::rename::RenameTable,
+) -> Result<()> {
+    let (from, to) = (&rename.from, &rename.to);
+    let runtime = crate::index::runtime(ctx).ok();
+    let catalog = runtime.as_ref().and_then(|runtime| runtime.catalog());
+    let _guard = match catalog {
+        Some(catalog) => Some(catalog.lock().await),
+        None => None,
+    };
+    // One `ALTER` at a time: `ADD SEMANTIC COLUMN` re-registers the table
+    // it read, and would bring the old name back.
+    let _alters = crate::semantic_column::ALTERS.lock().await;
+    let refuse = |message: String| SemcastError::DataFusion(DataFusionError::Plan(message));
+    // A schema that doesn't resolve has no `from` in it.
+    if !ctx.table_exist(from.clone()).unwrap_or(false) {
+        if rename.if_exists {
+            return Ok(());
+        }
+        return Err(refuse(format!("relation {from} does not exist")));
+    }
+    if ctx.table_exist(to.clone())? {
+        return Err(refuse(format!("relation {to} already exists")));
+    }
+    let provider = ctx.table_provider(from.clone()).await?;
+    // Indexes are keyed by bare name, so one on a same-named table in
+    // another schema can't be told apart from `from`'s, and one under the
+    // new bare name would attach to it: refuse either way.
+    if let Some(indexed) = [from, to].into_iter().find(|name| {
+        runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.has_indexes(name.table()))
+    }) {
+        return Err(refuse(format!(
+            "a semantic index is keyed by the bare name {}; drop the table and create \
+             it under the new name instead",
+            indexed.table()
+        )));
+    }
+    let old_name = resolve(ctx, from);
+    let new_name = resolve(ctx, to);
+    let saved = match catalog {
+        Some(catalog) => catalog.relation_definition(&old_name).await?,
+        None => None,
+    };
+    let definition = match saved {
+        Some((_, true)) => {
+            return Err(refuse(format!(
+                "{from} has saved semantic columns, which are keyed by the table's name; \
+                 drop them before renaming it"
+            )));
+        }
+        Some((definition, false)) => Some(
+            rename_in_definition(&definition, &quoted_name(ctx, to)).ok_or_else(|| {
+                refuse(format!(
+                    "{from} is saved, but its definition could not be moved to the new name"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    // Not every statement that defines a name takes these locks (a CTAS
+    // runs without them): `from` may have been redefined while the catalog
+    // was read. Rename only the table that was checked.
+    match ctx.deregister_table(from.clone())? {
+        Some(current) if Arc::ptr_eq(&current, &provider) => {}
+        Some(current) => {
+            ctx.register_table(from.clone(), current)?;
+            return Err(refuse(format!(
+                "{from} was redefined while it was being renamed; nothing was renamed"
+            )));
+        }
+        None => {
+            return Err(refuse(format!(
+                "{from} was dropped while it was being renamed"
+            )));
+        }
+    }
+    // Not every statement that defines a name takes the catalog lock (and
+    // without a store there is none): one may have claimed `to` since the
+    // check above, and registering over it fails. Put `from` back.
+    if let Err(error) = ctx.register_table(to.clone(), Arc::clone(&provider)) {
+        if let Err(lost) = ctx.register_table(from.clone(), provider) {
+            return Err(refuse(format!(
+                "{error}; then {from} could not be put back ({lost}): it is gone from this \
+                 session"
+            )));
+        }
+        return Err(error.into());
+    }
+    let Some(catalog) = catalog else {
+        return Ok(());
+    };
+    // A saved entry under the new name (one that failed to restore) would
+    // replace the renamed relation after a restart.
+    let mut changes = vec![
+        Change::Forget {
+            kind: EntryKind::Relation,
+            name: old_name,
+        },
+        Change::Forget {
+            kind: EntryKind::Relation,
+            name: new_name.clone(),
+        },
+        Change::ForgetSemanticColumns {
+            table: new_name.clone(),
+        },
+        // A saved index that failed to restore is not in the session, so
+        // the check above missed it: it must not reattach to whatever next
+        // takes the old name.
+        Change::ForgetOrphanIndexes {
+            table: from.table().to_owned(),
+        },
+        // Nor may one saved under the new name attach to the renamed table.
+        Change::ForgetOrphanIndexes {
+            table: to.table().to_owned(),
+        },
+    ];
+    if let Some(definition) = definition {
+        changes.push(Change::Put(Entry {
+            kind: EntryKind::Relation,
+            name: new_name.clone(),
+            definition,
+        }));
+    }
+    let failure = format!("{from} is renamed to {to} for this session only");
+    save(catalog, changes, &failure).await
+}
+
+/// `name` fully qualified, each part double-quoted, for a SQL statement.
+fn quoted_name(ctx: &SessionContext, name: &TableReference) -> String {
+    let state = ctx.state();
+    let options = &state.config().options().catalog;
+    let resolved = name
+        .clone()
+        .resolve(&options.default_catalog, &options.default_schema);
+    [&*resolved.catalog, &*resolved.schema, &*resolved.table]
+        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .join(".")
+}
+
+/// `definition`, a saved `CREATE [OR REPLACE] VIEW` or `CREATE [UNBOUNDED]
+/// EXTERNAL TABLE` statement, with the name it defines replaced by `name`.
+/// Only that span of the text changes, so whatever semcast syntax the
+/// statement carries survives as written. `None` if no name is found.
+fn rename_in_definition(definition: &str, name: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::keywords::Keyword;
+    use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
+
+    let tokens = Tokenizer::new(&GenericDialect {}, definition)
+        .tokenize_with_location()
+        .ok()?;
+    let mut tokens = tokens
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+        .peekable();
+    let keyword = |token: &Token, wanted: Keyword| matches!(token, Token::Word(word) if word.keyword == wanted);
+    tokens.find(|token| {
+        keyword(&token.token, Keyword::VIEW) || keyword(&token.token, Keyword::TABLE)
+    })?;
+    if tokens
+        .peek()
+        .is_some_and(|token| keyword(&token.token, Keyword::IF))
+    {
+        for wanted in [Keyword::IF, Keyword::NOT, Keyword::EXISTS] {
+            if !keyword(&tokens.next()?.token, wanted) {
+                return None;
+            }
+        }
+    }
+    let first = tokens.next()?;
+    if !matches!(first.token, Token::Word(_)) {
+        return None;
+    }
+    let mut end = first.span.end;
+    while tokens
+        .peek()
+        .is_some_and(|token| token.token == Token::Period)
+    {
+        tokens.next();
+        let part = tokens.next()?;
+        if !matches!(part.token, Token::Word(_)) {
+            return None;
+        }
+        end = part.span.end;
+    }
+    // Locations count lines and characters from 1; the end is exclusive.
+    let offset = |location: Location| -> Option<usize> {
+        let (mut line, mut column) = (1, 1);
+        for (index, character) in definition.char_indices() {
+            if (line, column) == (location.line, location.column) {
+                return Some(index);
+            }
+            if character == '\n' {
+                (line, column) = (line + 1, 1);
+            } else {
+                column += 1;
+            }
+        }
+        ((line, column) == (location.line, location.column)).then_some(definition.len())
+    };
+    let (start, end) = (offset(first.span.start)?, offset(end)?);
+    Some(format!(
+        "{}{name}{}",
+        &definition[..start],
+        &definition[end..]
+    ))
+}
+
 /// Whether `name` is an in-memory table in `ctx` right now.
 async fn is_memory_table(ctx: &SessionContext, name: &TableReference) -> bool {
     ctx.table_provider(name.clone())
@@ -824,6 +1087,32 @@ async fn restore_entry(ctx: &SessionContext, entry: &Entry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_definition_is_renamed_where_it_names_its_relation_only() {
+        let renamed = |definition| rename_in_definition(definition, r#""c"."s"."new""#);
+        assert_eq!(
+            renamed("CREATE VIEW old AS SELECT * FROM old_source").as_deref(),
+            Some(r#"CREATE VIEW "c"."s"."new" AS SELECT * FROM old_source"#),
+        );
+        assert_eq!(
+            renamed(
+                "/* {\"app\": \"dbt\"} */\ncreate or replace view \"datafusion\".\"public\".\"m__dbt_tmp\"\n  as (select x MEANS 'é' from t)"
+            )
+            .as_deref(),
+            Some(
+                "/* {\"app\": \"dbt\"} */\ncreate or replace view \"c\".\"s\".\"new\"\n  as (select x MEANS 'é' from t)"
+            ),
+        );
+        assert_eq!(
+            renamed("CREATE EXTERNAL TABLE IF NOT EXISTS public.t STORED AS CSV LOCATION '/x.csv'")
+                .as_deref(),
+            Some(
+                r#"CREATE EXTERNAL TABLE IF NOT EXISTS "c"."s"."new" STORED AS CSV LOCATION '/x.csv'"#
+            ),
+        );
+        assert_eq!(renamed("SELECT 1"), None);
+    }
 
     /// A `CREATE TABLE ... AS` runs unlocked. If another statement
     /// redefines its name before it gets the lock to save, that statement's

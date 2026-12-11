@@ -210,6 +210,15 @@ impl SemcastRuntime {
         }
     }
 
+    /// Whether any column of bare table name `table` has an index.
+    pub fn has_indexes(&self, table: &str) -> bool {
+        self.indexes
+            .lock()
+            .expect("index registry poisoned")
+            .keys()
+            .any(|(indexed, _)| indexed == table)
+    }
+
     pub fn index_for(&self, table: &str, column: &str) -> Option<Arc<dyn SemanticIndex>> {
         self.indexes
             .lock()

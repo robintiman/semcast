@@ -26,9 +26,13 @@ use super::encode;
 use super::engine::{QueryEngine, StatementOutcome};
 use super::progress::ProgressEvent;
 use super::router::{self, Route};
+use crate::sql::compat::{self, TemporaryTables};
 
 pub struct SemcastHandler {
     engine: Arc<QueryEngine>,
+    /// Tables this connection made with `CREATE TEMPORARY TABLE`, dropped
+    /// on `DISCARD TEMP`/`ALL` and when it closes.
+    temporary: TemporaryTables,
 }
 
 /// What `SHOW server_version` answers.
@@ -36,11 +40,18 @@ pub(super) const SERVER_VERSION: &str = concat!("16.6 (semcast ", env!("CARGO_PK
 
 impl SemcastHandler {
     pub fn new(engine: Arc<QueryEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            temporary: TemporaryTables::default(),
+        }
     }
 
     pub(super) fn engine(&self) -> &Arc<QueryEngine> {
         &self.engine
+    }
+
+    pub(super) async fn drop_temporary_tables(&self) {
+        compat::drop_temporary_tables(self.engine.context(), &self.temporary).await;
     }
 }
 
@@ -59,6 +70,11 @@ impl SemcastServer {
         Self {
             handler: Arc::new(SemcastHandler::new(engine)),
         }
+    }
+
+    /// The connection has closed: drop what it held for itself.
+    pub async fn close(&self) {
+        self.handler.drop_temporary_tables().await;
     }
 }
 
@@ -102,7 +118,12 @@ impl SimpleQueryHandler for SemcastHandler {
                 }
                 Route::DiscardAll => {
                     router::apply_cap_setting(client.metadata_mut(), &router::CapSetting::ResetAll);
+                    self.drop_temporary_tables().await;
                     responses.push(Response::Execution(Tag::new("DISCARD ALL")));
+                }
+                Route::DiscardTemp => {
+                    self.drop_temporary_tables().await;
+                    responses.push(Response::Execution(Tag::new("DISCARD TEMP")));
                 }
                 Route::ShowCap(setting) => {
                     let value = client
@@ -188,10 +209,12 @@ impl SemcastHandler {
     {
         let (events, mut progress) = mpsc::channel::<ProgressEvent>(16);
         let caps = router::caps_from_settings(client.metadata());
-        let mut execution = std::pin::pin!(
+        // A temporary table the statement creates is this connection's.
+        let mut execution = std::pin::pin!(compat::with_temporary_tables(
+            Arc::clone(&self.temporary),
             self.engine
-                .execute_statement_with_caps(statement, events, caps)
-        );
+                .execute_statement_with_caps(statement, events, caps),
+        ));
         let outcome = loop {
             tokio::select! {
                 biased;

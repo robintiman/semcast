@@ -120,13 +120,18 @@ pub(crate) async fn run_sql(
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
     match plan(ctx, text).await? {
+        Planned::Rename(rename) => {
+            catalog::rename_relation(ctx, &rename).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
         Planned::SemanticDdl(ddl, clauses) => {
             let capped = capped_context(ctx, clauses.caps.or(defaults));
             let paying = capped.as_ref().unwrap_or(ctx);
             execute_semantic_ddl(ctx, paying, ddl, text, record).await
         }
         Planned::Plan(plan, clauses) => {
-            let plan = *plan;
+            let mut plan = *plan;
             // A capped statement runs on its own state, where the planner
             // finds its budget. The catalogs are shared, so DDL (a CTAS)
             // lands in the session; what lives in the state itself (a
@@ -146,6 +151,19 @@ pub(crate) async fn run_sql(
                             .to_owned(),
                     )
                     .into());
+                }
+                // Built here, after every rewrite, so the connection that
+                // asked for it owns exactly the table it made; with no
+                // connection to own it, a plain table.
+                if let datafusion::logical_expr::LogicalPlan::Ddl(
+                    datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
+                ) = &mut plan
+                    && create.temporary
+                {
+                    if let Some(created) = sql::compat::create_temporary_table(ctx, create).await {
+                        return created;
+                    }
+                    create.temporary = false;
                 }
                 return catalog::execute_ddl(ctx, plan, text, record).await;
             }
@@ -174,6 +192,9 @@ pub(crate) enum Planned {
     /// `CREATE SEMANTIC ...` and friends: semcast syntax that is executed,
     /// never planned.
     SemanticDdl(sql::ddl::SemanticDdl, sql::recall::TrailingClauses),
+    /// `ALTER TABLE .. RENAME TO ..`, which DataFusion has no plan for:
+    /// semcast rebinds the provider ([`catalog::rename_relation`]).
+    Rename(sql::rename::RenameTable),
     /// Everything else, with every statement-level clause applied except
     /// the caps (`MAX_CALLS`, `MAX_COST`, `MAX_ERROR_RATIO`), which ride the
     /// state it runs on. DataFusion DDL in here has not run yet.
@@ -192,6 +213,9 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     // run ahead of the DDL branch: it only fires on `SEMANTIC DISTINCT`, and
     // `CREATE SEMANTIC INDEX`/`TYPE` never is.
     let (query, semantic_distinct) = sql::distinct::strip_semantic_distinct(text);
+    if let Some(rename) = sql::rename::parse_rename(&query) {
+        return Ok(Planned::Rename(rename));
+    }
     // `CREATE SEMANTIC ...` is semcast syntax, not SQL. The statement parser
     // dispatches it on its own token stream.
     let (mut statement, clauses) = match sql::parse_semcast_statement(&query)? {
@@ -212,6 +236,9 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
+    // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
+    // the plan for `run_sql` to build the table (`sql::compat`).
+    let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
     if semantic_distinct && !sql::distinct::mark_semantic_distinct(&mut statement) {
         return Err(DataFusionError::Plan(
             "SEMANTIC only qualifies DISTINCT ON (<column>); a plain SEMANTIC \
@@ -235,6 +262,13 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         Ok(plan) => plan,
         Err(error) => return Err(storage::explain_missing_url(ctx, error).await.into()),
     };
+    if temporary
+        && let datafusion::logical_expr::LogicalPlan::Ddl(
+            datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
+        ) = &mut plan
+    {
+        create.temporary = true;
+    }
     reject_handwritten_recall(&plan)?;
     match (clauses.recall, clauses.confidence) {
         // A view's plan runs inside whatever statement reads it, and the

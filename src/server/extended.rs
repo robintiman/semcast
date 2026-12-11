@@ -269,7 +269,12 @@ impl ExtendedQueryHandler for SemcastHandler {
             }
             Route::DiscardAll => {
                 router::apply_cap_setting(client.metadata_mut(), &router::CapSetting::ResetAll);
+                self.drop_temporary_tables().await;
                 super::handler::noop_response("DISCARD ALL")
+            }
+            Route::DiscardTemp => {
+                self.drop_temporary_tables().await;
+                super::handler::noop_response("DISCARD TEMP")
             }
             Route::ShowCap(setting) => {
                 let value = client
@@ -339,6 +344,7 @@ impl SemcastHandler {
             | Route::JobError(_)
             | Route::SetCap(_)
             | Route::DiscardAll
+            | Route::DiscardTemp
             | Route::SettingError(_) => None,
             Route::ShowCap(setting) => text_column(setting),
             Route::CannedTransactionIsolation => text_column("transaction_isolation"),

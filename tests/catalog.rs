@@ -725,3 +725,148 @@ async fn an_index_saved_under_the_chat_models_id_is_rebuilt_once() {
     );
     assert!(runtime(&ctx).index_for("tickets", "body").is_some());
 }
+
+/// dbt's view materialization: stage under a temp name, park the live view,
+/// swap the staged one in, drop the backup. After a restart the view is back
+/// under the model's name, reading the new definition.
+#[tokio::test]
+async fn a_renamed_view_restores_under_its_new_name() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(&first, &disk.create_tickets()).await;
+    run(
+        &first,
+        "CREATE VIEW model AS SELECT id FROM tickets WHERE id = 1",
+    )
+    .await;
+    for statement in [
+        r#"/* {"app": "dbt"} */ create view "datafusion"."public"."model__dbt_tmp" as (SELECT id FROM tickets WHERE id = 2)"#,
+        r#"alter table "datafusion"."public"."model" rename to "model__dbt_backup""#,
+        r#"alter table "datafusion"."public"."model__dbt_tmp" rename to "model""#,
+        r#"drop view if exists "datafusion"."public"."model__dbt_backup" cascade"#,
+    ] {
+        run(&first, statement).await;
+    }
+    let live = run(&first, "SELECT id FROM model").await;
+    drop(first);
+
+    let second = disk.session(Arc::new(MockModel::default())).await;
+    assert_eq!(run(&second, "SELECT id FROM model").await, live);
+    assert!(live.contains("| 2  |"), "{live}");
+    let relations: Vec<String> = disk
+        .entries()
+        .into_iter()
+        .filter(|(kind, _)| *kind == EntryKind::Relation)
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(
+        relations,
+        ["datafusion.public.tickets", "datafusion.public.model"],
+        "neither the staging nor the backup name is saved",
+    );
+}
+
+/// An external table renames with its `LOCATION` intact.
+#[tokio::test]
+async fn a_renamed_external_table_restores_under_its_new_name() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(&first, &disk.create_tickets()).await;
+    run(&first, "ALTER TABLE tickets RENAME TO support_tickets").await;
+    drop(first);
+
+    let second = disk.session(Arc::new(MockModel::default())).await;
+    assert!(
+        run(&second, "SELECT count(*) FROM support_tickets")
+            .await
+            .contains("| 3 ")
+    );
+    assert!(
+        semcast::sql(&second, "SELECT * FROM tickets")
+            .await
+            .is_err()
+    );
+}
+
+/// What is keyed by the table's name can't follow a rename: refuse it, and
+/// change nothing.
+#[tokio::test]
+async fn a_rename_that_would_orphan_an_index_or_semantic_column_is_refused() {
+    let disk = Disk::new();
+    let ctx = disk.session(Arc::new(MockModel::default())).await;
+    run(&ctx, &disk.create_tickets()).await;
+    run(&ctx, "CREATE SEMANTIC INDEX ON tickets(body)").await;
+    let error = semcast::sql(&ctx, "ALTER TABLE tickets RENAME TO t2")
+        .await
+        .expect_err("an indexed table is not renamed");
+    assert!(error.to_string().contains("semantic index"), "{error}");
+    assert!(ctx.table_exist("tickets").unwrap());
+
+    let disk = Disk::new();
+    let ctx = disk.session(Arc::new(MockModel::default())).await;
+    run(&ctx, &disk.create_tickets()).await;
+    run(
+        &ctx,
+        "ALTER TABLE tickets ADD SEMANTIC COLUMN angry AS (body MEANS 'the customer is angry')",
+    )
+    .await;
+    let error = semcast::sql(&ctx, "ALTER TABLE tickets RENAME TO t2")
+        .await
+        .expect_err("a table with saved semantic columns is not renamed");
+    assert!(error.to_string().contains("semantic columns"), "{error}");
+    assert!(ctx.table_exist("tickets").unwrap());
+}
+
+/// Postgres refuses a rename onto a name in use.
+#[tokio::test]
+async fn a_rename_onto_a_taken_name_is_refused() {
+    let ctx = SemcastContextBuilder::new(Arc::new(MockModel::default())).build();
+    run(&ctx, "CREATE TABLE a AS VALUES (1)").await;
+    run(&ctx, "CREATE TABLE b AS VALUES (2)").await;
+    let error = semcast::sql(&ctx, "ALTER TABLE a RENAME TO b")
+        .await
+        .expect_err("b is taken");
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(ctx.table_exist("a").unwrap());
+}
+
+/// Indexes are keyed by bare name, so one on a same-named table in another
+/// schema can't be told from the renamed table's: the rename is refused.
+#[tokio::test]
+async fn an_index_under_the_same_bare_name_refuses_a_rename() {
+    let disk = Disk::new();
+    let ctx = disk.session(Arc::new(MockModel::default())).await;
+    run(&ctx, &disk.create_tickets()).await;
+    run(&ctx, "CREATE SEMANTIC INDEX ON tickets(body)").await;
+    run(&ctx, "CREATE SCHEMA analytics").await;
+    run(&ctx, "CREATE TABLE analytics.tickets AS VALUES (1)").await;
+    assert!(
+        semcast::sql(
+            &ctx,
+            "ALTER TABLE analytics.tickets RENAME TO tickets__dbt_backup"
+        )
+        .await
+        .is_err()
+    );
+    assert!(ctx.table_exist("analytics.tickets").unwrap());
+}
+
+/// `ALTER TABLE IF EXISTS` on a missing table renames nothing, without an
+/// error, as in Postgres.
+#[tokio::test]
+async fn a_rename_if_exists_of_a_missing_table_is_a_no_op() {
+    let ctx = SemcastContextBuilder::new(Arc::new(MockModel::default())).build();
+    run(&ctx, "ALTER TABLE IF EXISTS missing RENAME TO other").await;
+    assert!(!ctx.table_exist("other").unwrap());
+}
+
+/// `IF EXISTS` over a schema that doesn't exist renames nothing.
+#[tokio::test]
+async fn a_rename_if_exists_in_a_missing_schema_is_a_no_op() {
+    let ctx = SemcastContextBuilder::new(Arc::new(MockModel::default())).build();
+    run(&ctx, "ALTER TABLE IF EXISTS nosuch.t RENAME TO u").await;
+    let error = semcast::sql(&ctx, "ALTER TABLE missing RENAME TO u")
+        .await
+        .expect_err("a missing table is an error without IF EXISTS");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+}

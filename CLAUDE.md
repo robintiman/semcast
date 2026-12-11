@@ -248,7 +248,11 @@ plan's row estimate and the store's history for that filter; it decides nothing.
 `src/server/` is the pgwire frontend. `router.rs` splits the simple-protocol
 statement string and answers client handshake chatter (`SET`, `BEGIN`,
 `SHOW transaction_isolation`) with canned responses — the `SessionContext` is
-shared across connections, so `SET` must never reach it. `engine.rs` executes a
+shared across connections, so `SET` must never reach it. `pg_catalog.rs` is
+the shim dbt-postgres introspects through (five views over
+`information_schema`, never saved); dbt's other needs are `sql/rename.rs`
+(`ALTER TABLE … RENAME`, applied by `catalog::rename_relation`) and
+`sql/compat.rs` (`CREATE TEMPORARY TABLE`). `engine.rs` executes a
 statement into memory or Parquet, decoupled from the wire. `progress.rs` walks the
 running physical plan's `ExecutionPlan::metrics()` to emit funnel NOTICE lines —
 it reads metrics only, no hooks inside operators, so a new operator becomes

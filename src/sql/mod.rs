@@ -20,6 +20,7 @@
 pub mod agg_udf;
 pub mod cluster;
 pub mod cluster_udf;
+pub mod compat;
 pub mod confidence_udf;
 pub mod ddl;
 pub mod dialect;
@@ -32,6 +33,7 @@ pub mod means_udf;
 pub mod rank;
 pub mod rank_udf;
 pub mod recall;
+pub mod rename;
 pub mod statement;
 pub mod typed;
 

@@ -854,6 +854,49 @@ WHERE job_id = 'job_1753711331000_0000';
 SELECT * FROM job_result('job_1753711331000_0000');
 ```
 
+**dbt**
+
+Stock `dbt-postgres`, no adapter. Set `dbname: datafusion`, the catalog dbt
+qualifies every relation with:
+
+```yaml
+semcast:
+  outputs:
+    dev:
+      type: postgres
+      host: 127.0.0.1
+      port: 5433
+      dbname: datafusion   # semcast's catalog name
+      schema: public
+      user: any
+      password: ""
+```
+
+Semcast syntax goes straight in a model:
+
+```sql
+select meeting_id, title
+from {{ ref('meetings') }}
+where transcript MEANS 'discussed launching offline sync in Atlas'
+```
+
+Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
+(`append`). Not yet: `snapshot` (DataFusion has no `UPDATE … FROM`), `docs
+generate`'s column catalog (no `pg_is_other_temp_schema`), the
+`delete+insert` and `merge` incremental strategies (semcast refuses
+`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+are gone after a restart; views and external tables come back with
+`--store`, and so do verdicts, so a rebuild asks the model nothing it
+already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
+refuses a table that has saved semantic columns, or that shares its bare name
+with an indexed table (indexes are keyed by bare name).
+
+Two differences from Postgres matter to a dbt project. A run is not
+transactional: `BEGIN`/`ROLLBACK` do nothing, so a model whose post-hook
+fails after the swap stays in place. And a view keeps reading the table it
+was planned over until it is rebuilt: after `dbt run -s m`, views over `m`
+show its old rows, so select them too (`-s m+`).
+
 ## Roadmap
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
@@ -883,6 +926,7 @@ SELECT * FROM job_result('job_1753711331000_0000');
       calls at all
 - [x] Semantic aggregate — `sem_agg(text, 'instruction')`, one call per group,
       map-reduce over big groups
+- [x] dbt — stock `dbt-postgres`: `run`, `test`, `seed`
 - [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
       pair under a guard, else top-k blocking by embedding
 - [x] Object storage — S3, GCS, Azure, http(s)

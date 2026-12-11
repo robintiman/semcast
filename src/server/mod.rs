@@ -28,9 +28,10 @@ pub async fn serve(listener: TcpListener, engine: Arc<QueryEngine>) -> std::io::
         let (socket, _) = listener.accept().await?;
         let handler = SemcastServer::new(Arc::clone(&engine));
         tokio::spawn(async move {
-            if let Err(error) = pgwire::tokio::process_socket(socket, None, handler).await {
+            if let Err(error) = pgwire::tokio::process_socket(socket, None, handler.clone()).await {
                 tracing::error!("semcast: connection error: {error}");
             }
+            handler.close().await;
         });
     }
 }
