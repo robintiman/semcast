@@ -50,6 +50,13 @@ struct ServeArgs {
     /// (`ollama/gemma4:e4b`).
     #[arg(long)]
     model: Option<String>,
+    /// A model that answers what the session model failed on, as
+    /// `<provider>:<model>` (`anthropic:claude-haiku-5-5`,
+    /// `ollama:gemma4:e4b`, `openai:gpt-5-mini` at `--openai-base-url`). Repeat to chain more, tried in order. Verdicts
+    /// are stored under the whole chain's id, so adding or removing one asks
+    /// again rather than crediting one model with another's answer.
+    #[arg(long = "fallback-model", value_name = "PROVIDER:MODEL", value_parser = parse_fallback)]
+    fallback_models: Vec<(CompletionProvider, String)>,
     /// Small chat model that pre-filters a MEANS no semantic index covers,
     /// under WITH RECALL: it scores every row by its P(yes), and the main
     /// model verifies only rows above a floor calibrated to the recall
@@ -108,6 +115,13 @@ struct ServeArgs {
     /// are sent once.
     #[arg(long, default_value_t = semcast::model::DEFAULT_MAX_IN_FLIGHT)]
     max_in_flight: usize,
+    /// Fail a statement once more than this share of the rows one operator
+    /// asked the model about fail (judged after 10 rows), instead of dropping
+    /// them: a provider outage errors rather than returning nothing. 1 never
+    /// fails; a statement may set its own with WITH MAX_ERROR_RATIO.
+    #[arg(long, default_value_t = semcast::physical::errors::DEFAULT_MAX_ERROR_RATIO,
+          value_parser = parse_ratio)]
+    max_error_ratio: f64,
     /// Where batch job state and results are stored; temp dir if unset.
     /// Jobs submitted with `SUBMIT` survive the connection that started
     /// them, and finished jobs stay queryable across restarts.
@@ -130,7 +144,7 @@ struct ServeArgs {
     replay_log: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 enum CompletionProvider {
     Anthropic,
     Ollama,
@@ -212,9 +226,30 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    let mut fallbacks: Vec<Arc<dyn ModelProvider>> = Vec::new();
+    for (provider, name) in &args.fallback_models {
+        fallbacks.push(match provider {
+            CompletionProvider::Ollama => Arc::new(
+                OllamaProvider::new(name)
+                    .with_base_url(&args.ollama_url)
+                    .with_embed_model(&args.embed_model)
+                    .with_num_ctx(args.ollama_num_ctx),
+            ),
+            CompletionProvider::Anthropic => Arc::new(
+                AnthropicProvider::from_env()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                    .with_model(name),
+            ),
+            CompletionProvider::Openai => Arc::new(openai(name)?),
+            CompletionProvider::Replay => unreachable!("refused by parse_fallback"),
+        });
+    }
+
     let mut builder = SemcastContextBuilder::new(model)
+        .with_fallback_models(fallbacks)
         .with_information_schema(true)
-        .with_max_in_flight(args.max_in_flight);
+        .with_max_in_flight(args.max_in_flight)
+        .with_max_error_ratio(args.max_error_ratio);
     match args.embed_provider {
         EmbedProvider::Voyage => {
             let voyage = VoyageProvider::from_env()
@@ -334,6 +369,36 @@ async fn main() -> std::io::Result<()> {
     }
 }
 
+/// `<provider>:<model>`, split at the first colon: an Ollama tag keeps its
+/// own (`ollama:gemma4:e4b`).
+fn parse_fallback(text: &str) -> Result<(CompletionProvider, String), String> {
+    let (provider, model) = text
+        .split_once(':')
+        .filter(|(_, model)| !model.is_empty())
+        .ok_or_else(|| format!("expected <provider>:<model>, got {text:?}"))?;
+    let provider = match provider.to_ascii_lowercase().as_str() {
+        "ollama" => CompletionProvider::Ollama,
+        "anthropic" => CompletionProvider::Anthropic,
+        "openai" => CompletionProvider::Openai,
+        other => {
+            return Err(format!(
+                "fallback provider must be ollama, anthropic or openai, got {other:?}"
+            ));
+        }
+    };
+    Ok((provider, model.to_owned()))
+}
+
+/// A share in `[0, 1]`.
+fn parse_ratio(text: &str) -> Result<f64, String> {
+    let ratio: f64 = text.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&ratio) {
+        Ok(ratio)
+    } else {
+        Err(format!("must be in [0, 1], got {ratio}"))
+    }
+}
+
 /// Ctrl-C, or SIGTERM where there is one (what a service manager sends).
 async fn shutdown_signal() {
     let interrupt = async {
@@ -355,5 +420,41 @@ async fn shutdown_signal() {
     tokio::select! {
         () = interrupt => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_splits_at_the_first_colon() {
+        assert_eq!(
+            parse_fallback("ollama:gemma4:e4b").unwrap(),
+            (CompletionProvider::Ollama, "gemma4:e4b".to_owned())
+        );
+        assert_eq!(
+            parse_fallback("anthropic:claude-haiku-5-5").unwrap(),
+            (CompletionProvider::Anthropic, "claude-haiku-5-5".to_owned())
+        );
+        assert!(parse_fallback("gemma4").is_err());
+        assert!(parse_fallback("ollama:").is_err());
+        assert!(parse_fallback("voyage:voyage-4-large").is_err());
+    }
+
+    #[test]
+    fn fallback_models_repeat() {
+        let Cli {
+            command: Command::Serve(args),
+        } = Cli::try_parse_from([
+            "semcast",
+            "serve",
+            "--fallback-model",
+            "ollama:gemma4:e4b",
+            "--fallback-model",
+            "anthropic:claude-haiku-5-5",
+        ])
+        .unwrap();
+        assert_eq!(args.fallback_models.len(), 2);
     }
 }

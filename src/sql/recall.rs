@@ -10,9 +10,11 @@
 //! index pre-filter under a `MEANS`, `WITH CONFIDENCE` turns that target into
 //! a certified lower bound rather than a point estimate, and `WITH SIMILARITY`
 //! sets how alike two documents must be to count as duplicates under a
-//! `SEMANTIC DISTINCT ON`. Two more are caps, not fractions: `WITH MAX_CALLS
-//! n` and `WITH MAX_COST '$x'` bound what the statement may spend on model
-//! calls ([`crate::model::cap`]).
+//! `SEMANTIC DISTINCT ON`. `WITH MAX_ERROR_RATIO r`, in `[0, 1]`, caps the
+//! share of rows an operator's model calls may fail before the statement
+//! does ([`crate::physical::errors`]). Two more are caps on spend: `WITH
+//! MAX_CALLS n` and `WITH MAX_COST '$x'` bound what the statement may spend
+//! on model calls ([`crate::model::cap`]).
 //!
 //! The clauses are cut off the statement's text before it is parsed
 //! ([`split_trailing_clauses`]): left in place, sqlparser reads the `WITH`
@@ -38,6 +40,9 @@ pub struct TrailingClauses {
     /// `WITH MAX_CALLS <n>` and `WITH MAX_COST '<$x>'` — hard caps on what
     /// the statement may spend on model calls.
     pub caps: crate::model::QueryCaps,
+    /// `WITH MAX_ERROR_RATIO <f>` — fail once more than this share of an
+    /// operator's rows fail, in `[0, 1]`.
+    pub max_error_ratio: Option<f64>,
 }
 
 impl TrailingClauses {
@@ -62,17 +67,23 @@ impl TrailingClauses {
                 max_calls: one(self.caps.max_calls, other.caps.max_calls, "MAX_CALLS")?,
                 max_cost_usd: one(self.caps.max_cost_usd, other.caps.max_cost_usd, "MAX_COST")?,
             },
+            max_error_ratio: one(
+                self.max_error_ratio,
+                other.max_error_ratio,
+                "MAX_ERROR_RATIO",
+            )?,
         })
     }
 }
 
 /// The knobs a trailing `WITH` may name.
-const KNOBS: [&str; 5] = [
+const KNOBS: [&str; 6] = [
     "recall",
     "confidence",
     "similarity",
     "max_calls",
     "max_cost",
+    "max_error_ratio",
 ];
 
 /// Cut the trailing `WITH <knob> <value>` clauses off `query`, token by
@@ -183,6 +194,13 @@ pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingCla
                 clauses.caps.max_cost_usd = Some(parse_max_cost(parser)?);
                 continue;
             }
+            "max_error_ratio" => {
+                if clauses.max_error_ratio.is_some() {
+                    return Err(twice());
+                }
+                clauses.max_error_ratio = Some(parse_ratio(parser)?);
+                continue;
+            }
             _ => {}
         }
         let slot = match knob.as_str() {
@@ -206,8 +224,30 @@ pub(crate) fn trailing_clauses(parser: &mut Parser) -> crate::Result<TrailingCla
     Ok(clauses)
 }
 
-const EXPECTED_KNOB: &str =
-    "expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST after trailing WITH";
+const EXPECTED_KNOB: &str = "expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS, MAX_COST or \
+                             MAX_ERROR_RATIO after trailing WITH";
+
+/// A share of failed rows in `[0, 1]`: 0 fails on any failure, 1 never.
+fn parse_ratio(parser: &mut Parser) -> crate::Result<f64> {
+    let ratio = match parser.next_token().token {
+        Token::Number(number, _) => number.parse::<f64>().map_err(|e| {
+            plan_error(format!(
+                "WITH MAX_ERROR_RATIO expects a number, got {number}: {e}"
+            ))
+        })?,
+        other => {
+            return Err(plan_error(format!(
+                "WITH MAX_ERROR_RATIO expects a number in [0, 1], got {other}"
+            )));
+        }
+    };
+    if !(0.0..=1.0).contains(&ratio) {
+        return Err(plan_error(format!(
+            "WITH MAX_ERROR_RATIO must be in [0, 1], got {ratio}"
+        )));
+    }
+    Ok(ratio)
+}
 
 /// `MAX_CALLS` is a whole number of calls; 0 answers from the store only.
 fn parse_max_calls(parser: &mut Parser) -> crate::Result<u64> {
@@ -281,6 +321,23 @@ mod tests {
 
     fn error_of(query: &str) -> String {
         parse_statement_with_recall(query).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn parses_max_error_ratio_including_zero() {
+        let ratio = |q: &str| parse_statement_with_recall(q).unwrap().1.max_error_ratio;
+        assert_eq!(ratio("SELECT 1 WITH MAX_ERROR_RATIO 0.1"), Some(0.1));
+        assert_eq!(ratio("SELECT 1 with max_error_ratio 0"), Some(0.0));
+        assert_eq!(
+            ratio("SELECT 1 WITH RECALL 0.9 WITH MAX_ERROR_RATIO 1"),
+            Some(1.0)
+        );
+        assert_eq!(
+            ratio("SELECT a, count(*) FROM t GROUP BY a WITH MAX_ERROR_RATIO 0.2"),
+            Some(0.2)
+        );
+        assert!(error_of("SELECT 1 WITH MAX_ERROR_RATIO 1.5").contains("[0, 1]"));
+        assert!(error_of("SELECT 1 WITH MAX_ERROR_RATIO -0.1").contains("expects a number"));
     }
 
     #[test]
@@ -375,7 +432,9 @@ mod tests {
     fn trailing_with_that_is_not_a_known_knob_is_rejected() {
         let message = error_of("SELECT 1 WITH options");
         assert!(
-            message.contains("expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS or MAX_COST"),
+            message.contains(
+                "expected RECALL, CONFIDENCE, SIMILARITY, MAX_CALLS, MAX_COST or MAX_ERROR_RATIO"
+            ),
             "got: {message}"
         );
     }

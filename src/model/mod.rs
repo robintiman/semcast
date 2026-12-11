@@ -33,7 +33,10 @@ pub use ollama::{
 pub use openai::{DEFAULT_OPENAI_URL, OpenAiProvider};
 pub use replay::ReplayProvider;
 pub use scheduler::{DEFAULT_MAX_IN_FLIGHT, Scheduler, SchedulerStats};
-pub use voyage::{DEFAULT_VOYAGE_MODEL, DEFAULT_VOYAGE_URL, VoyageProvider};
+pub use voyage::{
+    DEFAULT_VOYAGE_MODEL, DEFAULT_VOYAGE_URL,
+    DOCUMENT_EMBED_SUFFIX as VOYAGE_DOCUMENT_EMBED_SUFFIX, VoyageProvider,
+};
 
 use std::time::{Duration, SystemTime};
 

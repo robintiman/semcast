@@ -92,6 +92,10 @@ pub trait ChunkStore: std::fmt::Debug + Send + Sync {
     fn scan(&self, index: &str, visit: &mut ChunkVisitor<'_>) -> Result<HashSet<u64>>;
     /// Every document `index` holds a vector of `dim` values for.
     fn doc_hashes(&self, index: &str, dim: usize) -> Result<HashSet<u64>>;
+    /// Forget every chunk of `index` whose document is not in `keep`;
+    /// returns how many documents went. Stored vectors stay, as in
+    /// [`reset`](Self::reset).
+    fn retain_docs(&self, index: &str, keep: &HashSet<u64>) -> Result<usize>;
     /// Forget `index` and any half-built copy of it a crashed build left.
     fn drop_index(&self, index: &str) -> Result<()> {
         self.reset(index)
@@ -213,6 +217,28 @@ impl ChunkStore for MemoryChunkStore {
             .filter(|chunk| chunk.dim == dim && vectors.contains_key(&chunk.embedding_key))
             .map(|chunk| chunk.doc_hash)
             .collect())
+    }
+
+    fn retain_docs(&self, index: &str, keep: &HashSet<u64>) -> Result<usize> {
+        let mut all = self.chunks.lock().expect("chunk store poisoned");
+        let Some(chunks) = all.get_mut(index) else {
+            return Ok(0);
+        };
+        let gone: HashSet<u64> = chunks
+            .iter()
+            .map(|chunk| chunk.doc_hash)
+            .filter(|hash| !keep.contains(hash))
+            .collect();
+        if !gone.is_empty() {
+            *chunks = Arc::new(
+                chunks
+                    .iter()
+                    .filter(|chunk| keep.contains(&chunk.doc_hash))
+                    .cloned()
+                    .collect(),
+            );
+        }
+        Ok(gone.len())
     }
 }
 
@@ -438,6 +464,36 @@ impl ChunkStore for SqliteChunkStore {
             .map(|hash| hash.map(|hash| hash as u64).map_err(store_err))
             .collect::<Result<HashSet<u64>>>()?;
         Ok(hashes)
+    }
+
+    /// One write transaction: the documents listed and the ones deleted are
+    /// the same snapshot.
+    fn retain_docs(&self, index: &str, keep: &HashSet<u64>) -> Result<usize> {
+        let mut connection = self.writer.lock().expect("chunk store poisoned");
+        let transaction = connection.transaction().map_err(store_err)?;
+        let gone: Vec<i64> = {
+            let mut statement = transaction
+                .prepare_cached("SELECT DISTINCT doc_hash FROM index_chunks WHERE index_name = ?1")
+                .map_err(store_err)?;
+            statement
+                .query_map(params![index], |row| row.get::<_, i64>(0))
+                .map_err(store_err)?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+                .map_err(store_err)?
+                .into_iter()
+                .filter(|hash| !keep.contains(&(*hash as u64)))
+                .collect()
+        };
+        {
+            let mut delete = transaction
+                .prepare_cached("DELETE FROM index_chunks WHERE index_name = ?1 AND doc_hash = ?2")
+                .map_err(store_err)?;
+            for hash in &gone {
+                delete.execute(params![index, hash]).map_err(store_err)?;
+            }
+        }
+        transaction.commit().map_err(store_err)?;
+        Ok(gone.len())
     }
 }
 
@@ -751,6 +807,12 @@ impl SemanticIndex for StoredIndex {
         blocking(move || store.doc_hashes(&name, dim)).await
     }
 
+    async fn retain_documents(&self, keep: HashSet<u64>) -> Result<usize> {
+        let store = Arc::clone(&self.store);
+        let name = self.name.clone();
+        blocking(move || store.retain_docs(&name, &keep)).await
+    }
+
     async fn filter_scan(&self, query: &str, score_floor: f32) -> Result<FilterScan> {
         self.scored(query, score_floor).await
     }
@@ -1044,6 +1106,12 @@ mod tests {
             // Replace swaps the whole index at once.
             store.replace("t.c", &[chunk(key, "chunk", 7)]).unwrap();
             assert_eq!(store.doc_hashes("t.c", 2).unwrap(), HashSet::from([7]));
+
+            // Retaining drops only documents outside the set.
+            store.add_chunks("t.c", &[chunk(key, "other", 9)]).unwrap();
+            assert_eq!(store.retain_docs("t.c", &HashSet::from([7])).unwrap(), 1);
+            assert_eq!(store.doc_hashes("t.c", 2).unwrap(), HashSet::from([7]));
+            assert_eq!(store.retain_docs("t.c", &HashSet::from([7])).unwrap(), 0);
 
             store.drop_index("t.c").unwrap();
             assert!(store.doc_hashes("t.c", 2).unwrap().is_empty());

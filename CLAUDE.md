@@ -173,7 +173,9 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   `DefaultHasher` is only stable within one binary and must not key anything
   durable. Stored vectors are keyed by `ModelProvider::embed_id` (the
   embedder, not the chat model); a provider wrapping another must forward it
-  and `embed_queries`, or the defaults silently stand in.
+  and `embed_queries`, or the defaults silently stand in. Voyage document
+  vectors are keyed `voyage/<model>@document` (embedded with `input_type`);
+  an index saved under the bare id is rebuilt on restore.
 - Cache keys carry a prompt version (`MEANS_PROMPT_VERSION`,
   `EXTRACT_PROMPT_VERSION`, `SemanticType::version`). Change a synthesized prompt
   and bump its constant, so stale verdicts are invalidated honestly.
@@ -189,13 +191,17 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   `progress.rs` reports the difference.
 - Rows fail, queries don't: a row the model errors on is excluded from a
   filter (counted in `rows_dropped`) or falls through to `ELSE` in a `CASE`,
-  rather than failing the statement. A failed calibration label stays in the
-  sample, assumed a lost match wherever the floor would prune it.
+  rather than failing the statement — until more than the max error ratio of
+  the rows one operator asked fail (`physical/errors.rs`: an outage fails
+  loudly). An operator that asks the model records into its `ErrorTally`. A
+  failed calibration label stays in the sample, assumed a lost match
+  wherever the floor would prune it.
   The exception is `SemcastError::BudgetExceeded` (`WITH MAX_CALLS` /
   `WITH MAX_COST`, `src/model/cap.rs`): an operator that swallows row
-  errors must re-raise it (`cap::budget_error`), or a capped statement
-  returns a silently short result. A new model holder in the physical
-  planner must charge the statement's `CallBudget` (`charge`).
+  errors must re-raise it (`cap::budget_error`) before recording its
+  `ErrorTally`, or a capped statement returns a silently short result. A
+  new model holder in the physical planner must charge the statement's
+  `CallBudget` (`charge`).
 - An index gap degrades, never drops: unindexed documents pass the index
   pre-filter through to full-text verify (a scorer floor calibrated under
   `WITH RECALL` may still prune them, inside its certificate); rank scores

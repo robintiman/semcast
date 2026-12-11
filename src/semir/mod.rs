@@ -130,6 +130,26 @@ pub fn question_id(
     ]))
 }
 
+/// The question a stored answer answers, from its key's parts, as
+/// `semcast_verdicts` lists it: [`question_id`] of the instruction and the
+/// answer kind its field names (a probability answers its verdict's
+/// question; any field but the known kinds is a typed one). Stored
+/// instructions are taken as they are, normalized or not.
+pub fn question_of(type_version: &str, field: &str, model: &str, prompt_version: &str) -> ExprId {
+    let kind = match field.strip_suffix(".yes_probability").unwrap_or(field) {
+        "means" => AskType::Bool,
+        "relevance" => AskType::Score,
+        "label" => AskType::Label,
+        _ => AskType::Typed,
+    };
+    ExprId(stable_digest(&[
+        type_version.as_bytes(),
+        kind.field().as_bytes(),
+        model.as_bytes(),
+        prompt_version.as_bytes(),
+    ]))
+}
+
 /// The store key for one answer: the question, plus a digest of the text it
 /// was asked about. The same layout the store has always used, so stored
 /// answers are found by every build. `instruction` must already be
@@ -224,6 +244,31 @@ mod tests {
 
     fn model() -> ModelId {
         ModelId("ollama/gemma4:e4b".to_owned())
+    }
+
+    #[test]
+    fn a_stored_answer_names_its_question() {
+        let key = answer_key("angry", AskType::Bool, "text", &model(), "means-v2");
+        let question = question_id("angry", AskType::Bool, &model(), "means-v2");
+        assert_eq!(
+            question_of(
+                &key.type_version,
+                &key.field,
+                &key.model_id.0,
+                &key.prompt_version
+            ),
+            question
+        );
+        let probability = probability_key(&key);
+        assert_eq!(
+            question_of(
+                &probability.type_version,
+                &probability.field,
+                &key.model_id.0,
+                "means-v2"
+            ),
+            question
+        );
     }
 
     #[test]

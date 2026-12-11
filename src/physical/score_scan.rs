@@ -43,6 +43,7 @@ use futures::{StreamExt, TryStreamExt};
 use crate::index::doc_hash;
 use crate::model::{CompletionRequest, ModelProvider};
 use crate::optimizer::calibrate::{Calibration, SampledScores, calibrate_threshold};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally};
 use crate::physical::index_scan::CalibrationConfig;
 use crate::physical::sample::{Label, Labeler, draw_sample};
 use crate::physical::store_lookup::StoreEvidence;
@@ -101,6 +102,8 @@ pub(crate) struct Scorer<'a> {
     /// Of `calls`, those merged onto an identical call in flight.
     pub calls_merged: &'a Count,
     pub cache_hits: &'a Count,
+    /// Where failed scorer calls are counted, if anywhere.
+    pub errors: Option<&'a ErrorTally>,
 }
 
 impl Scorer<'_> {
@@ -147,6 +150,17 @@ impl Scorer<'_> {
         self.calls.add(requests.len());
         let completions = self.scorer.complete(requests).await;
         let answered = completions.iter().filter(|c| c.is_ok()).count();
+        if let Some(errors) = self.errors {
+            // A budget stop fails the statement below; it is no row failure.
+            let budget = |c: &&crate::Result<_>| matches!(c, Err(e) if e.is_budget_exceeded());
+            errors.tally(
+                completions.iter().filter(|c| !budget(c)).count(),
+                completions
+                    .iter()
+                    .filter(|c| !budget(c))
+                    .filter_map(|c| c.as_ref().err().map(|e| e.to_string())),
+            );
+        }
         let mut with_probability = 0;
         self.calls_merged.add(merged_calls(&completions));
         for ((hash, key), completion) in pending.into_iter().zip(&completions) {
@@ -208,6 +222,8 @@ pub struct ScoreScanExec {
     /// The store's verdicts: those documents are decided by them, and never
     /// scored.
     store: Option<Arc<StoreEvidence>>,
+    /// Failed scorer calls; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -237,9 +253,16 @@ impl ScoreScanExec {
             health,
             calibration,
             store: None,
+            errors: Arc::new(ErrorTally::new("ScoreScanExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Fail the statement once more than `ratio` of the rows scored fail.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("ScoreScanExec", ratio));
+        self
     }
 
     /// Honour what an upstream [`StoreLookupExec`] learned: a document with
@@ -321,6 +344,7 @@ impl ExecutionPlan for ScoreScanExec {
             self.calibration.clone(),
         );
         scan.store = self.store.clone();
+        scan.errors = Arc::new(ErrorTally::new("ScoreScanExec", self.errors.max_ratio()));
         Ok(Arc::new(scan))
     }
 
@@ -348,6 +372,7 @@ impl ExecutionPlan for ScoreScanExec {
             calibration_model_calls: metric("calibration_model_calls"),
             calibration_model_calls_merged: metric("calibration_model_calls_merged"),
             calibration_label_errors: metric("calibration_label_errors"),
+            errors: Arc::clone(&self.errors),
         });
         // Calibration samples the whole input before anything can be
         // filtered: buffer it, charged to the session's memory pool.
@@ -395,6 +420,7 @@ struct Scanner {
     calibration_model_calls: Count,
     calibration_model_calls_merged: Count,
     calibration_label_errors: Count,
+    errors: Arc<ErrorTally>,
 }
 
 impl Scanner {
@@ -434,6 +460,9 @@ impl Scanner {
         let pool = draw_sample(&strings, self.label_budget());
         let sampled: HashSet<u64> = pool.iter().map(|text| doc_hash(text)).collect();
         let scores = self.score(&strings, &sampled).await?;
+        // A scorer that fails leaves every row to verify: correct, but at
+        // full price, so an outage fails the statement past its cap.
+        self.errors.judge()?;
         // The rows the scorer judges, before labels join the store: what
         // the pruning curve measures shares of.
         let mut seen = HashSet::new();
@@ -552,6 +581,7 @@ impl Scanner {
             calls: &self.scorer_calls,
             calls_merged: &self.scorer_calls_merged,
             cache_hits: &self.scorer_cache_hits,
+            errors: Some(&self.errors),
         }
         .score(&distinct)
         .await

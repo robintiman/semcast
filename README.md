@@ -91,11 +91,12 @@ Flags of `semcast serve`:
 | `--port` | `5433` | leaves a local Postgres on 5432 alone |
 | `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
 | `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
+| `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on. Changes the verdict cache key |
 | `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
 | `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
 | `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
-| `--voyage-model` | `voyage-4-large` | Voyage embedding model |
+| `--voyage-model` | `voyage-4-large` | Voyage embedding model; documents and queries are embedded with their `input_type`. Indexes saved by v0.5 or earlier are rebuilt once on restore |
 | `--openai-base-url` | `https://api.openai.com/v1` | any OpenAI-compatible API; Azure: `https://<resource>.openai.azure.com/openai/v1`. Its host and path (less a trailing `/v1`) are part of the cached model id |
 | `--openai-auth-header` | `Authorization` | header for `OPENAI_API_KEY`: bearer token, or the raw key in any other header (Azure: `api-key`) |
 | `--openai-embed-model` | — | required with `--embed-provider openai` |
@@ -105,6 +106,7 @@ Flags of `semcast serve`:
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
+| `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
 
 ### Persistence
@@ -219,10 +221,25 @@ CREATE TABLE open_tickets AS SELECT * FROM tickets
 WHERE id NOT IN (SELECT id FROM tickets WHERE body MEANS 'resolved');
 ```
 
+#### Failed rows
+
+A row the model fails on (an error, an unreadable answer) is dropped from a
+filter, falls to `ELSE`, or gets NULL. But once one operator has asked 10 rows
+and more than the max error ratio of them failed, the statement fails with the
+operator, the counts and the first error, so an outage isn't an empty result.
+
+```sql
+SELECT id FROM tickets WHERE body MEANS 'angry' WITH MAX_ERROR_RATIO 0.1;
+```
+
+Default `0.5` (`--max-error-ratio`); `0` fails on any failure, `1` never.
+DDL (`CREATE TABLE AS`) takes only the server's.
+
 #### `CREATE SEMANTIC INDEX`
 
 ```sql
 CREATE SEMANTIC INDEX ON <table>(<column>);
+REFRESH SEMANTIC INDEX ON <table>(<column>);
 ```
 
 Chunks each value, embeds the chunks, keeps the vectors in the store (or in
@@ -234,7 +251,9 @@ document (see below). Optional, but highly recommended: without one,
 `MEANS` asks about every row, `RELEVANCE TO` scores every row, and `GROUP BY
 MEANING OF` and `SEMANTIC DISTINCT ON` embed the column at query time.
 
-No `DROP` or `REFRESH` yet: run it again to rebuild after a load.
+After a load, `REFRESH` embeds only new text, forgets text gone from the
+column, and returns `added`, `removed`. Rows not yet indexed still reach the
+model. No `DROP` yet.
 
 #### `MEANS` in a `SELECT` list
 
@@ -623,6 +642,21 @@ SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;
 SELECT EXTRACT(products TEXT[] 'product names discussed' FROM transcript) FROM meetings;
 ```
 
+#### `semcast_verdicts`, `INVALIDATE VERDICTS`
+
+```sql
+SELECT expr_id, field, value, model_id, created_at FROM semcast_verdicts;
+INVALIDATE VERDICTS WHERE model_id = 'ollama/qwen3.8:27b' AND created_at < '2026-12-01';
+INVALIDATE ALL VERDICTS;
+```
+
+Every stored answer, one row each: `key`, `expr_id` (as `EXPLAIN` prints
+it), `type_version` (the condition or type unit), `field`, `value`,
+`model_id`, `prompt_version`, `is_error`, `created_at`. No document text.
+`INVALIDATE` deletes the rows its `WHERE` picks, and every answer given in
+the same call (a verdict's P("yes"), a type unit's other fields), so the
+next query asks again; it returns `invalidated`. A bare `INVALIDATE VERDICTS` is refused.
+
 #### `SUBMIT`, `CANCEL JOB`, `job_result()`
 
 ```sql
@@ -746,6 +780,7 @@ SELECT * FROM job_result('job_1753711331000_0000');
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
 - [x] `CREATE SEMANTIC INDEX` — vector pre-filter stage, vectors kept in the store
+- [x] `REFRESH SEMANTIC INDEX` — embeds only new text, prunes text gone from the column
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
 - [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
@@ -776,9 +811,6 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product
-- [ ] Incremental semantic index — `REFRESH SEMANTIC INDEX`, reindexing only
-      rows whose text changed, so an index survives the next load instead of
-      being rebuilt from scratch
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)

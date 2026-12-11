@@ -5,6 +5,7 @@ pub mod classify;
 pub mod cluster;
 pub mod distinct;
 pub mod doc_vectors;
+pub mod errors;
 pub mod extract;
 pub mod index_scan;
 pub mod planner;

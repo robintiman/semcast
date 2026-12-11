@@ -46,6 +46,7 @@ use crate::index::kmeans::{self, Clustering};
 use crate::logical::sem_cluster::REPRESENTATIVES_PER_CLUSTER;
 use crate::model::{CompletionRequest, Embedding, ModelId, ModelProvider};
 use crate::physical::doc_vectors::{DocVectors, VectorCounts};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::physical::extract::parse_json_object;
 
 /// Version of the synthesized labelling prompt. Participates in cache keys:
@@ -97,6 +98,8 @@ pub struct SemClusterExec {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     output_schema: SchemaRef,
+    /// Failed naming calls; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -132,9 +135,17 @@ impl SemClusterExec {
             model,
             cache,
             output_schema,
+            errors: Arc::new(ErrorTally::new("SemClusterExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Fail the statement once more than `ratio` of the groups it asked to
+    /// name fail.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemClusterExec", ratio));
+        self
     }
 }
 
@@ -186,15 +197,18 @@ impl ExecutionPlan for SemClusterExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(
-            Arc::clone(&children[0]),
-            Arc::clone(&self.text),
-            self.k,
-            self.label_column.clone(),
-            self.vectors.clone(),
-            Arc::clone(&self.model),
-            Arc::clone(&self.cache),
-        )?))
+        Ok(Arc::new(
+            Self::new(
+                Arc::clone(&children[0]),
+                Arc::clone(&self.text),
+                self.k,
+                self.label_column.clone(),
+                self.vectors.clone(),
+                Arc::clone(&self.model),
+                Arc::clone(&self.cache),
+            )?
+            .with_max_error_ratio(self.errors.max_ratio()),
+        ))
     }
 
     fn execute(
@@ -218,6 +232,7 @@ impl ExecutionPlan for SemClusterExec {
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             counts: VectorCounts::new(&self.metrics, partition),
             labels_failed: MetricBuilder::new(&self.metrics).counter("labels_failed", partition),
+            errors: Arc::clone(&self.errors),
         };
         // One future produces every output batch: no row can be labelled
         // before every row has been seen.
@@ -266,6 +281,7 @@ struct Grouper {
     /// What vectoring the documents cost.
     counts: VectorCounts,
     labels_failed: Count,
+    errors: Arc<ErrorTally>,
 }
 
 impl Grouper {
@@ -391,6 +407,8 @@ impl Grouper {
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
+        let asked = pending.len();
+        let mut failures = Vec::new();
         for ((cluster, key), completion) in pending.into_iter().zip(&completions) {
             match completion.as_ref().ok().and_then(|c| parse_label(&c.text)) {
                 Some(label) => {
@@ -401,6 +419,9 @@ impl Grouper {
                 // to a positional name rather than collapsing the grouping.
                 None => {
                     self.labels_failed.add(1);
+                    failures.push(describe(completion, |c| {
+                        format!("unparseable answer {:?}", c.text)
+                    }));
                     names[cluster] = fallback_name(cluster);
                 }
             }
@@ -409,6 +430,7 @@ impl Grouper {
         if let Some(error) = crate::model::cap::budget_error(&completions) {
             return Err(error.into());
         }
+        self.errors.record(asked, failures)?;
         Ok(deduplicate(names))
     }
 
