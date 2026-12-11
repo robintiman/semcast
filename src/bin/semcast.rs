@@ -151,6 +151,18 @@ struct ServeArgs {
     /// (`chunked`, `chars`, `answered`) to this file.
     #[arg(long)]
     replay_log: Option<PathBuf>,
+    /// Serve `http://` and `https://` locations (`FROM 'https://...'`).
+    /// Off by default: they let any SQL client make the server fetch any
+    /// URL it can reach, internal services included. Link-local and cloud
+    /// instance-metadata addresses stay refused either way.
+    #[arg(long)]
+    allow_http_locations: bool,
+    /// With no cloud credentials in the environment, ask the instance
+    /// metadata service for them (an EC2 instance profile, a GCE or Azure
+    /// VM identity). Off by default, so a server without credentials fails
+    /// a remote read at once instead of after retries.
+    #[arg(long)]
+    instance_metadata_credentials: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -259,7 +271,11 @@ async fn main() -> std::io::Result<()> {
         .with_information_schema(true)
         .with_max_in_flight(args.max_in_flight)
         .with_max_error_ratio(args.max_error_ratio)
-        .with_max_join_pairs(args.max_join_pairs);
+        .with_max_join_pairs(args.max_join_pairs)
+        .with_storage_policy(semcast::storage::StoragePolicy {
+            http_locations: args.allow_http_locations,
+            instance_metadata: args.instance_metadata_credentials,
+        });
     let agg_char_budget = args.agg_char_budget.or_else(|| {
         matches!(args.provider, CompletionProvider::Ollama)
             .then(|| semcast::physical::aggregate::agg_char_budget_for_context(args.ollama_num_ctx))
@@ -348,13 +364,6 @@ async fn main() -> std::io::Result<()> {
         jobs_dir.display(),
         args.max_concurrent_jobs,
     );
-
-    // Never saved: `install` bypasses `semcast::sql`, so the catalog never
-    // sees the shim's views. Before the restore, so a saved view may read
-    // them. A saved relation named like one of them fails to restore.
-    semcast::server::pg_catalog::install(&ctx)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     // After everything is registered, so a saved view may read any of it.
     let restored = semcast::restore_catalog(&ctx)

@@ -5,8 +5,10 @@
 
 pub mod encode;
 pub mod engine;
+pub mod extended;
 pub mod handler;
 pub mod jobs;
+pub mod params;
 pub mod pg_catalog;
 pub mod progress;
 pub mod router;

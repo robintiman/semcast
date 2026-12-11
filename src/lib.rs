@@ -33,6 +33,7 @@ pub mod semantic_view;
 pub mod semir;
 pub mod server;
 pub mod sql;
+pub mod storage;
 pub mod telemetry;
 pub mod types;
 
@@ -118,20 +119,105 @@ pub(crate) async fn run_sql(
     record: bool,
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
+    match plan(ctx, text).await? {
+        Planned::Rename(rename) => {
+            catalog::rename_relation(ctx, &rename).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        Planned::SemanticDdl(ddl, clauses) => {
+            let capped = capped_context(ctx, clauses.caps.or(defaults));
+            let paying = capped.as_ref().unwrap_or(ctx);
+            execute_semantic_ddl(ctx, paying, ddl, text, record).await
+        }
+        Planned::Plan(plan, clauses) => {
+            let mut plan = *plan;
+            // A capped statement runs on its own state, where the planner
+            // finds its budget. The catalogs are shared, so DDL (a CTAS)
+            // lands in the session; what lives in the state itself (a
+            // setting, a prepared statement) is changed on the session's,
+            // and asks nothing.
+            let capped = if changes_session_state(&plan) {
+                None
+            } else {
+                capped_context(ctx, clauses.caps.or(defaults))
+            };
+            let ctx = capped.as_ref().unwrap_or(ctx);
+            if matches!(plan, datafusion::logical_expr::LogicalPlan::Ddl(_)) {
+                if clauses.max_error_ratio.is_some() {
+                    return Err(DataFusionError::Plan(
+                        "WITH MAX_ERROR_RATIO applies to queries and DML; DDL (CREATE TABLE \
+                         AS, views) runs under the server's --max-error-ratio"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+                // Built here, after every rewrite, so the connection that
+                // asked for it owns exactly the table it made; with no
+                // connection to own it, a plain table.
+                if let datafusion::logical_expr::LogicalPlan::Ddl(
+                    datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
+                ) = &mut plan
+                    && create.temporary
+                {
+                    if let Some(created) = sql::compat::create_temporary_table(ctx, create).await {
+                        return created;
+                    }
+                    create.temporary = false;
+                }
+                return catalog::execute_ddl(ctx, plan, text, record).await;
+            }
+            reject_semantic_dml(&plan)?;
+            let frame = ctx.execute_logical_plan(plan).await?;
+            // The statement's own cap rides its own copy of the session
+            // state: the context is shared across connections, so it must
+            // never be set there.
+            Ok(match clauses.max_error_ratio {
+                Some(ratio) => {
+                    let (mut state, plan) = frame.into_parts();
+                    state
+                        .config_mut()
+                        .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+                    DataFrame::new(state, plan)
+                }
+                None => frame,
+            })
+        }
+    }
+}
+
+/// A statement taken as far as it goes without running anything, with the
+/// trailing clauses it carried.
+pub(crate) enum Planned {
+    /// `CREATE SEMANTIC ...` and friends: semcast syntax that is executed,
+    /// never planned.
+    SemanticDdl(sql::ddl::SemanticDdl, sql::recall::TrailingClauses),
+    /// `ALTER TABLE .. RENAME TO ..`, which DataFusion has no plan for:
+    /// semcast rebinds the provider ([`catalog::rename_relation`]).
+    Rename(sql::rename::RenameTable),
+    /// Everything else, with every statement-level clause applied except
+    /// the caps (`MAX_CALLS`, `MAX_COST`, `MAX_ERROR_RATIO`), which ride the
+    /// state it runs on. DataFusion DDL in here has not run yet.
+    Plan(
+        Box<datafusion::logical_expr::LogicalPlan>,
+        sql::recall::TrailingClauses,
+    ),
+}
+
+/// Parse and plan `text` exactly as [`sql`] would, executing nothing: the
+/// server describes a prepared statement's parameters and result columns
+/// from this before it runs.
+pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     // `SEMANTIC` qualifies a select modifier, where sqlparser has no dialect
     // hook — remove the word, then mark what it qualified in the AST. Safe to
     // run ahead of the DDL branch: it only fires on `SEMANTIC DISTINCT`, and
     // `CREATE SEMANTIC INDEX`/`TYPE` never is.
     let (query, semantic_distinct) = sql::distinct::strip_semantic_distinct(text);
-    // `CREATE SEMANTIC ...` is semcast syntax, not SQL. The statement parser
-    // dispatches it on its own token stream; DDL is executed here rather than
-    // planned, and yields an empty DataFrame like DataFusion's own DDL.
-    // DataFusion has no `ALTER TABLE .. RENAME`; semcast rebinds the provider.
     if let Some(rename) = sql::rename::parse_rename(&query) {
-        catalog::rename_relation(ctx, &rename).await?;
-        let no_rows = LogicalPlanBuilder::empty(false).build()?;
-        return Ok(DataFrame::new(ctx.state(), no_rows));
+        return Ok(Planned::Rename(rename));
     }
+    // `CREATE SEMANTIC ...` is semcast syntax, not SQL. The statement parser
+    // dispatches it on its own token stream.
     let (mut statement, clauses) = match sql::parse_semcast_statement(&query)? {
         sql::SemcastStatement::Ddl(ddl, clauses) => {
             if clauses.recall.is_some()
@@ -146,144 +232,13 @@ pub(crate) async fn run_sql(
                 )
                 .into());
             }
-            // The statements that ask the model (an index build, a refresh)
-            // run on a capped copy of the state, as a query does; the rest
-            // ask nothing, so a cap on them holds trivially.
-            let capped = capped_context(ctx, clauses.caps.or(defaults));
-            let paying = capped.as_ref().unwrap_or(ctx);
-            return match ddl {
-                sql::ddl::SemanticDdl::CreateIndex { table, column } => {
-                    create_semantic_index(paying, &table, &column, IndexOptions::default()).await?;
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::CreateType(ty) => {
-                    let runtime = index::runtime(ctx)?;
-                    let catalog = runtime.catalog().filter(|_| record);
-                    let _guard = match catalog {
-                        Some(catalog) => Some(catalog.lock().await),
-                        None => None,
-                    };
-                    let name = ty.name.to_lowercase();
-                    runtime.type_registry().register(ty)?;
-                    if let Some(catalog) = catalog {
-                        let entry = catalog::Entry {
-                            kind: catalog::EntryKind::SemanticType,
-                            name: name.clone(),
-                            definition: text.to_owned(),
-                        };
-                        let failure = format!(
-                            "semantic type {name} is defined for this session but will be \
-                             gone after a restart"
-                        );
-                        catalog::save(catalog, vec![catalog::Change::Put(entry)], &failure).await?;
-                    }
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::DropType { name, if_exists } => {
-                    let runtime = index::runtime(ctx)?;
-                    let catalog = runtime.catalog().filter(|_| record);
-                    let _guard = match catalog {
-                        Some(catalog) => Some(catalog.lock().await),
-                        None => None,
-                    };
-                    let name = name.to_lowercase();
-                    if !runtime.type_registry().unregister(&name) && !if_exists {
-                        return Err(DataFusionError::Plan(format!(
-                            "semantic type {name} does not exist"
-                        ))
-                        .into());
-                    }
-                    if let Some(catalog) = catalog {
-                        let forget = catalog::Change::Forget {
-                            kind: catalog::EntryKind::SemanticType,
-                            name: name.clone(),
-                        };
-                        let failure = format!(
-                            "semantic type {name} is dropped for this session but will come \
-                             back after a restart"
-                        );
-                        catalog::save(catalog, vec![forget], &failure).await?;
-                    }
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::AddColumn {
-                    table,
-                    table_if_exists,
-                    name,
-                    text: column,
-                    condition,
-                } => {
-                    if table_if_exists && !ctx.table_exist(table.as_str())? {
-                        let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                        return Ok(DataFrame::new(ctx.state(), no_rows));
-                    }
-                    let column = semantic_column::SemanticColumn {
-                        name,
-                        text: column,
-                        condition: semir::normalize_instruction(&condition),
-                    };
-                    semantic_column::add_column(ctx, &table, column, text, record).await?;
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::DropColumn {
-                    table,
-                    table_if_exists,
-                    name,
-                    if_exists,
-                } => {
-                    if table_if_exists && !ctx.table_exist(table.as_str())? {
-                        let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                        return Ok(DataFrame::new(ctx.state(), no_rows));
-                    }
-                    semantic_column::drop_column(ctx, &table, &name, if_exists, record).await?;
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::RefreshColumn {
-                    table,
-                    name,
-                    explain: true,
-                } => semantic_column::explain_refresh(ctx, &table, &name).await,
-                sql::ddl::SemanticDdl::RefreshColumn { table, name, .. } => {
-                    semantic_column::refresh_column(paying, &table, &name).await?;
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                sql::ddl::SemanticDdl::InvalidateVerdicts { predicate } => {
-                    invalidate_verdicts(ctx, predicate.as_deref()).await
-                }
-                sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
-                    let summary = refresh_semantic_index(paying, &table, &column).await?;
-                    Ok(ctx.read_batch(refresh_summary_batch(summary))?)
-                }
-                sql::ddl::SemanticDdl::RefreshView {
-                    name,
-                    explain: true,
-                } => semantic_view::explain_refresh(ctx, &name).await,
-                sql::ddl::SemanticDdl::RefreshView { name, .. } => {
-                    semantic_view::refresh_view(paying, &name).await?;
-                    let no_rows = LogicalPlanBuilder::empty(false).build()?;
-                    Ok(DataFrame::new(ctx.state(), no_rows))
-                }
-                other => Err(DataFusionError::Plan(format!(
-                    "semantic DDL not implemented yet: {other:?}"
-                ))
-                .into()),
-            };
+            return Ok(Planned::SemanticDdl(ddl, clauses));
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
+    // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
+    // the plan for `run_sql` to build the table (`sql::compat`).
     let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
-    // A capped statement runs on its own state, where the planner finds its
-    // budget. The catalogs are shared, so DDL (a CTAS) lands in the session;
-    // what lives in the state itself is changed on the session's (below).
-    let session = ctx;
-    let capped = capped_context(ctx, clauses.caps.or(defaults));
-    let ctx = capped.as_ref().unwrap_or(ctx);
     if semantic_distinct && !sql::distinct::mark_semantic_distinct(&mut statement) {
         return Err(DataFusionError::Plan(
             "SEMANTIC only qualifies DISTINCT ON (<column>); a plain SEMANTIC \
@@ -303,7 +258,17 @@ pub(crate) async fn run_sql(
     // `GROUP BY MEANING OF t AS topic` names a column the optimizer has not
     // created yet; bind it before the planner tries to resolve it.
     sql::cluster::bind_meaning_labels(&mut statement);
-    let mut plan = ctx.state().statement_to_plan(statement).await?;
+    let mut plan = match ctx.state().statement_to_plan(statement).await {
+        Ok(plan) => plan,
+        Err(error) => return Err(storage::explain_missing_url(ctx, error).await.into()),
+    };
+    if temporary
+        && let datafusion::logical_expr::LogicalPlan::Ddl(
+            datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
+        ) = &mut plan
+    {
+        create.temporary = true;
+    }
     reject_handwritten_recall(&plan)?;
     match (clauses.recall, clauses.confidence) {
         // A view's plan runs inside whatever statement reads it, and the
@@ -342,48 +307,141 @@ pub(crate) async fn run_sql(
     if let Some(similarity) = clauses.similarity {
         plan = optimizer::distinct::apply_similarity(plan, similarity)?;
     }
-    // These change the session state itself, not a shared catalog, and ask
-    // nothing: on the capped copy they would be lost with it.
-    let ctx = if changes_session_state(&plan) {
-        session
-    } else {
-        ctx
-    };
-    if matches!(plan, datafusion::logical_expr::LogicalPlan::Ddl(_)) {
-        if clauses.max_error_ratio.is_some() {
-            return Err(DataFusionError::Plan(
-                "WITH MAX_ERROR_RATIO applies to queries and DML; DDL (CREATE TABLE AS, \
-                 views) runs under the server's --max-error-ratio"
-                    .to_owned(),
-            )
-            .into());
+    Ok(Planned::Plan(Box::new(plan), clauses))
+}
+
+/// Run one `CREATE SEMANTIC ...`-family statement; `text` is what the
+/// durable catalog saves. The statements that ask the model (an index
+/// build, a refresh) run on `paying`, the statement's capped copy of the
+/// state when it has caps; the rest ask nothing, so a cap holds trivially.
+async fn execute_semantic_ddl(
+    ctx: &SessionContext,
+    paying: &SessionContext,
+    ddl: sql::ddl::SemanticDdl,
+    text: &str,
+    record: bool,
+) -> Result<DataFrame> {
+    match ddl {
+        sql::ddl::SemanticDdl::CreateIndex { table, column } => {
+            create_semantic_index(paying, &table, &column, IndexOptions::default()).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
         }
-        // Built here, after every rewrite, so the connection that asked for
-        // it owns exactly the table it made.
-        if temporary
-            && let datafusion::logical_expr::LogicalPlan::Ddl(
-                datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
-            ) = &plan
-            && let Some(created) = sql::compat::create_temporary_table(ctx, create).await
-        {
-            return created;
+        sql::ddl::SemanticDdl::CreateType(ty) => {
+            let runtime = index::runtime(ctx)?;
+            let catalog = runtime.catalog().filter(|_| record);
+            let _guard = match catalog {
+                Some(catalog) => Some(catalog.lock().await),
+                None => None,
+            };
+            let name = ty.name.to_lowercase();
+            runtime.type_registry().register(ty)?;
+            if let Some(catalog) = catalog {
+                let entry = catalog::Entry {
+                    kind: catalog::EntryKind::SemanticType,
+                    name: name.clone(),
+                    definition: text.to_owned(),
+                };
+                let failure = format!(
+                    "semantic type {name} is defined for this session but will be \
+                     gone after a restart"
+                );
+                catalog::save(catalog, vec![catalog::Change::Put(entry)], &failure).await?;
+            }
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
         }
-        return catalog::execute_ddl(ctx, plan, text, record).await;
+        sql::ddl::SemanticDdl::DropType { name, if_exists } => {
+            let runtime = index::runtime(ctx)?;
+            let catalog = runtime.catalog().filter(|_| record);
+            let _guard = match catalog {
+                Some(catalog) => Some(catalog.lock().await),
+                None => None,
+            };
+            let name = name.to_lowercase();
+            if !runtime.type_registry().unregister(&name) && !if_exists {
+                return Err(
+                    DataFusionError::Plan(format!("semantic type {name} does not exist")).into(),
+                );
+            }
+            if let Some(catalog) = catalog {
+                let forget = catalog::Change::Forget {
+                    kind: catalog::EntryKind::SemanticType,
+                    name: name.clone(),
+                };
+                let failure = format!(
+                    "semantic type {name} is dropped for this session but will come \
+                     back after a restart"
+                );
+                catalog::save(catalog, vec![forget], &failure).await?;
+            }
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        sql::ddl::SemanticDdl::AddColumn {
+            table,
+            table_if_exists,
+            name,
+            text: column,
+            condition,
+        } => {
+            if table_if_exists && !ctx.table_exist(table.as_str())? {
+                let no_rows = LogicalPlanBuilder::empty(false).build()?;
+                return Ok(DataFrame::new(ctx.state(), no_rows));
+            }
+            let column = semantic_column::SemanticColumn {
+                name,
+                text: column,
+                condition: semir::normalize_instruction(&condition),
+            };
+            semantic_column::add_column(ctx, &table, column, text, record).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        sql::ddl::SemanticDdl::DropColumn {
+            table,
+            table_if_exists,
+            name,
+            if_exists,
+        } => {
+            if table_if_exists && !ctx.table_exist(table.as_str())? {
+                let no_rows = LogicalPlanBuilder::empty(false).build()?;
+                return Ok(DataFrame::new(ctx.state(), no_rows));
+            }
+            semantic_column::drop_column(ctx, &table, &name, if_exists, record).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        sql::ddl::SemanticDdl::RefreshColumn {
+            table,
+            name,
+            explain: true,
+        } => semantic_column::explain_refresh(ctx, &table, &name).await,
+        sql::ddl::SemanticDdl::RefreshColumn { table, name, .. } => {
+            semantic_column::refresh_column(paying, &table, &name).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        sql::ddl::SemanticDdl::InvalidateVerdicts { predicate } => {
+            invalidate_verdicts(ctx, predicate.as_deref()).await
+        }
+        sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
+            let summary = refresh_semantic_index(paying, &table, &column).await?;
+            Ok(ctx.read_batch(refresh_summary_batch(summary))?)
+        }
+        sql::ddl::SemanticDdl::RefreshView {
+            name,
+            explain: true,
+        } => semantic_view::explain_refresh(ctx, &name).await,
+        sql::ddl::SemanticDdl::RefreshView { name, .. } => {
+            semantic_view::refresh_view(paying, &name).await?;
+            let no_rows = LogicalPlanBuilder::empty(false).build()?;
+            Ok(DataFrame::new(ctx.state(), no_rows))
+        }
+        other => Err(
+            DataFusionError::Plan(format!("semantic DDL not implemented yet: {other:?}")).into(),
+        ),
     }
-    reject_semantic_dml(&plan)?;
-    let frame = ctx.execute_logical_plan(plan).await?;
-    // The statement's own cap rides its own copy of the session state: the
-    // context is shared across connections, so it must never be set there.
-    Ok(match clauses.max_error_ratio {
-        Some(ratio) => {
-            let (mut state, plan) = frame.into_parts();
-            state
-                .config_mut()
-                .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
-            DataFrame::new(state, plan)
-        }
-        None => frame,
-    })
 }
 
 /// A copy of `ctx` whose state carries a fresh [`model::CallBudget`] for
@@ -613,7 +671,9 @@ pub fn semcast_context_with_cache(
 /// index root outside the temp dir and `information_schema` for `SHOW`.
 ///
 /// Contexts can query files by path (`SELECT * FROM 'data.parquet'`), so any
-/// SQL client can read any local file the process can.
+/// SQL client can read any local file the process can, and any bucket its
+/// environment reaches ([`storage`]; URLs only under
+/// [`Self::with_storage_policy`]).
 pub struct SemcastContextBuilder {
     model: Arc<dyn ModelProvider>,
     fallbacks: Vec<Arc<dyn ModelProvider>>,
@@ -628,6 +688,8 @@ pub struct SemcastContextBuilder {
     max_error_ratio: f64,
     max_join_pairs: usize,
     agg_char_budget: Option<usize>,
+    object_stores: Option<Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>>,
+    storage_policy: storage::StoragePolicy,
 }
 
 impl SemcastContextBuilder {
@@ -646,6 +708,8 @@ impl SemcastContextBuilder {
             max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
             max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
             agg_char_budget: None,
+            object_stores: None,
+            storage_policy: storage::StoragePolicy::default(),
         }
     }
 
@@ -760,6 +824,26 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// Resolve `s3://`, `gs://`, `http://`... locations through `registry`
+    /// instead of [`storage::EnvObjectStores`], which builds each bucket's
+    /// store from the environment.
+    pub fn with_object_store_registry(
+        mut self,
+        registry: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>,
+    ) -> Self {
+        self.object_stores = Some(registry);
+        self
+    }
+
+    /// What SQL may reach through the default registry: `http(s)://`
+    /// locations and instance-metadata credentials are off unless `policy`
+    /// turns them on ([`storage::StoragePolicy`]). Ignored with
+    /// [`Self::with_object_store_registry`].
+    pub fn with_storage_policy(mut self, policy: storage::StoragePolicy) -> Self {
+        self.storage_policy = policy;
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -814,17 +898,24 @@ impl SemcastContextBuilder {
         let config = SessionConfig::new()
             .with_extension(Arc::clone(&runtime))
             .with_information_schema(self.information_schema);
-        let mut state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(config);
+        // Remote locations resolve lazily, per bucket: in place before the
+        // catalog replays, which may name them.
+        let policy = self.storage_policy;
+        let object_stores = self
+            .object_stores
+            .unwrap_or_else(|| Arc::new(storage::EnvObjectStores::new(policy)));
+        let mut runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_object_store_registry(object_stores);
         if let Some(bytes) = self.memory_limit {
-            let runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                .with_memory_limit(bytes, 1.0)
-                .build_arc()
-                .expect("a memory-limited runtime env always builds");
-            state = state.with_runtime_env(runtime_env);
+            runtime_env = runtime_env.with_memory_limit(bytes, 1.0);
         }
-        let state = state
+        let runtime_env = runtime_env
+            .build_arc()
+            .expect("a runtime env with no disk manager config always builds");
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(config)
+            .with_runtime_env(runtime_env)
             .with_analyzer_rule(Arc::new(semantic_column::SemanticColumnsRule))
             .with_optimizer_rule(Arc::new(MeansRewriteRule::new(Arc::clone(&runtime))))
             .with_optimizer_rule(Arc::new(

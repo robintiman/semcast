@@ -69,8 +69,17 @@ semcast serve --provider anthropic --embed-provider voyage    # hosted
 psql -h 127.0.0.1 -p 5433
 ```
 
-Simple query protocol only for now: `psql` works; DBeaver, JDBC and Grafana
-need the extended protocol (on the [roadmap](#roadmap)).
+Simple and extended query protocols, text and binary results, and a
+`pg_catalog` for introspection (`psql \d`, JDBC metadata, dbt's relation
+cache). Prepared statements bind `$n` anywhere, semantic operands included:
+
+```sql
+SELECT id FROM meetings WHERE transcript MEANS $1 WITH RECALL $2
+```
+
+A bound value is planned as the literal it stands for, so it shares cached
+verdicts with the same query typed out. Tested with `psql`, psycopg 3,
+asyncpg and tokio-postgres; pgJDBC, DBeaver and Grafana are not yet.
 
 Build from source:
 
@@ -102,6 +111,7 @@ Flags of `semcast serve`:
 | `--openai-embed-model` | — | required with `--embed-provider openai` |
 | `--ollama-url` | `http://localhost:11434` | |
 | `--ollama-num-ctx` | `32768` | context Ollama is asked for, in tokens; a longer input fails its row instead of being silently truncated. Raise it for long documents (memory grows with it) |
+| `--agg-char-budget` | from `--ollama-num-ctx`, else `48000` | characters one [`sem_agg`](#sem_agg) call reads; bigger groups are map-reduced |
 | `--store` | memory only | SQLite file; see [Persistence](#persistence) |
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
@@ -109,6 +119,8 @@ Flags of `semcast serve`:
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
 | `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
+| `--allow-http-locations` | off | allow `http(s)://` locations; see [Ingest](#examples) |
+| `--instance-metadata-credentials` | off | read cloud credentials from the VM's metadata service |
 
 ### Persistence
 
@@ -234,7 +246,9 @@ SELECT id FROM tickets WHERE body MEANS 'angry' WITH MAX_ERROR_RATIO 0.1;
 ```
 
 Default `0.5` (`--max-error-ratio`); `0` fails on any failure, `1` never.
-DDL (`CREATE TABLE AS`) takes only the server's.
+DDL (`CREATE TABLE AS`) takes only the server's. A join counts pairs, `sem_agg`
+calls. A `MAX_CALLS`/`MAX_COST` stop is not a failed row: it always fails the
+statement.
 
 #### `CREATE SEMANTIC INDEX`
 
@@ -477,7 +491,8 @@ the input-token estimate error of requests in flight. `MAX_COST` needs a list
 price for the model, and refuses one without. `EXPLAIN` flags an estimate over
 the cap; the progress NOTICE shows spend. Composes with the other clauses, in
 any order; `SUBMIT` carries both. Caps `CREATE SEMANTIC INDEX` and `REFRESH
-SEMANTIC VIEW/COLUMN` too. `DISCARD ALL` clears the connection defaults.
+SEMANTIC VIEW/COLUMN` too, not yet `REFRESH SEMANTIC INDEX`. `DISCARD ALL`
+clears the connection defaults.
 
 ```sql
 SELECT id FROM tickets WHERE body MEANS 'the customer is angry'
@@ -499,7 +514,7 @@ least 32) by similarity, then one model call each scores their best chunks.
 Cost tracks `k`, not the table, and the result is an approximate top-`k`: an
 indexed row the index didn't surface as a candidate can't win. A row added
 after the index was built is scored on its full text, one call each, until
-the index is rebuilt.
+`REFRESH SEMANTIC INDEX`.
 
 Without an index (or over a computed expression), every row is scored on its
 full text: one model call per distinct text, an exact top-`k`.
@@ -737,9 +752,17 @@ applied, so resuming is not idempotent and stays your call.
 
 **Ingest**
 
-Query local Parquet and CSV by path, mount them as tables, or materialize
-them into memory. Paths resolve on the server. Object storage (s3) is on the
-roadmap.
+Query Parquet and CSV by path, mount them as tables, or materialize
+them into memory. Paths resolve on the server, and may be `s3://`, `gs://`,
+`az://`/`abfss://` or `http(s)://` URLs (`COPY ... TO` writes there too).
+Credentials come from the server's environment only: `AWS_*` (keys,
+`AWS_REGION`, `AWS_ENDPOINT` and `AWS_ALLOW_HTTP` for MinIO or R2,
+`AWS_SKIP_SIGNATURE` for a public bucket), `GOOGLE_*`, `AZURE_*`, or the
+cloud's instance metadata with `--instance-metadata-credentials`. `OPTIONS`
+or a `LOCATION` carrying credentials are refused, since definitions are
+saved as written. `AWS_PROFILE` is not read. `http(s)://` needs
+`--allow-http-locations`: it lets any client make the server fetch any URL
+it reaches (link-local and instance-metadata addresses stay refused).
 
 ```sql
 SELECT * FROM 'data/meetings.parquet';
@@ -749,6 +772,8 @@ CREATE EXTERNAL TABLE meetings STORED AS CSV LOCATION 'data/meetings.csv'
   OPTIONS ('format.delimiter' ';');            -- header on by default
 
 CREATE TABLE mem AS SELECT * FROM 'data/meetings.csv';
+
+CREATE EXTERNAL TABLE calls STORED AS PARQUET LOCATION 's3://bucket/calls/';
 ```
 
 **Index**
@@ -857,8 +882,9 @@ where transcript MEANS 'discussed launching offline sync in Atlas'
 
 Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
 (`append`). Not yet: `snapshot` (DataFusion has no `UPDATE … FROM`), `docs
-generate` (needs the full `pg_catalog`), the `delete+insert` and `merge`
-incremental strategies (semcast refuses `DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+generate`'s column catalog (no `pg_is_other_temp_schema`), the
+`delete+insert` and `merge` incremental strategies (semcast refuses
+`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it
 already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
@@ -872,8 +898,9 @@ with an indexed table (indexes are keyed by bare name).
 - [x] `REFRESH SEMANTIC INDEX` — embeds only new text, prunes text gone from the column
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
-- [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
-- [x] Ingestion — Parquet/CSV on disk: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
+- [x] pgwire server with funnel progress as NOTICE messages
+- [x] Extended protocol, binary results and `pg_catalog`
+- [x] Ingestion — Parquet/CSV, local or object storage: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
 - [x] Batch jobs — `SUBMIT` a statement, poll `semcast_jobs`, read `job_result()`
 - [x] Persistent, cross-session verdict cache and catalog — `--store`
 - [x] Rank — `ORDER BY … RELEVANCE TO … LIMIT k` and `relevance()`: with an
@@ -893,25 +920,23 @@ with an indexed table (indexes are keyed by bare name).
       calls at all
 - [x] Semantic aggregate — `sem_agg(text, 'instruction')`, one call per group,
       map-reduce over big groups
-- [x] dbt — stock `dbt-postgres` against a `pg_catalog` shim: `run`, `test`,
-      `seed`
+- [x] dbt — stock `dbt-postgres`: `run`, `test`, `seed`
+- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
+      pair under a guard, else top-k blocking by embedding
+- [x] Object storage — S3, GCS, Azure, http(s)
+- [x] Query caps — `WITH MAX_CALLS`, `WITH MAX_COST`, `SET semcast.max_calls`
+- [x] Fail loudly — `--max-error-ratio`, `WITH MAX_ERROR_RATIO`
+- [x] Providers — OpenAI-compatible APIs, `--fallback-model`
+- [x] Stored answers as a table — `semcast_verdicts`, `INVALIDATE VERDICTS`
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result
 - [ ] Eval harness — calls saved and recall vs. the LLM-on-every-row baseline
-- [ ] Extended protocol (DBeaver, Grafana, JDBC)
-- [ ] Object storage (s3)
-- [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
-      schema mapping. Needs `means()` to accept a second column instead of only a
-      literal, and an index-blocked candidate stage so it isn't a cross product
-- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
-      pair under a guard, else top-k blocking by embedding
 - [ ] Semantic join, next — listwise asks, `BLOCK BY`, `WITH RECALL`, outer joins
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)
       instead of parallel `T[]` fields; `LEVEL` ordering semantics
-- [x] `BUDGET` — hard cost caps per query (`WITH MAX_CALLS`, `WITH MAX_COST`)
 
 Want something moved up? [Open an issue](https://github.com/robintiman/semcast/issues).
 

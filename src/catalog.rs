@@ -419,6 +419,9 @@ pub(crate) async fn execute_ddl(
             replaces: *replaces,
         };
     }
+    // Credentials in SQL would be saved in plaintext: refuse them whether or
+    // not this session saves, so a statement means the same everywhere.
+    crate::storage::refuse_credentials(&plan)?;
     // Before running: a definition that can't be saved faithfully refuses
     // the statement rather than define something lost on restart.
     let definition = match &effect {

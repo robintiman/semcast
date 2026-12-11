@@ -70,7 +70,15 @@ optimizer rules, the marker UDFs, and `SemcastQueryPlanner`, and wraps the
 session model (and any separate embedder) in a `model::Scheduler` — one cap on
 requests in flight for the session model, fallbacks included, and one for a
 separate embedder, with identical in-flight requests merged. `enable_url_table()`
-must stay the last call — it consumes and rebuilds the context.
+must stay the last call — it consumes and rebuilds the context. Remote
+locations (`s3://`, `gs://`, Azure, `http(s)://`) resolve through
+`storage::EnvObjectStores`, installed on the runtime env there: one store per
+bucket, built from the environment on first use (`cloud` cargo feature,
+default on). Credentials never come from SQL (`storage::refuse_credentials`).
+`http(s)://` and instance-metadata credentials are off unless
+`StoragePolicy` turns them on; the http store never connects to a
+link-local or metadata address (`storage/guard.rs`: checked on resolved
+addresses and every redirect).
 
 ### Two parse surfaces, and why `semcast::sql()` exists
 
@@ -248,7 +256,12 @@ the shim dbt-postgres introspects through (five views over
 statement into memory or Parquet, decoupled from the wire. `progress.rs` walks the
 running physical plan's `ExecutionPlan::metrics()` to emit funnel NOTICE lines —
 it reads metrics only, no hooks inside operators, so a new operator becomes
-visible by exposing counters. `jobs/` implements `SUBMIT`, the `semcast_jobs`
+visible by exposing counters. `extended.rs` is the extended protocol: bound
+values are written into the text as checked literals (`params.rs`) and the
+statement then takes the simple path, so semantic syntax and cache keys
+never see a `$n`; Describe plans without executing (`crate::plan`).
+`pg_catalog.rs` installs `datafusion-pg-catalog` and routes catalog queries
+through its Postgres compatibility parser. `jobs/` implements `SUBMIT`, the `semcast_jobs`
 table, and `job_result()`.
 
 ## Testing conventions

@@ -1,24 +1,30 @@
 //! Statement execution decoupled from the wire protocol: takes SQL text,
 //! sends the results to a [`ResultTarget`], streams progress over a channel.
-//! The extended-protocol handler can reuse this unchanged later.
+//! Both protocols run statements through here; the extended protocol also
+//! [`QueryEngine::describe`]s them before they run.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef, UInt64Type};
+use datafusion::dataframe::DataFrame;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::{LogicalPlan, WriteOp};
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::physical_plan::execute_stream;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
-use crate::Result;
 use crate::model::QueryCaps;
+use crate::{Planned, Result};
 
 use super::jobs::JobRegistry;
+use super::pg_catalog;
 use super::progress::{self, ProgressEvent};
 
 /// How often live funnel counters are checked for a progress NOTICE.
@@ -53,8 +59,21 @@ pub enum StatementOutcome {
     },
 }
 
+/// What a statement will take and return, known before it runs.
+pub struct Shape {
+    /// `$n` placeholder → the type the plan expects there, where it knows.
+    pub parameters: HashMap<String, Option<DataType>>,
+    /// Result columns; `None` for a statement that returns no rows.
+    pub columns: Option<SchemaRef>,
+}
+
 impl QueryEngine {
+    /// Serve `ctx`, with `pg_catalog` installed on it for client
+    /// introspection.
     pub fn new(ctx: Arc<SessionContext>) -> Self {
+        if let Err(error) = pg_catalog::install(&ctx) {
+            tracing::warn!("semcast: pg_catalog unavailable: {error}");
+        }
         Self { ctx, jobs: None }
     }
 
@@ -107,12 +126,18 @@ impl QueryEngine {
         caps: QueryCaps,
     ) -> Result<StatementOutcome> {
         // DDL and CTAS execute eagerly in here; their DataFrame is empty.
-        let df = crate::sql_with_caps(&self.ctx, sql, caps).await?;
+        let df = self.dataframe(sql, caps).await?;
         // A capped statement's budget rides its own state.
         let budget = df
             .task_ctx()
             .session_config()
             .get_extension::<crate::model::CallBudget>();
+        // Postgres reports a write's row count in its command tag, not as a
+        // result row; a batch job keeps DataFusion's `count` result.
+        let write = match (df.logical_plan(), &target) {
+            (LogicalPlan::Dml(dml), ResultTarget::Memory) => Some(dml.op.clone()),
+            _ => None,
+        };
         let plan = df.create_physical_plan().await?;
 
         for line in progress::funnel_summary(&plan) {
@@ -151,7 +176,92 @@ impl QueryEngine {
             let _ = events.send(event).await;
         }
 
-        sink.finish(schema, sql).await
+        let outcome = sink.finish(schema, sql).await?;
+        match (write, outcome) {
+            (Some(op), StatementOutcome::Rows { batches, .. }) => Ok(StatementOutcome::Command {
+                tag: write_tag(&op, &batches),
+            }),
+            (_, outcome) => Ok(outcome),
+        }
+    }
+
+    /// Plan `sql` without running it: what its `$n` placeholders expect and
+    /// what columns it returns. Semantic DDL is not planned, so it describes
+    /// as taking nothing and returning nothing, except `EXPLAIN REFRESH`,
+    /// which asks no model and is run for its columns.
+    pub async fn describe(&self, sql: &str) -> Result<Shape> {
+        let plan = match pg_catalog::plan(&self.ctx, sql).await {
+            Some(Ok(plan)) => plan,
+            Some(Err(catalog_error)) => match crate::plan(&self.ctx, sql).await {
+                Ok(Planned::Plan(plan, _)) => *plan,
+                _ => return Err(catalog_error),
+            },
+            None => match crate::plan(&self.ctx, sql).await? {
+                Planned::Plan(plan, _) => *plan,
+                Planned::Rename(_) => {
+                    return Ok(Shape {
+                        parameters: HashMap::new(),
+                        columns: None,
+                    });
+                }
+                Planned::SemanticDdl(ddl, _) => {
+                    use crate::sql::ddl::SemanticDdl;
+                    let columns = match ddl {
+                        SemanticDdl::RefreshColumn { explain: true, .. }
+                        | SemanticDdl::RefreshView { explain: true, .. } => {
+                            let df = crate::sql(&self.ctx, sql).await?;
+                            Some(Arc::new(df.schema().as_arrow().clone()))
+                        }
+                        _ => None,
+                    };
+                    return Ok(Shape {
+                        parameters: HashMap::new(),
+                        columns,
+                    });
+                }
+            },
+        };
+        let parameters = plan.get_parameter_types()?;
+        let columns = match &plan {
+            LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) | LogicalPlan::Dml(_) => None,
+            plan if plan.schema().fields().is_empty() => None,
+            plan => Some(Arc::new(plan.schema().as_arrow().clone())),
+        };
+        Ok(Shape {
+            parameters,
+            columns,
+        })
+    }
+
+    /// `sql` as a DataFrame: catalog introspection through the Postgres
+    /// compatibility parser when it applies, [`crate::sql`] otherwise.
+    async fn dataframe(&self, sql: &str, caps: QueryCaps) -> Result<DataFrame> {
+        match pg_catalog::plan(&self.ctx, sql).await {
+            Some(Ok(plan)) => Ok(self.ctx.execute_logical_plan(plan).await?),
+            // Planning failed on the compatibility path: semcast gets a
+            // try, and the catalog error stands if it fails too.
+            Some(Err(catalog_error)) => crate::sql_with_caps(&self.ctx, sql, caps)
+                .await
+                .map_err(|_| catalog_error),
+            None => crate::sql_with_caps(&self.ctx, sql, caps).await,
+        }
+    }
+}
+
+/// `INSERT 0 3`, `UPDATE 2`, `DELETE 1`: Postgres's tags for a write.
+fn write_tag(op: &WriteOp, batches: &[RecordBatch]) -> String {
+    let rows: u64 = batches
+        .iter()
+        .filter(|batch| batch.num_columns() == 1)
+        .filter_map(|batch| batch.column(0).as_primitive_opt::<UInt64Type>())
+        .flat_map(|counts| counts.iter().flatten())
+        .sum();
+    match op {
+        WriteOp::Insert(_) => format!("INSERT 0 {rows}"),
+        WriteOp::Update => format!("UPDATE {rows}"),
+        WriteOp::Delete => format!("DELETE {rows}"),
+        WriteOp::Ctas => format!("SELECT {rows}"),
+        WriteOp::Truncate => "TRUNCATE TABLE".to_owned(),
     }
 }
 

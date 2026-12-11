@@ -36,10 +36,6 @@ pub enum Route<'a> {
     CannedTransactionIsolation,
     /// One-row `SHOW server_version` answer.
     CannedServerVersion,
-    /// Zero-row answer to dbt's `pg_depend` relation-dependency walk, which
-    /// needs SQL types DataFusion doesn't have. See
-    /// [`crate::server::pg_catalog::is_relation_dependency_query`].
-    CannedRelationDependencies,
     /// `SUBMIT <statement>` — run detached, carrying the statement verbatim.
     Submit(&'a str),
     /// `CANCEL JOB '<id>'`.
@@ -252,9 +248,6 @@ pub fn classify(statement: &str) -> Route<'_> {
         Ok(Some(id)) => return Route::CancelJob(id),
         Ok(None) => {}
         Err(message) => return Route::JobError(message),
-    }
-    if super::pg_catalog::is_relation_dependency_query(statement) {
-        return Route::CannedRelationDependencies;
     }
 
     // sqlparser models `ABORT` only as an `OR ABORT` conflict clause, never
