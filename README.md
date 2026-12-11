@@ -46,6 +46,10 @@ Pick a provider:
   to index. Select with `--provider anthropic`.
 * **Voyage** — `export VOYAGE_API_KEY=...`; hosted embeddings for the semantic
   index. Select with `--embed-provider voyage`.
+* **OpenAI-compatible** (OpenAI, Azure, vLLM, llama.cpp, LiteLLM, Bedrock,
+  Vertex) — `--provider openai --model <name>`, plus `--openai-base-url` for
+  anything but OpenAI. Key in `OPENAI_API_KEY` (optional for a local server).
+  Embeds with `--embed-provider openai --openai-embed-model <name>`.
 
 ### Installation
 
@@ -85,12 +89,16 @@ Flags of `semcast serve`:
 |------|---------|---|
 | `--host` | `127.0.0.1` | listen address |
 | `--port` | `5433` | leaves a local Postgres on 5432 alone |
-| `--provider` | `ollama` | completions: `ollama`, `anthropic`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
-| `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `replay`: the recorded model's id |
-| `--scorer-model` | off | small Ollama model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall) |
-| `--embed-provider` | `ollama` | embeddings: `ollama` or `voyage` |
+| `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
+| `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
+| `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
+| `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
+| `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
 | `--voyage-model` | `voyage-4-large` | Voyage embedding model |
+| `--openai-base-url` | `https://api.openai.com/v1` | any OpenAI-compatible API; Azure: `https://<resource>.openai.azure.com/openai/v1`. Its host and path (less a trailing `/v1`) are part of the cached model id |
+| `--openai-auth-header` | `Authorization` | header for `OPENAI_API_KEY`: bearer token, or the raw key in any other header (Azure: `api-key`) |
+| `--openai-embed-model` | — | required with `--embed-provider openai` |
 | `--ollama-url` | `http://localhost:11434` | |
 | `--ollama-num-ctx` | `32768` | context Ollama is asked for, in tokens; a longer input fails its row instead of being silently truncated. Raise it for long documents (memory grows with it) |
 | `--store` | memory only | SQLite file; see [Persistence](#persistence) |
@@ -277,7 +285,7 @@ ORDER BY anger DESC;
 ```
 
 NULL when the text is NULL, the call fails, or the provider reports no
-probabilities (Ollama does; Anthropic doesn't). `ORDER BY … DESC` puts NULLs
+probabilities (Ollama does; Anthropic and OpenAI's reasoning models don't). `ORDER BY … DESC` puts NULLs
 first; add `NULLS LAST`. Not to be confused with `WITH CONFIDENCE`, which
 qualifies a recall target.
 
@@ -306,7 +314,7 @@ SELECT count(*) FROM tickets WHERE angry;
 `EXPLAIN REFRESH` shows the bill before you pay it, asking the model nothing:
 rows, distinct texts, how many the store already answers, how many would be
 asked, the estimated tokens, and the estimated cost at the model's list price
-(NULL for a model semcast has no price for; $0 for Ollama; a fallback chain at
+(NULL for a model semcast has no price for; $0 for Ollama or an OpenAI-compatible server on localhost; a fallback chain at
 its first model's price). Estimates: four characters a token, each answer at
 its output cap (an upper bound), list prices as of `prices_as_of`, no batch or
 cache discounts. A text that repeats within a batch is asked once.
@@ -386,7 +394,7 @@ WHERE transcript MEANS 'discussed offline sync'
 WITH RECALL 0.9;
 ```
 
-No index on the column? Start the server with `--scorer-model <small Ollama
+No index on the column? Start the server with `--scorer-model <small
 model>` and `WITH RECALL` uses it instead: the scorer reads every row and
 gives its P("yes"), the main model labels a sample, and only rows above the
 calibrated floor reach the main model. A row the scorer can't score is

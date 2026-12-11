@@ -7,12 +7,15 @@
 //! runs local models (and embeddings, for the index); [`AnthropicProvider`]
 //! is the hosted option for verify-quality answers; [`VoyageProvider`] is the
 //! hosted option for embeddings (its inverse: no completions);
+//! [`OpenAiProvider`] speaks the OpenAI-compatible API that OpenAI, Azure,
+//! vLLM, llama.cpp, LiteLLM and others serve (completions and embeddings);
 //! [`ReplayProvider`] answers `MEANS` from a recorded store, for evals.
 
 mod anthropic;
 mod fallback;
 mod mock;
 mod ollama;
+mod openai;
 pub mod pricing;
 mod replay;
 mod scheduler;
@@ -25,6 +28,7 @@ pub use ollama::{
     DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL, DEFAULT_NUM_CTX as DEFAULT_OLLAMA_NUM_CTX,
     DEFAULT_OLLAMA_URL, OllamaProvider,
 };
+pub use openai::{DEFAULT_OPENAI_URL, OpenAiProvider};
 pub use replay::ReplayProvider;
 pub use scheduler::{DEFAULT_MAX_IN_FLIGHT, Scheduler, SchedulerStats};
 pub use voyage::{DEFAULT_VOYAGE_MODEL, DEFAULT_VOYAGE_URL, VoyageProvider};
@@ -182,6 +186,42 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// fatal statuses (4xx other than 429/408/425) and exhausted retries surface as
 /// `SemcastError::Model`. `label` names the provider in log lines and errors.
 async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Result<Response> {
+    send_with_retry_detailed(label, build)
+        .await
+        .map_err(HttpFailure::into_error)
+}
+
+/// Why [`send_with_retry_detailed`] gave up: a status the server answered
+/// with (and its body), or a transport error. Lets a provider read a refusal
+/// (which parameter a server rejected) before turning it into an error.
+#[derive(Debug)]
+enum HttpFailure {
+    Status {
+        label: String,
+        status: StatusCode,
+        detail: String,
+    },
+    Transport(SemcastError),
+}
+
+impl HttpFailure {
+    fn into_error(self) -> SemcastError {
+        match self {
+            HttpFailure::Status {
+                label,
+                status,
+                detail,
+            } => SemcastError::Model(format!("{label} returned {status}: {detail}")),
+            HttpFailure::Transport(error) => error,
+        }
+    }
+}
+
+/// [`send_with_retry`], keeping a final non-2xx status and body apart.
+async fn send_with_retry_detailed(
+    label: &str,
+    build: impl Fn() -> RequestBuilder,
+) -> std::result::Result<Response, HttpFailure> {
     let mut attempt = 0;
     loop {
         match build().send().await {
@@ -207,9 +247,11 @@ async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Res
                     continue;
                 }
                 let detail = response.text().await.unwrap_or_default();
-                return Err(SemcastError::Model(format!(
-                    "{label} returned {status}: {detail}"
-                )));
+                return Err(HttpFailure::Status {
+                    label: label.to_owned(),
+                    status,
+                    detail,
+                });
             }
             Err(e) if attempt < MAX_RETRIES => {
                 let delay = backoff(attempt);
@@ -225,7 +267,9 @@ async fn send_with_retry(label: &str, build: impl Fn() -> RequestBuilder) -> Res
                 attempt += 1;
             }
             Err(e) => {
-                return Err(SemcastError::Model(format!("{label} request failed: {e}")));
+                return Err(HttpFailure::Transport(SemcastError::Model(format!(
+                    "{label} request failed: {e}"
+                ))));
             }
         }
     }
