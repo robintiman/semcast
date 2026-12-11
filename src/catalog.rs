@@ -599,16 +599,15 @@ async fn forget_relation(
     .await
 }
 
-/// `name` was deregistered outside a `DROP` (a connection's temporary
-/// table): forget it as `DROP TABLE` would, indexes included.
-pub(crate) async fn forget_dropped(ctx: &SessionContext, name: &TableReference) -> Result<()> {
-    let runtime = crate::index::runtime(ctx).ok();
-    let catalog = runtime.as_ref().and_then(|runtime| runtime.catalog());
-    let _guard = match catalog {
-        Some(catalog) => Some(catalog.lock().await),
-        None => None,
-    };
-    forget_relation(ctx, runtime.as_deref(), catalog, name).await
+/// `name`, a connection's temporary table, was deregistered: drop its
+/// semantic indexes from the session, unless a same-named table elsewhere
+/// still uses them. Never the catalog, which never saved it.
+pub(crate) async fn forget_in_session(ctx: &SessionContext, name: &TableReference) {
+    if let Ok(runtime) = crate::index::runtime(ctx)
+        && !bare_name_in_use(ctx, name.table())
+    {
+        runtime.unregister_indexes(name.table()).await;
+    }
 }
 
 /// `ALTER TABLE from RENAME TO to`: rebind `from`'s provider to `to`, and
@@ -637,6 +636,9 @@ pub(crate) async fn rename_relation(
         Some(catalog) => Some(catalog.lock().await),
         None => None,
     };
+    // One `ALTER` at a time: `ADD SEMANTIC COLUMN` re-registers the table
+    // it read, and would bring the old name back.
+    let _alters = crate::semantic_column::ALTERS.lock().await;
     let refuse = |message: String| SemcastError::DataFusion(DataFusionError::Plan(message));
     // A schema that doesn't resolve has no `from` in it.
     if !ctx.table_exist(from.clone()).unwrap_or(false) {
@@ -650,14 +652,17 @@ pub(crate) async fn rename_relation(
     }
     let provider = ctx.table_provider(from.clone()).await?;
     // Indexes are keyed by bare name, so one on a same-named table in
-    // another schema can't be told apart from `from`'s: refuse either way.
-    if runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.has_indexes(from.table()))
-    {
+    // another schema can't be told apart from `from`'s, and one under the
+    // new bare name would attach to it: refuse either way.
+    if let Some(indexed) = [from, to].into_iter().find(|name| {
+        runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.has_indexes(name.table()))
+    }) {
         return Err(refuse(format!(
-            "{from} has a semantic index, which is keyed by the table's name; drop the \
-             table and create it under the new name instead"
+            "a semantic index is keyed by the bare name {}; drop the table and create \
+             it under the new name instead",
+            indexed.table()
         )));
     }
     let old_name = resolve(ctx, from);

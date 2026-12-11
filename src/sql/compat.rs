@@ -31,10 +31,11 @@ use datafusion::sql::sqlparser::ast::Statement as SQLStatement;
 
 use crate::SemcastError;
 
-/// The temporary tables one connection created, each with the provider it
-/// registered. Weak: a table dropped by name frees its rows at once, not
-/// when the connection closes.
-pub type TemporaryTables = Arc<Mutex<Vec<(TableReference, Weak<dyn TableProvider>)>>>;
+/// The providers of the temporary tables one connection created. Weak: a
+/// table dropped by name frees its rows at once, not when the connection
+/// closes. Not names: a renamed temporary table, or one wrapped by a
+/// semantic column, is found by its provider wherever it is.
+pub type TemporaryTables = Arc<Mutex<Vec<Weak<dyn TableProvider>>>>;
 
 tokio::task_local! {
     static TEMPORARY_TABLES: TemporaryTables;
@@ -112,47 +113,89 @@ async fn create_owned(
         };
     }
     let mut tables = tables.lock().expect("temporary tables poisoned");
-    tables.retain(|(_, table)| table.strong_count() > 0);
-    tables.push((name.clone(), Arc::downgrade(&provider)));
+    tables.retain(|table| table.strong_count() > 0);
+    tables.push(Arc::downgrade(&provider));
     let no_rows = LogicalPlanBuilder::empty(false).build()?;
     Ok(DataFrame::new(ctx.state(), no_rows))
 }
 
-/// Drop `tables`, as `DROP TABLE` would (an index on one goes with it), each
-/// only while its name still holds the provider it was created with.
+/// Drop `tables` from the session, wherever each now is (renamed, or
+/// wrapped by a semantic column), its semantic indexes with it. The durable
+/// catalog is not touched: a temporary table is never saved, and a saved
+/// definition under the same name is someone else's.
 ///
-/// The name is checked before it is deregistered, and the provider the
+/// Each name is checked before it is deregistered, and the provider the
 /// deregistration gives back is checked again: one rebound in between is put
 /// back, and if even that fails (a third statement took the name in that
 /// instant) the loss is logged as an error.
 pub async fn drop_temporary_tables(ctx: &SessionContext, tables: &TemporaryTables) {
     let tables = std::mem::take(&mut *tables.lock().expect("temporary tables poisoned"));
-    for (name, provider) in tables {
+    for provider in tables {
         // Gone already: dropped by name, its rows freed.
         let Some(provider) = provider.upgrade() else {
             continue;
         };
-        let current = ctx.table_provider(name.clone()).await;
-        if !current.is_ok_and(|current| Arc::ptr_eq(&current, &provider)) {
-            continue;
-        }
-        let dropped = match ctx.deregister_table(name.clone()) {
-            Ok(Some(current)) if Arc::ptr_eq(&current, &provider) => {
-                crate::catalog::forget_dropped(ctx, &name).await
-            }
-            Ok(Some(current)) => {
-                if let Err(error) = ctx.register_table(name.clone(), current) {
-                    tracing::error!(%name, %error, "a table rebound while a temporary one was dropped could not be put back");
+        for name in names_holding(ctx, &provider).await {
+            let dropped = match ctx.deregister_table(name.clone()) {
+                Ok(Some(current)) if holds(&current, &provider) => {
+                    crate::catalog::forget_in_session(ctx, &name).await;
+                    Ok(())
                 }
-                Ok(())
+                Ok(Some(current)) => {
+                    if let Err(error) = ctx.register_table(name.clone(), current) {
+                        tracing::error!(
+                            %name, %error,
+                            "a table rebound while a temporary one was dropped could not be put back"
+                        );
+                    }
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = dropped {
+                tracing::warn!(%name, %error, "could not drop a temporary table");
             }
-            Ok(None) => Ok(()),
-            Err(error) => Err(error.into()),
-        };
-        if let Err(error) = dropped {
-            tracing::warn!(%name, %error, "could not drop a temporary table");
         }
     }
+}
+
+/// Whether `current` is `owned`, or a semantic-column wrapper over it.
+fn holds(current: &Arc<dyn TableProvider>, owned: &Arc<dyn TableProvider>) -> bool {
+    Arc::ptr_eq(current, owned)
+        || current
+            .downcast_ref::<crate::semantic_column::SemanticColumnsTable>()
+            .is_some_and(|wrapped| Arc::ptr_eq(wrapped.inner(), owned))
+}
+
+/// Every name, in every schema, whose table [`holds`] `owned`.
+async fn names_holding(
+    ctx: &SessionContext,
+    owned: &Arc<dyn TableProvider>,
+) -> Vec<TableReference> {
+    let mut names = Vec::new();
+    for catalog_name in ctx.catalog_names() {
+        let Some(catalog) = ctx.catalog(&catalog_name) else {
+            continue;
+        };
+        for schema_name in catalog.schema_names() {
+            let Some(schema) = catalog.schema(&schema_name) else {
+                continue;
+            };
+            for table in schema.table_names() {
+                if let Ok(Some(current)) = schema.table(&table).await
+                    && holds(&current, owned)
+                {
+                    names.push(TableReference::full(
+                        catalog_name.as_str(),
+                        schema_name.as_str(),
+                        table.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    names
 }
 
 fn plan_error(message: &str) -> SemcastError {
@@ -249,7 +292,29 @@ mod tests {
         })
         .await;
         let held = tables.lock().unwrap();
-        assert!(held.iter().all(|(_, table)| table.strong_count() == 0));
+        assert!(held.iter().all(|table| table.strong_count() == 0));
+    }
+
+    /// Renamed or wrapped by a semantic column, a temporary table is still
+    /// the connection's.
+    #[tokio::test]
+    async fn a_renamed_or_wrapped_temporary_table_is_still_dropped() {
+        let ctx = semcast_context(Arc::new(MockModel::default()));
+        let tables = TemporaryTables::default();
+        with_temporary_tables(Arc::clone(&tables), async {
+            for statement in [
+                "CREATE TEMPORARY TABLE a AS SELECT 'x' AS body",
+                "ALTER TABLE a RENAME TO a2",
+                "CREATE TEMPORARY TABLE b AS SELECT 'x' AS body",
+                "ALTER TABLE b ADD SEMANTIC COLUMN angry AS (body MEANS 'angry')",
+            ] {
+                run(&ctx, statement).await.unwrap();
+            }
+        })
+        .await;
+        drop_temporary_tables(&ctx, &tables).await;
+        assert!(!ctx.table_exist("a2").unwrap());
+        assert!(!ctx.table_exist("b").unwrap());
     }
 
     #[tokio::test]

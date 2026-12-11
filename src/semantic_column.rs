@@ -557,7 +557,7 @@ pub async fn refresh_column(
 /// One `ALTER` at a time: each reads the table's columns, changes them, and
 /// writes them back (or wraps the table), and two interleaved would lose one's
 /// change.
-static ALTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ALTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The catalog key of a semantic column: `table(name)` by the table's fully
 /// resolved name, so `public.tickets` and `tickets` name one entry, and a
