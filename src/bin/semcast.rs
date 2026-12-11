@@ -349,6 +349,13 @@ async fn main() -> std::io::Result<()> {
         args.max_concurrent_jobs,
     );
 
+    // Never saved: `install` bypasses `semcast::sql`, so the catalog never
+    // sees the shim's views. Before the restore, so a saved view may read
+    // them. A saved relation named like one of them fails to restore.
+    semcast::server::pg_catalog::install(&ctx)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
     // After everything is registered, so a saved view may read any of it.
     let restored = semcast::restore_catalog(&ctx)
         .await
@@ -360,12 +367,6 @@ async fn main() -> std::io::Result<()> {
             restored.failed.len(),
         );
     }
-
-    // Never saved: `install` bypasses `semcast::sql`, so the catalog never
-    // sees the shim's views.
-    semcast::server::pg_catalog::install(&ctx)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let engine = Arc::new(QueryEngine::new(ctx).with_jobs(jobs));
 

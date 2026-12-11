@@ -277,7 +277,7 @@ pub(crate) async fn run_sql(
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
-    sql::compat::demote_temporary_tables(&mut statement)?;
+    let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
     // A capped statement runs on its own state, where the planner finds its
     // budget. The catalogs are shared, so DDL (a CTAS) lands in the session;
     // what lives in the state itself is changed on the session's (below).
@@ -357,6 +357,16 @@ pub(crate) async fn run_sql(
                     .to_owned(),
             )
             .into());
+        }
+        // Built here, after every rewrite, so the connection that asked for
+        // it owns exactly the table it made.
+        if temporary
+            && let datafusion::logical_expr::LogicalPlan::Ddl(
+                datafusion::logical_expr::DdlStatement::CreateMemoryTable(create),
+            ) = &plan
+            && let Some(created) = sql::compat::create_temporary_table(ctx, create).await
+        {
+            return created;
         }
         return catalog::execute_ddl(ctx, plan, text, record).await;
     }

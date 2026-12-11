@@ -829,3 +829,22 @@ async fn a_rename_onto_a_taken_name_is_refused() {
     assert!(error.to_string().contains("already exists"), "{error}");
     assert!(ctx.table_exist("a").unwrap());
 }
+
+/// Indexes are keyed by bare name, so an index on `raw.tickets` must not
+/// block renaming `analytics.tickets`, as dbt's swap of that model does.
+#[tokio::test]
+async fn an_index_on_a_same_named_table_elsewhere_does_not_block_a_rename() {
+    let disk = Disk::new();
+    let ctx = disk.session(Arc::new(MockModel::default())).await;
+    run(&ctx, &disk.create_tickets()).await;
+    run(&ctx, "CREATE SEMANTIC INDEX ON tickets(body)").await;
+    run(&ctx, "CREATE SCHEMA analytics").await;
+    run(&ctx, "CREATE TABLE analytics.tickets AS VALUES (1)").await;
+    run(
+        &ctx,
+        "ALTER TABLE analytics.tickets RENAME TO tickets__dbt_backup",
+    )
+    .await;
+    assert!(ctx.table_exist("analytics.tickets__dbt_backup").unwrap());
+    assert!(runtime(&ctx).index_for("tickets", "body").is_some());
+}

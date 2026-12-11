@@ -627,9 +627,12 @@ pub(crate) async fn rename_relation(
         return Err(refuse(format!("relation {to} already exists")));
     }
     let provider = ctx.table_provider(from.clone()).await?;
+    // Indexes are keyed by bare name: one is `from`'s only if no other
+    // table has that name.
     if runtime
         .as_ref()
         .is_some_and(|runtime| runtime.has_indexes(from.table()))
+        && bare_name_count(ctx, from.table()) == 1
     {
         return Err(refuse(format!(
             "{from} has a semantic index, which is keyed by the table's name; drop the \
@@ -904,15 +907,26 @@ fn refuse_relative_paths(ctx: &SessionContext, plan: &LogicalPlan) -> Result<()>
 
 /// Whether any schema of any catalog still has a table of bare name `table`.
 fn bare_name_in_use(ctx: &SessionContext, table: &str) -> bool {
-    ctx.catalog_names().iter().any(|name| {
-        ctx.catalog(name).is_some_and(|catalog| {
-            catalog.schema_names().iter().any(|schema| {
-                catalog
-                    .schema(schema)
-                    .is_some_and(|schema| schema.table_exist(table))
-            })
+    bare_name_count(ctx, table) > 0
+}
+
+/// How many schemas, across catalogs, have a table of bare name `table`.
+fn bare_name_count(ctx: &SessionContext, table: &str) -> usize {
+    ctx.catalog_names()
+        .iter()
+        .filter_map(|name| ctx.catalog(name))
+        .map(|catalog| {
+            catalog
+                .schema_names()
+                .iter()
+                .filter(|schema| {
+                    catalog
+                        .schema(schema)
+                        .is_some_and(|schema| schema.table_exist(table))
+                })
+                .count()
         })
-    })
+        .sum()
 }
 
 fn resolve(ctx: &SessionContext, name: &TableReference) -> String {

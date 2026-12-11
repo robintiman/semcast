@@ -52,7 +52,7 @@ pub fn parse_rename(query: &str) -> Option<RenameTable> {
     Some(RenameTable { from, to })
 }
 
-pub(crate) fn table_reference(name: &ObjectName) -> Option<TableReference> {
+fn table_reference(name: &ObjectName) -> Option<TableReference> {
     let parts: Vec<String> = idents(name).map(normalize).collect();
     match parts.as_slice() {
         [table] => Some(TableReference::bare(table.clone())),
