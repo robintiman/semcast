@@ -444,13 +444,16 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     crate::physical::aggregate::DEFAULT_AGG_CHAR_BUDGET,
                     |runtime| runtime.agg_char_budget(),
                 );
-            return Ok(Some(Arc::new(SemAggregateExec::new(
-                Arc::clone(&physical_inputs[0]),
-                calls,
-                char_budget,
-                Arc::clone(&self.model),
-                Arc::clone(&self.cache),
-            )?)));
+            return Ok(Some(Arc::new(
+                SemAggregateExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    calls,
+                    char_budget,
+                    charge(&self.model)?,
+                    Arc::clone(&self.cache),
+                )?
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         if let Some(classify) = node.as_any().downcast_ref::<SemClassifyNode>() {
             let model = charge(&self.model)?;

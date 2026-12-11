@@ -60,6 +60,7 @@ use futures::TryStreamExt;
 
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally};
 use crate::semir::{aggregate_answer_key, input_digest, members_digest};
 
 /// Version of the synthesized `sem_agg` prompts. Participates in cache keys:
@@ -152,6 +153,8 @@ pub struct SemAggregateExec {
     char_budget: usize,
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    /// Failed calls, judged against the max error ratio.
+    errors: Arc<ErrorTally>,
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -194,10 +197,18 @@ impl SemAggregateExec {
             char_budget: char_budget.max(2 * MEMBER_SEPARATOR.len() + 2),
             model,
             cache,
+            errors: Arc::new(ErrorTally::new("SemAggregateExec", DEFAULT_MAX_ERROR_RATIO)),
             output_schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Fail the statement once more than `ratio` of the calls asked fail
+    /// ([`crate::physical::errors`]).
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemAggregateExec", ratio));
+        self
     }
 }
 
@@ -250,13 +261,16 @@ impl ExecutionPlan for SemAggregateExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(
-            Arc::clone(&children[0]),
-            self.calls.clone(),
-            self.char_budget,
-            Arc::clone(&self.model),
-            Arc::clone(&self.cache),
-        )?))
+        Ok(Arc::new(
+            Self::new(
+                Arc::clone(&children[0]),
+                self.calls.clone(),
+                self.char_budget,
+                Arc::clone(&self.model),
+                Arc::clone(&self.cache),
+            )?
+            .with_max_error_ratio(self.errors.max_ratio()),
+        ))
     }
 
     fn execute(
@@ -273,6 +287,7 @@ impl ExecutionPlan for SemAggregateExec {
             model_id: self.model.id(),
             model: Arc::clone(&self.model),
             cache: Arc::clone(&self.cache),
+            errors: Arc::clone(&self.errors),
             output_schema: Arc::clone(&self.output_schema),
             groups: counter("groups"),
             groups_failed: counter("groups_failed"),
@@ -324,6 +339,7 @@ struct Asker {
     model_id: ModelId,
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    errors: Arc<ErrorTally>,
     output_schema: SchemaRef,
     /// Groups with at least one text, asked or read from the store.
     groups: Count,
@@ -361,7 +377,7 @@ impl Asker {
             let answers = futures::future::join_all(groups).await;
             let mut builder = StringBuilder::with_capacity(answers.len(), 0);
             for answer in answers {
-                builder.append_option(answer);
+                builder.append_option(answer?);
             }
             columns[call.column] = Arc::new(builder.finish());
         }
@@ -372,10 +388,15 @@ impl Asker {
     }
 
     /// The answer about one group, `None` when it has no text or a call
-    /// failed.
-    async fn answer_group(&self, instruction: &str, members: Vec<String>) -> Option<String> {
+    /// failed; an error when the statement must fail (a budget stop, or
+    /// past the max error ratio).
+    async fn answer_group(
+        &self,
+        instruction: &str,
+        members: Vec<String>,
+    ) -> Result<Option<String>> {
         if members.is_empty() {
-            return None;
+            return Ok(None);
         }
         self.groups.add(1);
         let cap = self.char_budget / 2 - MEMBER_SEPARATOR.len();
@@ -391,7 +412,7 @@ impl Asker {
         let whole = self.key(instruction, members_digest(&digests), false);
         if let Some(CachedValue::Value(answer)) = self.cache.get(&whole) {
             self.cache_hits.add(1);
-            return Some(answer);
+            return Ok(Some(answer));
         }
         let mut first = true;
         loop {
@@ -402,13 +423,13 @@ impl Asker {
                 } else {
                     Step::Reduce { last: true }
                 };
-                let answer = self.ask(instruction, step, &items, &parts[0]).await;
+                let answer = self.ask(instruction, step, &items, &parts[0]).await?;
                 let Some(answer) = answer.into_iter().next().flatten() else {
                     self.groups_failed.add(1);
-                    return None;
+                    return Ok(None);
                 };
                 self.cache.put(whole, CachedValue::Value(answer.clone()));
-                return Some(answer);
+                return Ok(Some(answer));
             }
             let step = if first {
                 Step::Part
@@ -439,7 +460,7 @@ impl Asker {
             }
             let asked: Vec<&[usize]> = missing.iter().map(|&i| parts[i].as_slice()).collect();
             self.partials.add(asked.len());
-            let answers = self.ask_many(instruction, step, &items, &asked).await;
+            let answers = self.ask_many(instruction, step, &items, &asked).await?;
             let mut failed = false;
             for (&i, answer) in missing.iter().zip(answers) {
                 match answer {
@@ -452,7 +473,7 @@ impl Asker {
             }
             if failed {
                 self.groups_failed.add(1);
-                return None;
+                return Ok(None);
             }
             items = next;
             first = false;
@@ -465,20 +486,22 @@ impl Asker {
         step: Step,
         items: &[Item],
         part: &[usize],
-    ) -> Vec<Option<String>> {
+    ) -> Result<Vec<Option<String>>> {
         self.ask_many(instruction, step, items, &[part]).await
     }
 
-    /// One call per part, sent together; `None` where a call failed.
+    /// One call per part, sent together; `None` where a call failed. A
+    /// budget stop, or failures past the max error ratio, fail the
+    /// statement.
     async fn ask_many(
         &self,
         instruction: &str,
         step: Step,
         items: &[Item],
         parts: &[&[usize]],
-    ) -> Vec<Option<String>> {
+    ) -> Result<Vec<Option<String>>> {
         if parts.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let system = prompt(instruction, step);
         let requests: Vec<CompletionRequest> = parts
@@ -500,7 +523,17 @@ impl Asker {
         let completions = self.model.complete(requests).await;
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
-        completions
+        // A budget stop is no failed group: it fails the statement, since a
+        // short result would be a wrong one.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
+        }
+        let failures: Vec<String> = completions
+            .iter()
+            .filter_map(|completion| completion.as_ref().err().map(ToString::to_string))
+            .collect();
+        self.errors.record(completions.len(), failures)?;
+        Ok(completions
             .into_iter()
             .map(|completion| match completion {
                 Ok(completion) => Some(completion.text.trim().to_owned()),
@@ -509,7 +542,7 @@ impl Asker {
                     None
                 }
             })
-            .collect()
+            .collect())
     }
 
     fn key(&self, instruction: &str, members: u128, partial: bool) -> CacheKey {

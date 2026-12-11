@@ -592,3 +592,40 @@ async fn the_budget_keys_partials_but_not_whole_answers() {
     let (_, counts) = run(&other, &BY_PRODUCT.replace("FROM t", "FROM g")).await;
     assert_eq!(counts.agg_cache_hits, 0, "{counts:?}");
 }
+
+#[tokio::test]
+async fn sem_agg_is_capped_by_max_calls() {
+    let model = Arc::new(model());
+    let ctx = context(Arc::clone(&model), None);
+    table(&ctx, "complaints", &COMPLAINTS).await;
+    let error = error_of(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'the top complaint') FROM complaints \
+         GROUP BY product WITH MAX_CALLS 1",
+    )
+    .await;
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert!(model.completion_calls() <= 1, "never more than the cap");
+}
+
+#[tokio::test]
+async fn sem_agg_fails_loudly_when_its_calls_fail() {
+    // Twelve groups, every call failing: past the minimum of 10 asked.
+    let model = Arc::new(model().failing_on([":"]));
+    let ctx = context(Arc::clone(&model), None);
+    let products: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+    let texts: Vec<String> = products.iter().map(|p| format!("{p}: broke")).collect();
+    let rows: Vec<(&str, Option<&str>)> = products
+        .iter()
+        .zip(&texts)
+        .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+        .collect();
+    table(&ctx, "complaints", &rows).await;
+    let error = error_of(
+        &ctx,
+        "SELECT product, sem_agg(complaint, 'the top complaint') FROM complaints \
+         GROUP BY product",
+    )
+    .await;
+    assert!(error.contains("SemAggregateExec"), "{error}");
+}
