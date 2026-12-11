@@ -325,11 +325,14 @@ async fn dbt_catalog_queries_answer() {
         })
         .collect();
     kinds.sort();
+    // `semcast_verdicts` is semcast's own system view; dbt ignores
+    // relations it doesn't manage.
     assert_eq!(
         kinds,
         vec![
             ("orders".to_owned(), "table".to_owned()),
             ("recent".to_owned(), "view".to_owned()),
+            ("semcast_verdicts".to_owned(), "view".to_owned()),
         ],
     );
 
@@ -1051,4 +1054,39 @@ async fn caps_stay_with_their_connection() {
         .simple_query("SELECT id FROM t WHERE body MEANS 'more'")
         .await
         .unwrap();
+}
+
+/// pgJDBC sends `SET` through Parse/Bind/Execute: the extended protocol
+/// keeps a connection's caps as the simple protocol does.
+#[tokio::test]
+async fn caps_are_set_over_the_extended_protocol() {
+    let (client, _) = connect(Arc::new(MockModel::answering_yes_to(["sync"]))).await;
+    client
+        .simple_query(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'sync'), (2, 'other'), (3, 'more')) \
+             AS v(id, body)",
+        )
+        .await
+        .unwrap();
+    client
+        .execute("SET semcast.max_calls = 1", &[])
+        .await
+        .unwrap();
+    let shown = client.query("SHOW semcast.max_calls", &[]).await.unwrap();
+    assert_eq!(shown[0].get::<_, &str>(0), "1");
+    let error = client
+        .query("SELECT id FROM t WHERE body MEANS $1", &[&"sync"])
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_owned();
+    assert!(message.contains("budget exceeded"), "{message}");
+    client
+        .execute("RESET semcast.max_calls", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("SELECT id FROM t WHERE body MEANS $1", &[&"sync"])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
 }
