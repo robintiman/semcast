@@ -891,6 +891,12 @@ already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
 refuses a table that has saved semantic columns, or that shares its bare name
 with an indexed table (indexes are keyed by bare name).
 
+Two differences from Postgres matter to a dbt project. A run is not
+transactional: `BEGIN`/`ROLLBACK` do nothing, so a model whose post-hook
+fails after the swap stays in place. And a view keeps reading the table it
+was planned over until it is rebuilt: after `dbt run -s m`, views over `m`
+show its old rows, so select them too (`-s m+`).
+
 ## Roadmap
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
