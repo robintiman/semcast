@@ -103,6 +103,8 @@ impl DocVectors {
                             }
                             vectors.extend(built);
                         }
+                        // A budget stop fails the statement; it loses no vector.
+                        Err(error) if error.is_budget_exceeded() => return Err(error.into()),
                         Err(error) => {
                             // An empty text never had a vector to lose.
                             let lost = batch
@@ -143,6 +145,7 @@ impl DocVectors {
                             counts.docs_vectored.add(built.len());
                             return Ok(built);
                         }
+                        Err(error) if error.is_budget_exceeded() => return Err(error.into()),
                         // The size may have changed under the same id (a
                         // re-pulled model): forget it and probe again.
                         Err(error) => {

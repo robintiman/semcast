@@ -674,7 +674,7 @@ impl Scanner {
             let tranche = (labelled + calibration.sample_size).min(pool.len());
             let new_labels = self
                 .label_sample(calibration, &pool[labelled..tranche])
-                .await;
+                .await?;
             let to_check: Vec<(u64, Vec<String>)> = new_labels
                 .iter()
                 .filter(|_| !chunks_ruled_out)
@@ -686,7 +686,7 @@ impl Scanner {
                 .filter(|(hash, _)| !chunked.contains_key(hash))
                 .collect();
             self.calibration_chunk_checks.add(to_check.len());
-            chunked.extend(self.ask_chunked(calibration, &to_check).await);
+            chunked.extend(self.ask_chunked(calibration, &to_check).await?);
             labels.extend(new_labels);
             labelled = tranche;
 
@@ -1087,7 +1087,7 @@ impl Scanner {
             let tranche = (labelled + calibration.sample_size).min(pool.len());
             let new_labels = self
                 .label_sample(calibration, &pool[labelled..tranche])
-                .await;
+                .await?;
             let maybe_matches: Vec<&str> = new_labels
                 .iter()
                 .filter(|(_, label)| *label != Some(false))
@@ -1102,11 +1102,11 @@ impl Scanner {
                 .filter(|(hash, _)| !chunked.contains_key(hash))
                 .collect();
             self.calibration_chunk_checks.add(to_check.len());
-            chunked.extend(self.ask_chunked(calibration, &to_check).await);
+            chunked.extend(self.ask_chunked(calibration, &to_check).await?);
             // Every sampled document is scored, matches or not: the share
             // passing a scorer floor is what prices verify.
             let to_score: Vec<&str> = new_labels.iter().map(|(text, _)| text.as_str()).collect();
-            sample_scores.extend(scorer.score(&to_score).await);
+            sample_scores.extend(scorer.score(&to_score).await?);
             labels.extend(new_labels);
             labelled = tranche;
 
@@ -1282,7 +1282,7 @@ impl Scanner {
                 .map(|(_, text)| *text)
                 .collect();
             let mut scores = sample_scores;
-            scores.extend(scorer.score(&unscored).await);
+            scores.extend(scorer.score(&unscored).await?);
             scorer_pruned = reaching
                 .iter()
                 .filter(|(hash, _)| scores.get(hash).is_some_and(|p| *p < choice.scorer_floor))
@@ -1339,7 +1339,11 @@ impl Scanner {
     }
 
     /// Ground-truth labels for the sample; see [`Labeler`].
-    async fn label_sample(&self, calibration: &CalibrationConfig, sample: &[String]) -> Vec<Label> {
+    async fn label_sample(
+        &self,
+        calibration: &CalibrationConfig,
+        sample: &[String],
+    ) -> crate::Result<Vec<Label>> {
         self.labeler(calibration).label(sample).await
     }
 
@@ -1348,9 +1352,9 @@ impl Scanner {
         &self,
         calibration: &CalibrationConfig,
         docs: &[(u64, Vec<String>)],
-    ) -> Vec<(u64, Option<bool>)> {
+    ) -> crate::Result<Vec<(u64, Option<bool>)>> {
         if docs.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.labeler(calibration).chunked(docs).await
     }

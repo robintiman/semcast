@@ -83,6 +83,32 @@ pub struct FunnelEstimate {
     pub uncalibrated: bool,
     /// A `LIMIT` verify stops at, set when the plan pushes one down.
     pub fetch: Option<usize>,
+    /// The statement's cap this estimate passes ([`Self::check_caps`]).
+    pub over_cap: Option<String>,
+}
+
+impl FunnelEstimate {
+    /// Note where this estimate alone passes the statement's `MAX_CALLS` or
+    /// `MAX_COST`. A note, not a refusal: the estimate is priced before
+    /// stored answers, so a repeat query can fit a cap its estimate passes.
+    pub fn check_caps(mut self, caps: crate::model::QueryCaps) -> Self {
+        let calls = self.verify_calls.map(|verify| {
+            verify + self.scorer_calls.unwrap_or(0.0) + self.labels.unwrap_or(0) as f64
+        });
+        let mut over = Vec::new();
+        if let (Some(max), Some(calls)) = (caps.max_calls, calls)
+            && calls > max as f64
+        {
+            over.push(format!("MAX_CALLS {max}"));
+        }
+        if let (Some(max), Some(cost)) = (caps.max_cost_usd, self.cost_usd)
+            && cost > max
+        {
+            over.push(format!("MAX_COST {}", dollars(max)));
+        }
+        self.over_cap = (!over.is_empty()).then(|| over.join(" and "));
+        self
+    }
 }
 
 /// Combine what the planner built with what the store has seen.
@@ -139,6 +165,7 @@ pub fn derive_funnel(facts: &FunnelFacts) -> FunnelEstimate {
         joint,
         uncalibrated: facts.index && facts.recall.is_none(),
         fetch: None,
+        over_cap: None,
     }
 }
 
@@ -228,7 +255,14 @@ impl std::fmt::Display for FunnelEstimate {
             ),
             Some(cost) => write!(f, ", session model ~{} at list price", dollars(cost)),
             None => write!(f, ", cost unknown"),
+        }?;
+        if let Some(cap) = &self.over_cap {
+            write!(
+                f,
+                "; OVER {cap}: the statement fails at the cap unless stored answers cover the rest"
+            )?;
         }
+        Ok(())
     }
 }
 

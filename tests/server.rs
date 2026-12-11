@@ -235,3 +235,100 @@ async fn live_ollama_means_query_over_the_wire() {
         "progress notices arrive from a live model",
     );
 }
+
+#[tokio::test]
+async fn a_connection_caps_its_own_statements() {
+    let (client, notices) = connect(Arc::new(MockModel::answering_yes_to(["sync"]))).await;
+    client
+        .simple_query(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'sync'), (2, 'other'), (3, 'more')) \
+             AS v(id, body)",
+        )
+        .await
+        .unwrap();
+    client
+        .simple_query("SET semcast.max_calls = 1")
+        .await
+        .unwrap();
+    let shown = client.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["1"]);
+    let error = client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'sync'")
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_owned();
+    assert!(message.contains("budget exceeded"), "{message}");
+
+    // The statement's own cap wins; the NOTICE reports what it spent.
+    let rows = client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'sync' WITH MAX_CALLS 10")
+        .await
+        .unwrap();
+    assert_eq!(single_column(&rows), vec!["1"]);
+    let notices = notices.lock().unwrap().clone();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with("funnel done") && n.contains("budget: 2 of 10 calls")),
+        "{notices:?}"
+    );
+
+    // RESET clears the default.
+    client
+        .simple_query("RESET semcast.max_calls")
+        .await
+        .unwrap();
+    client
+        .simple_query("SELECT id FROM t WHERE body MEANS 'other'")
+        .await
+        .unwrap();
+}
+
+/// Caps are each connection's own, and `DISCARD ALL` (a pooler handing the
+/// connection to its next client) clears them.
+#[tokio::test]
+async fn caps_stay_with_their_connection() {
+    let model = Arc::new(MockModel::answering_yes_to(["sync"]));
+    let ctx = SemcastContextBuilder::new(model).build();
+    let engine = Arc::new(QueryEngine::new(Arc::new(ctx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, engine));
+    let open = || async move {
+        let (client, connection) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=test dbname=semcast"),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        client
+    };
+    let (capped, other) = (open().await, open().await);
+    capped
+        .simple_query(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'sync'), (2, 'other'), (3, 'more')) \
+             AS v(id, body)",
+        )
+        .await
+        .unwrap();
+    capped
+        .simple_query("SET semcast.max_calls = 0")
+        .await
+        .unwrap();
+    let query = "SELECT id FROM t WHERE body MEANS 'sync'";
+    assert!(capped.simple_query(query).await.is_err());
+    // The other connection never set a cap.
+    let rows = other.simple_query(query).await.unwrap();
+    assert_eq!(single_column(&rows), vec!["1"]);
+    let shown = other.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["unlimited"]);
+
+    capped.simple_query("DISCARD ALL").await.unwrap();
+    let shown = capped.simple_query("SHOW semcast.max_calls").await.unwrap();
+    assert_eq!(single_column(&shown), vec!["unlimited"]);
+    capped
+        .simple_query("SELECT id FROM t WHERE body MEANS 'more'")
+        .await
+        .unwrap();
+}

@@ -2,9 +2,11 @@
 //! statement, whether the engine sees it. Clients open with session chatter
 //! (`SET`, `BEGIN`, `SHOW transaction_isolation`) that DataFusion would
 //! reject — and the context is shared across connections, so `SET` must not
-//! reach it anyway.
+//! reach it anyway. The one `SET` that does something is `SET
+//! semcast.max_calls` / `semcast.max_cost`: a default cap for the
+//! connection's statements, kept in the connection's own metadata.
 
-use datafusion::sql::sqlparser::ast::Statement;
+use datafusion::sql::sqlparser::ast::{Reset, Statement};
 use datafusion::sql::sqlparser::parser::Parser;
 
 use crate::sql::SemcastDialect;
@@ -14,8 +16,18 @@ use super::jobs;
 
 /// Where a statement goes. `Canned*` variants answer client handshake
 /// probes without touching the engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Route<'a> {
+    /// `SET semcast.max_calls = n`, `SET semcast.max_cost = '$x'`, or a
+    /// `RESET` of them: this connection's default caps.
+    SetCap(CapSetting),
+    /// `DISCARD ALL`: a pooler's reset between clients, which must not
+    /// hand one client's caps to the next.
+    DiscardAll,
+    /// `SHOW semcast.max_calls` / `SHOW semcast.max_cost`.
+    ShowCap(&'static str),
+    /// A malformed cap setting; the message goes straight to the client.
+    SettingError(String),
     /// No-op accepted for client compatibility; respond with this command tag.
     NoOp(&'static str),
     /// One-row `SHOW transaction_isolation` answer.
@@ -30,6 +42,92 @@ pub enum Route<'a> {
     JobError(String),
     /// Everything real: `semcast::sql` via the query engine.
     Engine,
+}
+
+/// The connection metadata key of `semcast.max_calls`.
+pub const MAX_CALLS_SETTING: &str = "semcast.max_calls";
+/// The connection metadata key of `semcast.max_cost`.
+pub const MAX_COST_SETTING: &str = "semcast.max_cost";
+
+/// A change to a connection's default caps. `None` clears one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapSetting {
+    MaxCalls(Option<u64>),
+    MaxCost(Option<f64>),
+    /// `RESET ALL`.
+    ResetAll,
+}
+
+/// Read a connection's default caps back out of its metadata.
+pub fn caps_from_settings(
+    settings: &std::collections::HashMap<String, String>,
+) -> crate::model::QueryCaps {
+    crate::model::QueryCaps {
+        max_calls: settings
+            .get(MAX_CALLS_SETTING)
+            .and_then(|value| value.parse().ok()),
+        max_cost_usd: settings
+            .get(MAX_COST_SETTING)
+            .and_then(|value| value.parse().ok()),
+    }
+}
+
+/// Apply `setting` to a connection's metadata.
+pub fn apply_cap_setting(
+    settings: &mut std::collections::HashMap<String, String>,
+    setting: &CapSetting,
+) {
+    let mut put = |key: &str, value: Option<String>| match value {
+        Some(value) => {
+            settings.insert(key.to_owned(), value);
+        }
+        None => {
+            settings.remove(key);
+        }
+    };
+    match setting {
+        CapSetting::MaxCalls(calls) => put(MAX_CALLS_SETTING, calls.map(|c| c.to_string())),
+        CapSetting::MaxCost(usd) => put(MAX_COST_SETTING, usd.map(|c| c.to_string())),
+        CapSetting::ResetAll => {
+            put(MAX_CALLS_SETTING, None);
+            put(MAX_COST_SETTING, None);
+        }
+    }
+}
+
+/// The `semcast.*` setting `name` names, if any.
+fn cap_setting_name(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        MAX_CALLS_SETTING => Some(MAX_CALLS_SETTING),
+        MAX_COST_SETTING => Some(MAX_COST_SETTING),
+        _ => None,
+    }
+}
+
+/// `SET <setting> = <value>` for a cap; `DEFAULT` clears it.
+fn cap_setting(setting: &'static str, value: &str) -> Route<'static> {
+    let value = value.trim();
+    let text = value.trim_matches('\'').trim();
+    if text.eq_ignore_ascii_case("default") {
+        return Route::SetCap(match setting {
+            MAX_CALLS_SETTING => CapSetting::MaxCalls(None),
+            _ => CapSetting::MaxCost(None),
+        });
+    }
+    if setting == MAX_CALLS_SETTING {
+        return match text.parse::<u64>() {
+            Ok(calls) => Route::SetCap(CapSetting::MaxCalls(Some(calls))),
+            Err(_) => Route::SettingError(format!(
+                "{setting} expects a whole number of calls, got {value}"
+            )),
+        };
+    }
+    match text.trim_start_matches('$').trim().parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd >= 0.0 => Route::SetCap(CapSetting::MaxCost(Some(usd))),
+        _ => Route::SettingError(format!(
+            "{setting} expects a dollar amount such as '$5.00', got {value}"
+        )),
+    }
 }
 
 /// Split on top-level `;`, honoring `'...'` (with `''` escapes), `"..."`
@@ -165,14 +263,35 @@ pub fn classify(statement: &str) -> Route<'_> {
         return Route::Engine;
     };
     match statement {
+        Statement::Set(datafusion::sql::sqlparser::ast::Set::SingleAssignment {
+            variable,
+            values,
+            ..
+        }) if cap_setting_name(&variable.to_string()).is_some() => {
+            let setting = cap_setting_name(&variable.to_string()).expect("checked above");
+            match values.as_slice() {
+                [value] => cap_setting(setting, &value.to_string()),
+                _ => Route::SettingError(format!("{setting} takes one value")),
+            }
+        }
         Statement::Set(_) => Route::NoOp("SET"),
         // Covers both `BEGIN` and `START TRANSACTION`.
         Statement::StartTransaction { .. } => Route::NoOp("BEGIN"),
         // Covers `END` too.
         Statement::Commit { .. } => Route::NoOp("COMMIT"),
         Statement::Rollback { .. } => Route::NoOp("ROLLBACK"),
+        Statement::Discard {
+            object_type: datafusion::sql::sqlparser::ast::DiscardObject::ALL,
+        } => Route::DiscardAll,
         Statement::Discard { .. } => Route::NoOp("DISCARD"),
-        Statement::Reset(_) => Route::NoOp("RESET"),
+        Statement::Reset(reset) => match &reset.reset {
+            Reset::ALL => Route::SetCap(CapSetting::ResetAll),
+            Reset::ConfigurationParameter(name) => match cap_setting_name(&name.to_string()) {
+                Some(MAX_CALLS_SETTING) => Route::SetCap(CapSetting::MaxCalls(None)),
+                Some(_) => Route::SetCap(CapSetting::MaxCost(None)),
+                None => Route::NoOp("RESET"),
+            },
+        },
         // `SHOW` is mostly the engine's — only the handshake probes are
         // answered here, matched on the variable the client actually asked
         // for rather than on the tail of the string.
@@ -187,7 +306,13 @@ pub fn classify(statement: &str) -> Route<'_> {
                     Route::CannedTransactionIsolation
                 }
                 "server_version" => Route::CannedServerVersion,
-                _ => Route::Engine,
+                // A dotted name may arrive as one identifier or several.
+                other => match cap_setting_name(other)
+                    .or_else(|| cap_setting_name(&other.replace(' ', ".")))
+                {
+                    Some(setting) => Route::ShowCap(setting),
+                    None => Route::Engine,
+                },
             }
         }
         _ => Route::Engine,
@@ -253,8 +378,47 @@ mod tests {
         assert_eq!(classify("START TRANSACTION"), Route::NoOp("BEGIN"));
         assert_eq!(classify("COMMIT"), Route::NoOp("COMMIT"));
         assert_eq!(classify("ROLLBACK"), Route::NoOp("ROLLBACK"));
-        assert_eq!(classify("DISCARD ALL"), Route::NoOp("DISCARD"));
-        assert_eq!(classify("RESET all"), Route::NoOp("RESET"));
+        assert_eq!(classify("DISCARD ALL"), Route::DiscardAll);
+        assert_eq!(classify("DISCARD PLANS"), Route::NoOp("DISCARD"));
+        assert_eq!(classify("RESET datestyle"), Route::NoOp("RESET"));
+    }
+
+    #[test]
+    fn cap_settings_are_the_connections() {
+        assert_eq!(
+            classify("SET semcast.max_calls = 50"),
+            Route::SetCap(CapSetting::MaxCalls(Some(50)))
+        );
+        assert_eq!(
+            classify("set SEMCAST.MAX_COST to '$0.25'"),
+            Route::SetCap(CapSetting::MaxCost(Some(0.25)))
+        );
+        assert_eq!(
+            classify("SET semcast.max_calls = DEFAULT"),
+            Route::SetCap(CapSetting::MaxCalls(None))
+        );
+        assert_eq!(
+            classify("RESET semcast.max_cost"),
+            Route::SetCap(CapSetting::MaxCost(None))
+        );
+        assert_eq!(classify("RESET ALL"), Route::SetCap(CapSetting::ResetAll));
+        assert_eq!(
+            classify("SHOW semcast.max_calls"),
+            Route::ShowCap(MAX_CALLS_SETTING)
+        );
+        assert!(matches!(
+            classify("SET semcast.max_calls = 'lots'"),
+            Route::SettingError(_)
+        ));
+
+        let mut settings = std::collections::HashMap::new();
+        apply_cap_setting(&mut settings, &CapSetting::MaxCalls(Some(5)));
+        apply_cap_setting(&mut settings, &CapSetting::MaxCost(Some(0.5)));
+        let caps = caps_from_settings(&settings);
+        assert_eq!(caps.max_calls, Some(5));
+        assert_eq!(caps.max_cost_usd, Some(0.5));
+        apply_cap_setting(&mut settings, &CapSetting::ResetAll);
+        assert!(!caps_from_settings(&settings).is_set());
     }
 
     #[test]

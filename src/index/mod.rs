@@ -145,6 +145,16 @@ pub trait SemanticIndex: std::fmt::Debug + Send + Sync {
     ///
     /// [`doc_vectors`]: SemanticIndex::doc_vectors
     async fn vectors_of(&self, texts: Vec<String>) -> Result<HashMap<u64, Embedding>>;
+
+    /// This index, embedding through `wrap` of its embedder — how a capped
+    /// statement charges its query embeds and [`vectors_of`] to its budget
+    /// ([`crate::model::cap`]). `wrap` must keep the embedder's ids.
+    ///
+    /// [`vectors_of`]: SemanticIndex::vectors_of
+    fn rewrap_embedder(
+        &self,
+        wrap: &dyn Fn(Arc<dyn ModelProvider>) -> Result<Arc<dyn ModelProvider>>,
+    ) -> Result<Arc<dyn SemanticIndex>>;
 }
 
 /// Options for [`create_semantic_index`]. The defaults use the session's
@@ -174,11 +184,21 @@ pub async fn create_semantic_index(
     let embedder = options
         .embedder
         .unwrap_or_else(|| Arc::clone(runtime.embedder()));
+    // A capped statement (`CREATE SEMANTIC INDEX ... WITH MAX_CALLS n`)
+    // builds through its budget; the index it registers embeds uncharged.
+    let budget = ctx
+        .state()
+        .config()
+        .get_extension::<crate::model::CallBudget>();
+    let build_embedder = match &budget {
+        Some(budget) => budget.wrap(Arc::clone(&embedder), false, true)?,
+        None => Arc::clone(&embedder),
+    };
     let texts = read_column_texts(ctx, table, column).await?;
     let stored = StoredIndex::create(
         crate::catalog::index_name(table, column),
         Arc::clone(runtime.chunk_store()),
-        Arc::clone(&embedder),
+        build_embedder,
         options.chunk.clone(),
         options.search,
     )
@@ -187,7 +207,10 @@ pub async fn create_semantic_index(
     // serving its old chunks until the new ones are ready.
     stored.rebuild(texts).await?;
     let dim = stored.dim();
-    let index: Arc<dyn SemanticIndex> = Arc::new(stored);
+    let index: Arc<dyn SemanticIndex> = match budget {
+        Some(_) => stored.rewrap_embedder(&|_| Ok(Arc::clone(&embedder)))?,
+        None => Arc::new(stored),
+    };
     runtime.register_index(table, column, Arc::clone(&index));
     if let Some(catalog) = runtime.catalog() {
         let _guard = catalog.lock().await;

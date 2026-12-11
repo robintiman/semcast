@@ -524,6 +524,10 @@ impl Ranker {
                 Ok(None) | Err(_) => self.rows_failed.add(1),
             }
         }
+        // A budget stop fails the statement; what was answered is stored.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
+        }
         Ok(scores)
     }
 

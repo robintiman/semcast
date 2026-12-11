@@ -344,6 +344,10 @@ impl Extractor {
                 );
             }
         }
+        // A budget stop fails the statement; what was answered is stored.
+        if let Some(error) = crate::model::cap::budget_error(&completions) {
+            return Err(error.into());
+        }
 
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
         for spec in &self.target.fields {
