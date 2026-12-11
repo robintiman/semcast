@@ -108,7 +108,7 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
     if peek_nth_is_word(&df_parser.parser, 0, "INVALIDATE") {
         let parser = &mut df_parser.parser;
         parser.next_token(); // INVALIDATE
-        return ddl::parse_invalidate(parser).map(SemcastStatement::Ddl);
+        return ddl::parse_invalidate(parser).map(ddl);
     }
     if peek_nth_is_word(&df_parser.parser, 0, "ALTER")
         && peek_nth_is_word(&df_parser.parser, 1, "TABLE")
