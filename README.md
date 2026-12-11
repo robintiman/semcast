@@ -78,7 +78,8 @@ SELECT id FROM meetings WHERE transcript MEANS $1 WITH RECALL $2
 ```
 
 A bound value is planned as the literal it stands for, so it shares cached
-verdicts with the same query typed out.
+verdicts with the same query typed out. Tested with `psql`, psycopg 3,
+asyncpg and tokio-postgres; pgJDBC, DBeaver and Grafana are not yet.
 
 Build from source:
 
@@ -110,6 +111,7 @@ Flags of `semcast serve`:
 | `--openai-embed-model` | — | required with `--embed-provider openai` |
 | `--ollama-url` | `http://localhost:11434` | |
 | `--ollama-num-ctx` | `32768` | context Ollama is asked for, in tokens; a longer input fails its row instead of being silently truncated. Raise it for long documents (memory grows with it) |
+| `--agg-char-budget` | from `--ollama-num-ctx`, else `48000` | characters one [`sem_agg`](#sem_agg) call reads; bigger groups are map-reduced |
 | `--store` | memory only | SQLite file; see [Persistence](#persistence) |
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
@@ -117,6 +119,8 @@ Flags of `semcast serve`:
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
 | `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
+| `--allow-http-locations` | off | allow `http(s)://` locations; see [Ingest](#examples) |
+| `--instance-metadata-credentials` | off | read cloud credentials from the VM's metadata service |
 
 ### Persistence
 
@@ -242,7 +246,9 @@ SELECT id FROM tickets WHERE body MEANS 'angry' WITH MAX_ERROR_RATIO 0.1;
 ```
 
 Default `0.5` (`--max-error-ratio`); `0` fails on any failure, `1` never.
-DDL (`CREATE TABLE AS`) takes only the server's.
+DDL (`CREATE TABLE AS`) takes only the server's. A join counts pairs, `sem_agg`
+calls. A `MAX_CALLS`/`MAX_COST` stop is not a failed row: it always fails the
+statement.
 
 #### `CREATE SEMANTIC INDEX`
 
@@ -485,7 +491,8 @@ the input-token estimate error of requests in flight. `MAX_COST` needs a list
 price for the model, and refuses one without. `EXPLAIN` flags an estimate over
 the cap; the progress NOTICE shows spend. Composes with the other clauses, in
 any order; `SUBMIT` carries both. Caps `CREATE SEMANTIC INDEX` and `REFRESH
-SEMANTIC VIEW/COLUMN` too. `DISCARD ALL` clears the connection defaults.
+SEMANTIC VIEW/COLUMN` too, not yet `REFRESH SEMANTIC INDEX`. `DISCARD ALL`
+clears the connection defaults.
 
 ```sql
 SELECT id FROM tickets WHERE body MEANS 'the customer is angry'
@@ -507,7 +514,7 @@ least 32) by similarity, then one model call each scores their best chunks.
 Cost tracks `k`, not the table, and the result is an approximate top-`k`: an
 indexed row the index didn't surface as a candidate can't win. A row added
 after the index was built is scored on its full text, one call each, until
-the index is rebuilt.
+`REFRESH SEMANTIC INDEX`.
 
 Without an index (or over a computed expression), every row is scored on its
 full text: one model call per distinct text, an exact top-`k`.
@@ -855,8 +862,8 @@ SELECT * FROM job_result('job_1753711331000_0000');
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
 - [x] pgwire server with funnel progress as NOTICE messages
-- [x] Extended protocol (pgJDBC/DBeaver, psycopg, asyncpg, Grafana) and `pg_catalog`
-- [x] Ingestion — Parquet/CSV on disk: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
+- [x] Extended protocol, binary results and `pg_catalog`
+- [x] Ingestion — Parquet/CSV, local or object storage: path-literal `SELECT`, `CREATE EXTERNAL TABLE`, CTAS, `COPY TO`
 - [x] Batch jobs — `SUBMIT` a statement, poll `semcast_jobs`, read `job_result()`
 - [x] Persistent, cross-session verdict cache and catalog — `--store`
 - [x] Rank — `ORDER BY … RELEVANCE TO … LIMIT k` and `relevance()`: with an
@@ -876,22 +883,22 @@ SELECT * FROM job_result('job_1753711331000_0000');
       calls at all
 - [x] Semantic aggregate — `sem_agg(text, 'instruction')`, one call per group,
       map-reduce over big groups
+- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
+      pair under a guard, else top-k blocking by embedding
+- [x] Object storage — S3, GCS, Azure, http(s)
+- [x] Query caps — `WITH MAX_CALLS`, `WITH MAX_COST`, `SET semcast.max_calls`
+- [x] Fail loudly — `--max-error-ratio`, `WITH MAX_ERROR_RATIO`
+- [x] Providers — OpenAI-compatible APIs, `--fallback-model`
+- [x] Stored answers as a table — `semcast_verdicts`, `INVALIDATE VERDICTS`
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result
 - [ ] Eval harness — calls saved and recall vs. the LLM-on-every-row baseline
-- [x] Object storage — S3, GCS, Azure, http(s)
-- [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
-      schema mapping. Needs `means()` to accept a second column instead of only a
-      literal, and an index-blocked candidate stage so it isn't a cross product
-- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
-      pair under a guard, else top-k blocking by embedding
 - [ ] Semantic join, next — listwise asks, `BLOCK BY`, `WITH RECALL`, outer joins
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)
       instead of parallel `T[]` fields; `LEVEL` ordering semantics
-- [x] `BUDGET` — hard cost caps per query (`WITH MAX_CALLS`, `WITH MAX_COST`)
 
 Want something moved up? [Open an issue](https://github.com/robintiman/semcast/issues).
 
