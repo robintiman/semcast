@@ -268,7 +268,7 @@ pub(crate) async fn run_sql(
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
-    sql::compat::demote_temporary_tables(&mut statement);
+    sql::compat::demote_temporary_tables(&mut statement)?;
     // A capped statement runs on its own state, where the planner finds its
     // budget. The catalogs are shared, so DDL (a CTAS) lands in the session;
     // what lives in the state itself is changed on the session's (below).

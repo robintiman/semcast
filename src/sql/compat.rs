@@ -20,12 +20,26 @@ use crate::sql::SemcastDialect;
 /// across connections, so the staging table is briefly visible to everyone,
 /// and a crash mid-materialization leaves it behind. It is an in-memory
 /// table, so the durable catalog never saves it.
-pub fn demote_temporary_tables(statement: &mut Statement) {
+///
+/// `CREATE OR REPLACE TEMPORARY TABLE`, which Postgres doesn't accept either,
+/// is refused: here it would replace a shared table, not shadow it.
+pub fn demote_temporary_tables(statement: &mut Statement) -> crate::Result<()> {
     if let Statement::Statement(inner) = statement
         && let SQLStatement::CreateTable(create) = inner.as_mut()
+        && create.temporary
     {
+        if create.or_replace {
+            return Err(crate::SemcastError::DataFusion(
+                datafusion::error::DataFusionError::Plan(
+                    "CREATE OR REPLACE TEMPORARY TABLE is not supported: a temporary table \
+                     is shared here, so it would replace the table for every connection"
+                        .to_owned(),
+                ),
+            ));
+        }
         create.temporary = false;
     }
+    Ok(())
 }
 
 /// The table a `CREATE TEMPORARY TABLE` statement defines, so the server
@@ -68,8 +82,11 @@ mod tests {
     fn temporary_is_dropped_from_create_table() {
         let mut statement = parse("CREATE TEMPORARY TABLE t AS SELECT 1");
         assert!(is_temporary(&statement));
-        demote_temporary_tables(&mut statement);
+        demote_temporary_tables(&mut statement).unwrap();
         assert!(!is_temporary(&statement));
+
+        let mut replace = parse("CREATE OR REPLACE TEMPORARY TABLE t AS SELECT 1");
+        assert!(demote_temporary_tables(&mut replace).is_err());
     }
 
     #[test]

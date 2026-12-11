@@ -87,9 +87,15 @@ pub async fn install(ctx: &SessionContext) -> Result<()> {
 /// doesn't know view→table edges, so a `DROP ... CASCADE` on a table leaves
 /// dependent views in the cache. Rebuilding a dropped view still works — dbt
 /// re-reads `pg_views` per run — but a cascade within one run can go stale.
+///
+/// Matched narrowly, since the answer skips the engine: a `SELECT` that
+/// reads `pg_depend` and casts `'pg_rewrite'::regclass`. Anything else that
+/// mentions them, a write above all, runs as written.
 pub fn is_relation_dependency_query(statement: &str) -> bool {
     let lower = statement.to_ascii_lowercase();
-    lower.contains("pg_depend") && lower.contains("pg_rewrite")
+    crate::sql::head::leading_words(statement, 1) == ["SELECT"]
+        && lower.contains("pg_depend")
+        && lower.contains("'pg_rewrite'::regclass")
 }
 
 #[cfg(test)]
@@ -218,5 +224,8 @@ mod tests {
              join pg_depend as d on d.classid = 'pg_rewrite'::regclass",
         ));
         assert!(!is_relation_dependency_query("SELECT * FROM pg_tables"));
+        assert!(!is_relation_dependency_query(
+            "INSERT INTO notes VALUES ('pg_depend joins ''pg_rewrite''::regclass')"
+        ));
     }
 }

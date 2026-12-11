@@ -41,10 +41,16 @@ impl SemcastHandler {
         }
     }
 
-    async fn remember_temporary_table(&self, statement: &str) {
-        let Some(name) = crate::sql::compat::temporary_table(statement) else {
-            return;
-        };
+    /// The temporary table `statement` would create, if the name is free:
+    /// `IF NOT EXISTS` over a table someone else made must not make this
+    /// connection its owner.
+    fn new_temporary_table(&self, statement: &str) -> Option<TableReference> {
+        let name = crate::sql::compat::temporary_table(statement)?;
+        let taken = self.engine.context().table_exist(name.clone());
+        matches!(taken, Ok(false)).then_some(name)
+    }
+
+    async fn remember_temporary_table(&self, name: TableReference) {
         if let Ok(provider) = self.engine.context().table_provider(name.clone()).await {
             self.temporary
                 .lock()
@@ -53,16 +59,23 @@ impl SemcastHandler {
         }
     }
 
-    /// Drop the temporary tables this connection left behind.
+    /// Drop the temporary tables this connection left behind, as `DROP
+    /// TABLE` would: an index on one goes with it.
     async fn drop_temporary_tables(&self) {
         let tables =
             std::mem::take(&mut *self.temporary.lock().expect("temporary tables poisoned"));
         let ctx = self.engine.context();
         for (name, provider) in tables {
             let current = ctx.table_provider(name.clone()).await;
-            if current.is_ok_and(|current| Arc::ptr_eq(&current, &provider))
-                && let Err(error) = ctx.deregister_table(name.clone())
-            {
+            if !current.is_ok_and(|current| Arc::ptr_eq(&current, &provider)) {
+                continue;
+            }
+            let drop = format!("DROP TABLE IF EXISTS {}", name.to_quoted_string());
+            let dropped = match crate::sql(ctx, &drop).await {
+                Ok(df) => df.collect().await.map(|_| ()).map_err(Into::into),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = dropped {
                 tracing::warn!(%name, %error, "could not drop a temporary table");
             }
         }
@@ -179,18 +192,23 @@ impl SimpleQueryHandler for SemcastHandler {
                     responses.push(Response::Error(error_info(message)));
                     break;
                 }
-                Route::Engine => match self.run_statement(client, statement).await? {
-                    Ok(response) => {
-                        self.remember_temporary_table(statement).await;
-                        responses.push(response);
+                Route::Engine => {
+                    let temporary = self.new_temporary_table(statement);
+                    match self.run_statement(client, statement).await? {
+                        Ok(response) => {
+                            if let Some(name) = temporary {
+                                self.remember_temporary_table(name).await;
+                            }
+                            responses.push(response);
+                        }
+                        // Postgres aborts the rest of a multi-statement string
+                        // on the first error.
+                        Err(error) => {
+                            responses.push(Response::Error(Box::new(error)));
+                            break;
+                        }
                     }
-                    // Postgres aborts the rest of a multi-statement string
-                    // on the first error.
-                    Err(error) => {
-                        responses.push(Response::Error(Box::new(error)));
-                        break;
-                    }
-                },
+                }
             }
         }
         if responses.is_empty() {

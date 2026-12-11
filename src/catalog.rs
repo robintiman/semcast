@@ -605,6 +605,12 @@ async fn forget_relation(
 /// can't follow it: a semantic index (the index map and its chunks are keyed
 /// by table name) or a semantic column saved in the catalog. Semantic
 /// columns on an unsaved table move with the provider that holds them.
+///
+/// Views that read `from` are not rewritten. In the session they keep the
+/// provider they were planned over; a saved one reads names, so after a
+/// restart it reads whatever `from` names then, or fails to restore and is
+/// kept, as after a `DROP`. That is what dbt's swap wants: the model's name
+/// is rebound at once, and its saved views read the new table.
 pub(crate) async fn rename_relation(
     ctx: &SessionContext,
     from: &TableReference,
@@ -653,7 +659,14 @@ pub(crate) async fn rename_relation(
         None => None,
     };
     ctx.deregister_table(from.clone())?;
-    ctx.register_table(to.clone(), provider)?;
+    // Not every statement that defines a name takes the catalog lock (and
+    // without a store there is none): one may have claimed `to` since the
+    // check above. Put both names back rather than replace its table.
+    if let Some(claimed) = ctx.register_table(to.clone(), Arc::clone(&provider))? {
+        ctx.register_table(to.clone(), claimed)?;
+        ctx.register_table(from.clone(), provider)?;
+        return Err(refuse(format!("relation {to} already exists")));
+    }
     let Some(catalog) = catalog else {
         return Ok(());
     };

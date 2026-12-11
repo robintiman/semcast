@@ -768,10 +768,10 @@ from {{ ref('meetings') }}
 where transcript MEANS 'discussed launching offline sync in Atlas'
 ```
 
-Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral/incremental
-(`append`). Not yet: `docs generate` (needs the full `pg_catalog`), the
-`delete+insert` and `merge` incremental strategies (semcast refuses
-`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
+(`append`). Not yet: `snapshot` (DataFusion has no `UPDATE … FROM`), `docs
+generate` (needs the full `pg_catalog`), the `delete+insert` and `merge`
+incremental strategies (semcast refuses `DELETE`/`UPDATE` with a subquery). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it
 already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
@@ -803,7 +803,7 @@ refuses a table that has a semantic index or saved semantic columns.
 - [x] Semantic dedupe — `SEMANTIC DISTINCT ON … WITH SIMILARITY`, no model
       calls at all
 - [x] dbt — stock `dbt-postgres` against a `pg_catalog` shim: `run`, `test`,
-      `seed`, `snapshot`
+      `seed`
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result

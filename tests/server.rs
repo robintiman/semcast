@@ -460,6 +460,11 @@ async fn a_temporary_table_is_dropped_when_its_connection_closes() {
         .simple_query("CREATE TABLE kept AS SELECT 1 AS id")
         .await
         .unwrap();
+    // A name already taken is not this connection's to drop.
+    client
+        .simple_query("CREATE TEMPORARY TABLE IF NOT EXISTS kept AS SELECT 2 AS id")
+        .await
+        .unwrap();
     assert!(ctx.table_exist("staging").unwrap());
     drop(client);
     connection.await.unwrap().unwrap();
