@@ -1,4 +1,5 @@
-//! `CREATE SEMANTIC INDEX / TYPE / PREDICATE` statements.
+//! `CREATE SEMANTIC INDEX / TYPE / PREDICATE` statements, and the semantic
+//! `ALTER TABLE` / `REFRESH` ones.
 //!
 //! The grammar only — hand-written token-level parsers with no sqlparser
 //! `DataType` involvement. `PREDICATE` remains a not-implemented stub.
@@ -49,9 +50,15 @@ pub enum SemanticDdl {
         name: String,
         explain: bool,
     },
+    /// `REFRESH SEMANTIC INDEX ON table(column)`: embed rows the index
+    /// hasn't seen, forget text gone from the column.
+    RefreshIndex { table: String, column: String },
     /// `[EXPLAIN] REFRESH SEMANTIC VIEW name`: pay ahead for every semantic
     /// question the view asks, or with `EXPLAIN`, quote it.
     RefreshView { name: String, explain: bool },
+    /// `INVALIDATE VERDICTS WHERE <predicate over semcast_verdicts>`, or
+    /// `INVALIDATE ALL VERDICTS` (`predicate: None`).
+    InvalidateVerdicts { predicate: Option<String> },
     /// `CREATE SEMANTIC PREDICATE name(params) AS template [CHEAP USING ...]`
     CreatePredicate {
         name: String,
@@ -171,9 +178,26 @@ pub fn parse_alter_semantic(parser: &mut Parser) -> crate::Result<SemanticDdl> {
     Ok(ddl)
 }
 
-/// Parse the tail of `REFRESH SEMANTIC COLUMN table(name)` or `REFRESH
-/// SEMANTIC VIEW name` — `REFRESH SEMANTIC` is already consumed.
+/// Parse the tail of `REFRESH SEMANTIC COLUMN table(name)`, `REFRESH
+/// SEMANTIC VIEW name` or `REFRESH SEMANTIC INDEX ON table(column)` —
+/// `REFRESH SEMANTIC` is already consumed.
 pub fn parse_semantic_refresh(parser: &mut Parser, explain: bool) -> crate::Result<SemanticDdl> {
+    if peek_word(parser, "INDEX") {
+        parser.next_token();
+        if explain {
+            return Err(index_error(
+                "EXPLAIN REFRESH SEMANTIC INDEX is not supported: a refresh only embeds \
+                 new text"
+                    .to_owned(),
+            ));
+        }
+        return match parse_create_index(parser)? {
+            SemanticDdl::CreateIndex { table, column } => {
+                Ok(SemanticDdl::RefreshIndex { table, column })
+            }
+            other => unreachable!("parse_create_index returned {other:?}"),
+        };
+    }
     if matches!(&parser.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("VIEW"))
     {
         parser.next_token();
@@ -204,6 +228,43 @@ pub fn parse_semantic_refresh(parser: &mut Parser, explain: bool) -> crate::Resu
         name: normalized(name),
         explain,
     })
+}
+
+/// Parse the tail of `INVALIDATE VERDICTS WHERE <expr>` or `INVALIDATE ALL
+/// VERDICTS` — `INVALIDATE` is already consumed. A bare `INVALIDATE
+/// VERDICTS` is refused: forgetting every paid-for answer must be said.
+pub fn parse_invalidate(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+    let invalidate_error = |message: String| {
+        crate::SemcastError::DataFusion(DataFusionError::Plan(format!(
+            "invalid INVALIDATE statement: {message}; expected INVALIDATE VERDICTS WHERE \
+             <predicate over semcast_verdicts> or INVALIDATE ALL VERDICTS"
+        )))
+    };
+    let all = peek_word(parser, "ALL");
+    if all {
+        parser.next_token();
+    }
+    expect_word(parser, "VERDICTS").map_err(invalidate_error)?;
+    let predicate = if all {
+        None
+    } else {
+        if !parser.parse_keyword(datafusion::sql::sqlparser::keywords::Keyword::WHERE) {
+            return Err(invalidate_error(
+                "a WHERE is required (INVALIDATE ALL VERDICTS forgets everything)".to_owned(),
+            ));
+        }
+        Some(
+            parser
+                .parse_expr()
+                .map_err(|e| invalidate_error(e.to_string()))?
+                .to_string(),
+        )
+    };
+    let _ = parser.consume_token(&Token::SemiColon);
+    parser
+        .expect_token(&Token::EOF)
+        .map_err(|e| invalidate_error(e.to_string()))?;
+    Ok(SemanticDdl::InvalidateVerdicts { predicate })
 }
 
 /// A possibly qualified table name, each part normalized, rejoined with `.`.
@@ -244,7 +305,8 @@ fn normalized(ident: datafusion::sql::sqlparser::ast::Ident) -> String {
 }
 
 /// Parse the tail of `CREATE SEMANTIC INDEX ON table(column)` (the leading
-/// `CREATE SEMANTIC INDEX` is already consumed).
+/// `CREATE SEMANTIC INDEX` is already consumed). `REFRESH SEMANTIC INDEX`
+/// shares it.
 fn parse_create_index(parser: &mut Parser) -> crate::Result<SemanticDdl> {
     expect_word(parser, "ON").map_err(index_error)?;
     let table = parser
@@ -527,8 +589,9 @@ fn peek_word(parser: &mut Parser, word: &str) -> bool {
 
 fn index_error(message: impl Into<String>) -> crate::SemcastError {
     crate::SemcastError::DataFusion(DataFusionError::Plan(format!(
-        "invalid CREATE SEMANTIC INDEX statement: {}; \
-         expected CREATE SEMANTIC INDEX ON table(column)",
+        "invalid semantic index statement: {}; \
+         expected CREATE SEMANTIC INDEX ON table(column) or REFRESH SEMANTIC INDEX ON \
+         table(column)",
         message.into()
     )))
 }

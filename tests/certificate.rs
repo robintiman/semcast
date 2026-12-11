@@ -155,7 +155,9 @@ async fn a_failed_label_chunks_would_reject_counts_as_a_miss() {
             .failing_on(["other deadline other deadline"]),
     );
     let ctx = tail_context(Arc::clone(&model), true).await;
-    let (_, metrics) = run(&ctx).await;
+    // Verify then fails on every match, three rows in four: past the default
+    // max error ratio, which this test isn't about.
+    let (_, metrics) = run_query(&ctx, &format!("{QUERY} WITH MAX_ERROR_RATIO 1")).await;
     assert!(count(&metrics, "calibration_label_errors") > 0);
     assert!(count(&metrics, "calibration_chunk_checks") > 0);
     assert_eq!(count(&metrics, "calibration_full_text"), 1);

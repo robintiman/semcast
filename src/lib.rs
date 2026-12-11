@@ -57,7 +57,8 @@ use crate::physical::planner::SemcastQueryPlanner;
 
 pub use crate::catalog::restore as restore_catalog;
 pub use crate::index::{
-    IndexOptions, create_semantic_index, reattach_semantic_index, refresh_semantic_index,
+    IndexOptions, RefreshSummary, create_semantic_index, reattach_semantic_index,
+    refresh_semantic_index,
 };
 
 /// Build a [`SessionContext`] with all semcast machinery registered:
@@ -136,10 +137,11 @@ pub(crate) async fn run_sql(
             if clauses.recall.is_some()
                 || clauses.confidence.is_some()
                 || clauses.similarity.is_some()
+                || clauses.max_error_ratio.is_some()
             {
                 return Err(DataFusionError::Plan(
-                    "WITH RECALL, CONFIDENCE and SIMILARITY qualify a query; semantic DDL \
-                     takes only WITH MAX_CALLS and WITH MAX_COST"
+                    "WITH RECALL, CONFIDENCE, SIMILARITY and MAX_ERROR_RATIO qualify a query; \
+                     semantic DDL takes only WITH MAX_CALLS and WITH MAX_COST"
                         .to_owned(),
                 )
                 .into());
@@ -251,6 +253,13 @@ pub(crate) async fn run_sql(
                     let no_rows = LogicalPlanBuilder::empty(false).build()?;
                     Ok(DataFrame::new(ctx.state(), no_rows))
                 }
+                sql::ddl::SemanticDdl::InvalidateVerdicts { predicate } => {
+                    invalidate_verdicts(ctx, predicate.as_deref()).await
+                }
+                sql::ddl::SemanticDdl::RefreshIndex { table, column } => {
+                    let summary = refresh_semantic_index(paying, &table, &column).await?;
+                    Ok(ctx.read_batch(refresh_summary_batch(summary))?)
+                }
                 sql::ddl::SemanticDdl::RefreshView {
                     name,
                     explain: true,
@@ -341,10 +350,30 @@ pub(crate) async fn run_sql(
         ctx
     };
     if matches!(plan, datafusion::logical_expr::LogicalPlan::Ddl(_)) {
+        if clauses.max_error_ratio.is_some() {
+            return Err(DataFusionError::Plan(
+                "WITH MAX_ERROR_RATIO applies to queries and DML; DDL (CREATE TABLE AS, \
+                 views) runs under the server's --max-error-ratio"
+                    .to_owned(),
+            )
+            .into());
+        }
         return catalog::execute_ddl(ctx, plan, text, record).await;
     }
     reject_semantic_dml(&plan)?;
-    Ok(ctx.execute_logical_plan(plan).await?)
+    let frame = ctx.execute_logical_plan(plan).await?;
+    // The statement's own cap rides its own copy of the session state: the
+    // context is shared across connections, so it must never be set there.
+    Ok(match clauses.max_error_ratio {
+        Some(ratio) => {
+            let (mut state, plan) = frame.into_parts();
+            state
+                .config_mut()
+                .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+            DataFrame::new(state, plan)
+        }
+        None => frame,
+    })
 }
 
 /// A copy of `ctx` whose state carries a fresh [`model::CallBudget`] for
@@ -494,6 +523,74 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
     }
 }
 
+/// `INVALIDATE VERDICTS`: select the keys the predicate picks from
+/// `semcast_verdicts`, delete them and every answer given in the same call
+/// ([`cache::table::with_companions`]) from the store, and answer with one
+/// row, `invalidated`. Statistics and pruning curves stay: they price plans and
+/// never decide a row.
+async fn invalidate_verdicts(ctx: &SessionContext, predicate: Option<&str>) -> Result<DataFrame> {
+    let runtime = index::runtime(ctx)?;
+    let select = format!(
+        "SELECT key FROM {} WHERE {}",
+        cache::table::TABLE_NAME,
+        predicate.unwrap_or("true")
+    );
+    let batches = ctx.sql(&select).await?.collect().await?;
+    let mut keys = Vec::new();
+    for batch in &batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("key is Utf8");
+        keys.extend(column.iter().flatten().filter_map(cache::table::parse_hex));
+    }
+    let cache = Arc::clone(runtime.cache());
+    let deleted = tokio::task::spawn_blocking(move || {
+        let selected: std::collections::HashSet<[u8; 16]> = keys.into_iter().collect();
+        if selected.is_empty() {
+            return 0;
+        }
+        let doomed = cache::table::with_companions(&cache.entries(), &selected);
+        cache.delete_many(&doomed)
+    })
+    .await
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        datafusion::arrow::datatypes::Field::new(
+            "invalidated",
+            datafusion::arrow::datatypes::DataType::Int64,
+            false,
+        ),
+    ]));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+            deleted as i64,
+        ]))],
+    )
+    .expect("the count matches its schema");
+    Ok(ctx.read_batch(batch)?)
+}
+
+/// `REFRESH SEMANTIC INDEX`'s answer: one row of `added`, `removed`.
+fn refresh_summary_batch(summary: RefreshSummary) -> datafusion::arrow::array::RecordBatch {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("added", DataType::Int64, false),
+        Field::new("removed", DataType::Int64, false),
+    ]));
+    datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![summary.added as i64])),
+            Arc::new(Int64Array::from(vec![summary.removed as i64])),
+        ],
+    )
+    .expect("the summary matches its schema")
+}
+
 /// [`semcast_context`] with a caller-provided verdict cache.
 pub fn semcast_context_with_cache(
     model: Arc<dyn ModelProvider>,
@@ -518,6 +615,9 @@ pub struct SemcastContextBuilder {
     memory_limit: Option<usize>,
     catalog: Option<catalog::Catalog>,
     max_in_flight: usize,
+    max_error_ratio: f64,
+    max_join_pairs: usize,
+    agg_char_budget: Option<usize>,
 }
 
 impl SemcastContextBuilder {
@@ -533,6 +633,9 @@ impl SemcastContextBuilder {
             memory_limit: None,
             catalog: None,
             max_in_flight: crate::model::DEFAULT_MAX_IN_FLIGHT,
+            max_error_ratio: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO,
+            max_join_pairs: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS,
+            agg_char_budget: None,
         }
     }
 
@@ -615,6 +718,38 @@ impl SemcastContextBuilder {
         self
     }
 
+    /// Fail a statement once more than `ratio` of the rows one operator
+    /// asked the model about fail (judged after 10 rows; default
+    /// [`DEFAULT_MAX_ERROR_RATIO`], `1` never fails). A statement may set
+    /// its own with `WITH MAX_ERROR_RATIO`.
+    ///
+    /// [`DEFAULT_MAX_ERROR_RATIO`]: crate::physical::errors::DEFAULT_MAX_ERROR_RATIO
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.max_error_ratio = ratio;
+        self
+    }
+
+    /// The semantic join guard (default [`DEFAULT_MAX_JOIN_PAIRS`]): a join
+    /// asks every pair of distinct texts up to this many pairs; beyond it,
+    /// each left text only its nearest right texts by embedding, and with no
+    /// embedder the join is refused.
+    ///
+    /// [`DEFAULT_MAX_JOIN_PAIRS`]: crate::physical::join::DEFAULT_MAX_JOIN_PAIRS
+    pub fn with_max_join_pairs(mut self, pairs: usize) -> Self {
+        self.max_join_pairs = pairs;
+        self
+    }
+
+    /// Read at most `chars` of member text per `sem_agg` call; a bigger
+    /// group is map-reduced (default
+    /// [`DEFAULT_AGG_CHAR_BUDGET`](physical::aggregate::DEFAULT_AGG_CHAR_BUDGET);
+    /// [`agg_char_budget_for_context`](physical::aggregate::agg_char_budget_for_context)
+    /// derives one from a model's context length).
+    pub fn with_agg_char_budget(mut self, chars: usize) -> Self {
+        self.agg_char_budget = Some(chars);
+        self
+    }
+
     pub fn build(self) -> SessionContext {
         // One type registry, shared between the runtime (DDL dispatch) and the
         // marker UDFs (which resolve type fields at plan time).
@@ -657,6 +792,10 @@ impl SemcastContextBuilder {
         if let Some(catalog) = self.catalog {
             runtime = runtime.with_catalog(catalog);
         }
+        runtime.set_max_join_pairs(self.max_join_pairs);
+        if let Some(chars) = self.agg_char_budget {
+            runtime = runtime.with_agg_char_budget(chars);
+        }
         // One runtime, two holders: the session config (where the physical
         // planner and the public API find it) and the means rewrite rule,
         // which needs the index map at plan time and has no route to a
@@ -682,6 +821,9 @@ impl SemcastContextBuilder {
                 crate::optimizer::extract::ExtractRewriteRule::new(Arc::clone(&types)),
             ))
             .with_optimizer_rule(Arc::new(RelevanceRewriteRule))
+            .with_optimizer_rule(Arc::new(
+                crate::optimizer::aggregate::SemAggregateRewriteRule,
+            ))
             .with_optimizer_rule(Arc::new(ClusterRewriteRule))
             .with_optimizer_rule(Arc::new(DistinctRewriteRule))
             // Last: it reads where every MEANS filter ended up.
@@ -689,20 +831,32 @@ impl SemcastContextBuilder {
                 Arc::clone(&runtime),
             )))
             .with_query_planner(Arc::new(
-                SemcastQueryPlanner::new(model, self.cache).with_scorer(scorer),
+                SemcastQueryPlanner::new(model, self.cache)
+                    .with_scorer(scorer)
+                    .with_max_error_ratio(self.max_error_ratio),
             ))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(sql::means_udf::means_udf());
+        ctx.register_udf(sql::match_udf::means_match_udf());
         ctx.register_udf(sql::confidence_udf::confidence_udf());
         ctx.register_udf(sql::rank_udf::relevance_udf());
         ctx.register_udf(sql::cluster_udf::meaning_of_udf());
         ctx.register_udf(sql::distinct_udf::semantic_key_udf());
+        ctx.register_udaf(sql::agg_udf::sem_agg_udaf());
         // Marker UDFs for typed extraction, sharing the runtime's registry so
         // they resolve type fields at plan time.
         for udf in sql::extract_udf::extract_udfs(types) {
             ctx.register_udf(udf);
         }
+        // Registered on the catalog, which the rebuild below keeps.
+        ctx.register_table(
+            cache::table::TABLE_NAME,
+            Arc::new(cache::table::VerdictsTable::new(Arc::clone(
+                runtime.cache(),
+            ))),
+        )
+        .expect("semcast_verdicts registers on a fresh context");
         // Must stay last: it consumes and rebuilds the context (everything
         // registered above carries over via `new_from_existing`).
         ctx.enable_url_table()

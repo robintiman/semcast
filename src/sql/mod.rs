@@ -17,6 +17,7 @@
 //! [`SemFilterNode`]: crate::logical::SemFilterNode
 //! [`SemRankNode`]: crate::logical::SemRankNode
 
+pub mod agg_udf;
 pub mod cluster;
 pub mod cluster_udf;
 pub mod compat;
@@ -27,6 +28,7 @@ pub mod distinct;
 pub mod distinct_udf;
 pub mod extract_udf;
 pub(crate) mod head;
+pub mod match_udf;
 pub mod means_udf;
 pub mod rank;
 pub mod rank_udf;

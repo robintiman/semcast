@@ -115,6 +115,11 @@ pub trait SemanticIndex: std::fmt::Debug + Send + Sync {
     /// through to verify).
     async fn indexed_doc_hashes(&self) -> Result<HashSet<u64>>;
 
+    /// Forget every document not in `keep` (by [`doc_hash`]); returns how
+    /// many went. For text gone from the column: a document still there is
+    /// never dropped, so the index gap invariant holds.
+    async fn retain_documents(&self, keep: HashSet<u64>) -> Result<usize>;
+
     /// Chunk hits scoring at least `params.score_floor` against the embedded
     /// query, best first, at most `params.fetch_k`. Top-k retrieval: right
     /// for ranking, where the cut is the point, wrong for filtering.
@@ -366,6 +371,35 @@ pub async fn reattach_semantic_index(
         )
         .await;
     }
+    // Voyage document vectors were stored under the bare model id before
+    // they were embedded with `input_type: "document"` (see
+    // `model::voyage`): the same embedder, different vectors. Rebuild.
+    if format!(
+        "{embed_model}{}",
+        crate::model::VOYAGE_DOCUMENT_EMBED_SUFFIX
+    ) == embedder.embed_id().0
+    {
+        tracing::warn!(
+            table = %saved.table,
+            column = %saved.column,
+            "semantic index embedded by Voyage without input_type; rebuilding it from its \
+             column"
+        );
+        return create_semantic_index(
+            ctx,
+            &saved.table,
+            &saved.column,
+            IndexOptions {
+                embedder: None,
+                chunk: ChunkConfig {
+                    max_tokens,
+                    overlap_tokens,
+                },
+                search,
+            },
+        )
+        .await;
+    }
     if &embedder.embed_id().0 != embed_model {
         return Err(SemcastError::Index(format!(
             "the semantic index on {}({}) was built with embedder {embed_model}, but the \
@@ -400,24 +434,38 @@ pub async fn reattach_semantic_index(
     Ok(index)
 }
 
-/// Incremental maintenance: index documents in `table.column` that the
-/// registered index has not seen. Returns how many were added.
+/// What [`refresh_semantic_index`] changed, in documents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefreshSummary {
+    /// Documents in the column the index had not seen, now embedded.
+    pub added: usize,
+    /// Documents the index held whose text is no longer in the column.
+    pub removed: usize,
+}
+
+/// Incremental maintenance (`REFRESH SEMANTIC INDEX`): index documents in
+/// `table.column` the registered index has not seen, and forget those whose
+/// text is gone. Vectors are content-addressed, so only new text is embedded.
+/// The chunks live in the chunk store, so nothing in the catalog changes.
 pub async fn refresh_semantic_index(
     ctx: &SessionContext,
     table: &str,
     column: &str,
-) -> Result<usize> {
+) -> Result<RefreshSummary> {
     let runtime = runtime(ctx)?;
     let index = runtime
         .index_for(table, column)
         .ok_or_else(|| SemcastError::Index(format!("no semantic index on {table}({column})")))?;
     let indexed = index.indexed_doc_hashes().await?;
-    let new_texts: Vec<String> = read_column_texts(ctx, table, column)
-        .await?
+    let texts = read_column_texts(ctx, table, column).await?;
+    let present: HashSet<u64> = texts.iter().map(|text| doc_hash(text)).collect();
+    let new_texts: Vec<String> = texts
         .into_iter()
         .filter(|text| !indexed.contains(&doc_hash(text)))
         .collect();
-    index.add_documents(new_texts).await
+    let added = index.add_documents(new_texts).await?;
+    let removed = index.retain_documents(present).await?;
+    Ok(RefreshSummary { added, removed })
 }
 
 pub(crate) fn runtime(ctx: &SessionContext) -> Result<Arc<SemcastRuntime>> {

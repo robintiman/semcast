@@ -43,6 +43,7 @@ use futures::TryStreamExt;
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::logical::sem_classify::ClassifyOutput;
 use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::physical::extract::parse_json_object;
 use crate::physical::verify::{
     MEANS_PROMPT_VERSION, cache_unscored, cache_verdict, cached_score, means_cache_key,
@@ -119,6 +120,8 @@ pub struct SemClassifyExec {
     /// [`SemClassifyExec::with_stats_keys`].
     stats_keys: Option<Vec<u128>>,
     output_schema: SchemaRef,
+    /// Failed rows across partitions; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -161,9 +164,16 @@ impl SemClassifyExec {
             cache,
             stats_keys: None,
             output_schema,
+            errors: Arc::new(ErrorTally::new("SemClassifyExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Fail the statement once more than `ratio` of the rows asked fail.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemClassifyExec", ratio));
+        self
     }
 
     /// Record each condition's fresh answers under its key (see
@@ -246,6 +256,7 @@ impl ExecutionPlan for SemClassifyExec {
             Arc::clone(&self.cache),
         )?;
         rebuilt.stats_keys = self.stats_keys.clone();
+        rebuilt.errors = Arc::new(ErrorTally::new("SemClassifyExec", self.errors.max_ratio()));
         Ok(Arc::new(rebuilt))
     }
 
@@ -273,6 +284,7 @@ impl ExecutionPlan for SemClassifyExec {
             branches_failed: MetricBuilder::new(&self.metrics)
                 .counter("branches_failed", partition),
             rows_unscored: MetricBuilder::new(&self.metrics).counter("rows_unscored", partition),
+            errors: Arc::clone(&self.errors),
         });
         let output = self.output;
         let stream = input.and_then(move |batch| {
@@ -328,6 +340,7 @@ struct Classifier {
     /// `CONFIDENCE()` rows whose answer came back without a probability: the
     /// provider reports none, or the cache already holds a different verdict.
     rows_unscored: Count,
+    errors: Arc<ErrorTally>,
 }
 
 impl Classifier {
@@ -380,13 +393,18 @@ impl Classifier {
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
-        for ((row, key), completion) in pending.into_iter().zip(&completions) {
-            let Some((completion, verdict)) = completion
+        let asked = pending.len();
+        let mut failures = Vec::new();
+        for ((row, key), result) in pending.into_iter().zip(&completions) {
+            let Some((completion, verdict)) = result
                 .as_ref()
                 .ok()
                 .and_then(|c| parse_verdict(&c.text).map(|v| (c, v)))
             else {
                 self.rows_failed.add(1);
+                failures.push(describe(result, |c| {
+                    format!("unparseable answer {:?}", c.text)
+                }));
                 continue;
             };
             // The stored verdict wins; a probability is kept only beside the
@@ -422,6 +440,7 @@ impl Classifier {
             return Err(error.into());
         }
 
+        self.errors.record(asked, failures)?;
         let mut builder = Float64Builder::with_capacity(rows);
         for score in scores {
             builder.append_option(score);
@@ -508,17 +527,22 @@ impl Classifier {
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending_rows.len());
-        for (pending_row, completion) in pending_rows.iter().zip(&completions) {
-            let Ok(completion) = completion.as_ref() else {
+        let mut failures = Vec::new();
+        for (pending_row, result) in pending_rows.iter().zip(&completions) {
+            let Ok(completion) = result.as_ref() else {
                 self.rows_failed.add(1);
+                failures.push(describe(result, |_| String::new()));
                 continue;
             };
-            self.apply(pending_row, completion, &mut verdicts);
+            if !self.apply(pending_row, completion, &mut verdicts) {
+                failures.push(format!("unparseable answer {:?}", completion.text));
+            }
         }
         // A budget stop fails the statement; what was answered is stored.
         if let Some(error) = crate::model::cap::budget_error(&completions) {
             return Err(error.into());
         }
+        self.errors.record(pending_rows.len(), failures)?;
         // Each branch a row was asked counts as one answer to that
         // condition, whether asked alone or fused with others.
         for (branch, key) in self.stats_keys.iter().flatten().enumerate() {
@@ -596,13 +620,13 @@ impl Classifier {
 
     /// Decode one row's answer and cache each verdict it yielded. Conditions
     /// are cached individually, so editing one branch of a `CASE` leaves the
-    /// others warm.
+    /// others warm. False when no condition could be decoded: the row failed.
     fn apply(
         &self,
         pending_row: &PendingRow,
         completion: &crate::model::Completion,
         verdicts: &mut [Vec<Option<bool>>],
-    ) {
+    ) -> bool {
         let answer = completion.text.as_str();
         let decoded: Vec<Option<bool>> = if pending_row.pending.len() == 1 {
             vec![parse_verdict(answer)]
@@ -616,7 +640,7 @@ impl Classifier {
         };
         if decoded.iter().all(Option::is_none) {
             self.rows_failed.add(1);
-            return;
+            return false;
         }
         for (&branch, verdict) in pending_row.pending.iter().zip(decoded) {
             let Some(verdict) = verdict else {
@@ -643,6 +667,7 @@ impl Classifier {
                 yes_probability,
             );
         }
+        true
     }
 
     fn cached(&self, condition: &str, text: &str, asked: usize) -> Option<bool> {

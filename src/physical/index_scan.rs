@@ -991,6 +991,7 @@ impl Scanner {
             calls: &self.scorer_calls,
             calls_merged: &self.scorer_calls_merged,
             cache_hits: &self.scorer_cache_hits,
+            errors: None,
         };
         let FilterScan { hits, indexed } = self
             .index

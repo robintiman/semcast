@@ -91,11 +91,12 @@ Flags of `semcast serve`:
 | `--port` | `5433` | leaves a local Postgres on 5432 alone |
 | `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
 | `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
+| `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on. Changes the verdict cache key |
 | `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
 | `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
 | `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
-| `--voyage-model` | `voyage-4-large` | Voyage embedding model |
+| `--voyage-model` | `voyage-4-large` | Voyage embedding model; documents and queries are embedded with their `input_type`. Indexes saved by v0.5 or earlier are rebuilt once on restore |
 | `--openai-base-url` | `https://api.openai.com/v1` | any OpenAI-compatible API; Azure: `https://<resource>.openai.azure.com/openai/v1`. Its host and path (less a trailing `/v1`) are part of the cached model id |
 | `--openai-auth-header` | `Authorization` | header for `OPENAI_API_KEY`: bearer token, or the raw key in any other header (Azure: `api-key`) |
 | `--openai-embed-model` | — | required with `--embed-provider openai` |
@@ -104,7 +105,9 @@ Flags of `semcast serve`:
 | `--store` | memory only | SQLite file; see [Persistence](#persistence) |
 | `--jobs-dir` | temp dir | batch job state and results |
 | `--max-in-flight` | `8` | model requests in flight across all queries; a separate embedder gets its own cap; identical requests are sent once |
+| `--max-join-pairs` | `10000` | a [semantic join](#semantic-join) asks every pair up to this many; beyond, top-k by embedding |
 | `--max-concurrent-jobs` | `4` | `SUBMIT`ted jobs running at once |
+| `--max-error-ratio` | `0.5` | see [Failed rows](#failed-rows) |
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
 
 ### Persistence
@@ -219,10 +222,25 @@ CREATE TABLE open_tickets AS SELECT * FROM tickets
 WHERE id NOT IN (SELECT id FROM tickets WHERE body MEANS 'resolved');
 ```
 
+#### Failed rows
+
+A row the model fails on (an error, an unreadable answer) is dropped from a
+filter, falls to `ELSE`, or gets NULL. But once one operator has asked 10 rows
+and more than the max error ratio of them failed, the statement fails with the
+operator, the counts and the first error, so an outage isn't an empty result.
+
+```sql
+SELECT id FROM tickets WHERE body MEANS 'angry' WITH MAX_ERROR_RATIO 0.1;
+```
+
+Default `0.5` (`--max-error-ratio`); `0` fails on any failure, `1` never.
+DDL (`CREATE TABLE AS`) takes only the server's.
+
 #### `CREATE SEMANTIC INDEX`
 
 ```sql
 CREATE SEMANTIC INDEX ON <table>(<column>);
+REFRESH SEMANTIC INDEX ON <table>(<column>);
 ```
 
 Chunks each value, embeds the chunks, keeps the vectors in the store (or in
@@ -234,7 +252,9 @@ document (see below). Optional, but highly recommended: without one,
 `MEANS` asks about every row, `RELEVANCE TO` scores every row, and `GROUP BY
 MEANING OF` and `SEMANTIC DISTINCT ON` embed the column at query time.
 
-No `DROP` or `REFRESH` yet: run it again to rebuild after a load.
+After a load, `REFRESH` embeds only new text, forgets text gone from the
+column, and returns `added`, `removed`. Rows not yet indexed still reach the
+model. No `DROP` yet.
 
 #### `MEANS` in a `SELECT` list
 
@@ -546,6 +566,31 @@ label rather than disappearing. Use `ONEOF` on a
 [semantic type](#create-semantic-type) instead when you already know the
 categories — it's one call per row.
 
+#### `sem_agg()`
+
+```sql
+sem_agg(<text>, '<instruction>')   -- an aggregate, Utf8
+```
+
+One model call per group reads its texts and follows the instruction. Works
+with any `GROUP BY` (including `MEANING OF`), beside `COUNT`/`SUM`, or with
+none (whole table, one row).
+
+```sql
+SELECT product, count(*), sem_agg(complaint, 'the top complaint')
+FROM tickets GROUP BY product;
+```
+
+Answers are stored by the group's set of texts: rerunning is free, row order
+doesn't matter, a new row re-asks only its group. NULL texts are skipped; a
+group without text, or whose call fails, is NULL. A group over the character
+budget (`--agg-char-budget`; from `--ollama-num-ctx` with Ollama, else
+48000) is map-reduced: stored partial answers per part, then one call
+combining them, so appending to a big group re-asks one part. Changing the
+budget re-asks no stored group. `DISTINCT`, `FILTER (WHERE …)`, `HAVING`
+and `ROLLUP` work; `ORDER BY` inside the call and `OVER (...)` are refused
+(a group is an unordered set).
+
 #### `SEMANTIC DISTINCT ON`
 
 ```sql
@@ -578,6 +623,33 @@ be, and the chunk vectors are stored for the next query; if the embedder
 fails, the query fails. Rows an index hasn't seen are embedded for the query
 too; if that fails, they fall back to exact-match dedupe rather than being
 collapsed on a guess — duplicates stay in, never data out.
+
+#### Semantic join
+
+```sql
+JOIN <t> ON <a.text> MEANS <b.text> [FOR '<relation>'] [AT MOST <n>]
+```
+
+An inner join a model decides: one yes/no call per candidate pair. Without
+`FOR`, the relation is "A and B refer to the same entity".
+
+| Candidates | When |
+|---|---|
+| every pair | distinct pairs ≤ `--max-join-pairs` (10000) |
+| each left text's `n` nearest right texts, by embedding | `AT MOST n`, or over the guard (`n` = 5) |
+| refused | over the guard with no embedder, or texts without a vector would exceed it |
+
+- Vectors: a semantic index on either column, else the session embedder.
+- Equality keys (`ON a.k = b.k AND …`) partition both sides first:
+  candidates, the guard and top-k all count within key groups.
+- Other `ON` conditions drop pairs before any call.
+- The pair is ordered (`a`, then `b`); answers are stored, so a repeat is free.
+- A failed or NULL pair is no match. `EXPLAIN` shows the mode and calls.
+
+```sql
+SELECT c.id, v.vid FROM companies c
+JOIN vendors v ON c.name MEANS v.vname AT MOST 3;
+```
 
 #### `CREATE SEMANTIC TYPE`
 
@@ -622,6 +694,21 @@ Standard `EXTRACT(YEAR FROM ts)` is untouched.
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;
 SELECT EXTRACT(products TEXT[] 'product names discussed' FROM transcript) FROM meetings;
 ```
+
+#### `semcast_verdicts`, `INVALIDATE VERDICTS`
+
+```sql
+SELECT expr_id, field, value, model_id, created_at FROM semcast_verdicts;
+INVALIDATE VERDICTS WHERE model_id = 'ollama/qwen3.8:27b' AND created_at < '2026-12-01';
+INVALIDATE ALL VERDICTS;
+```
+
+Every stored answer, one row each: `key`, `expr_id` (as `EXPLAIN` prints
+it), `type_version` (the condition or type unit), `field`, `value`,
+`model_id`, `prompt_version`, `is_error`, `created_at`. No document text.
+`INVALIDATE` deletes the rows its `WHERE` picks, and every answer given in
+the same call (a verdict's P("yes"), a type unit's other fields), so the
+next query asks again; it returns `invalidated`. A bare `INVALIDATE VERDICTS` is refused.
 
 #### `SUBMIT`, `CANCEL JOB`, `job_result()`
 
@@ -781,6 +868,7 @@ refuses a table that has a semantic index or saved semantic columns.
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
 - [x] `CREATE SEMANTIC INDEX` — vector pre-filter stage, vectors kept in the store
+- [x] `REFRESH SEMANTIC INDEX` — embeds only new text, prunes text gone from the column
 - [x] `WITH RECALL` — sampled threshold calibration
 - [x] Semantic types — `CREATE SEMANTIC TYPE`, `CAST`/`EXTRACT`, constrained decoding, field pushdown
 - [x] pgwire server (simple protocol) with funnel progress as NOTICE messages
@@ -802,6 +890,8 @@ refuses a table that has a semantic index or saved semantic columns.
       auto-`k` by silhouette sweep
 - [x] Semantic dedupe — `SEMANTIC DISTINCT ON … WITH SIMILARITY`, no model
       calls at all
+- [x] Semantic aggregate — `sem_agg(text, 'instruction')`, one call per group,
+      map-reduce over big groups
 - [x] dbt — stock `dbt-postgres` against a `pg_catalog` shim: `run`, `test`,
       `seed`
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
@@ -813,9 +903,9 @@ refuses a table that has a semantic index or saved semantic columns.
 - [ ] Semantic join — `JOIN … ON a MEANS MATCH b` for entity resolution and
       schema mapping. Needs `means()` to accept a second column instead of only a
       literal, and an index-blocked candidate stage so it isn't a cross product
-- [ ] Incremental semantic index — `REFRESH SEMANTIC INDEX`, reindexing only
-      rows whose text changed, so an index survives the next load instead of
-      being rebuilt from scratch
+- [x] Semantic join — `JOIN … ON a.x MEANS b.y [FOR '…'] [AT MOST n]`: every
+      pair under a guard, else top-k blocking by embedding
+- [ ] Semantic join, next — listwise asks, `BLOCK BY`, `WITH RECALL`, outer joins
 - [ ] `CREATE SEMANTIC PREDICATE` — reusable templates with `CHEAP USING` shortcuts
 - [ ] Nested semantic types — lists of structs, so one document extracts to N
       correlated rows (line items on an invoice, products in a catalog page)

@@ -11,6 +11,7 @@ use super::{Completion, CompletionRequest, Embedding, ModelId, ModelProvider};
 use crate::Result;
 
 type JsonResponder = Box<dyn Fn(&CompletionRequest) -> Value + Send + Sync>;
+type TextResponder = Box<dyn Fn(&CompletionRequest) -> String + Send + Sync>;
 
 /// Answers "yes" to a completion iff the input contains one of the configured
 /// substrings; embeds by byte histogram. Deterministic and free. For typed
@@ -22,6 +23,9 @@ pub struct MockModel {
     /// Serves typed-extraction requests: input+schema → the JSON object the
     /// "model" returns. `None` falls back to the yes/no path.
     json: Option<JsonResponder>,
+    /// Serves schemaless requests instead of the yes/no path; see
+    /// [`MockModel::answering_text_with`].
+    text: Option<TextResponder>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<String>>,
     schemas: Mutex<Vec<Option<Value>>>,
@@ -42,6 +46,8 @@ pub struct MockModel {
     /// See [`MockModel::with_embed_id`]; `None` is the model id.
     embed_id: Option<String>,
     query_embeds: AtomicUsize,
+    /// See [`MockModel::without_embeddings`].
+    chat_only: bool,
 }
 
 type YesProbability = Arc<dyn Fn(&str) -> f32 + Send + Sync>;
@@ -80,6 +86,18 @@ impl MockModel {
     {
         Self {
             json: Some(Box::new(f)),
+            ..Default::default()
+        }
+    }
+
+    /// A mock that answers every schemaless request with `f(request)` — free
+    /// text, as `sem_agg` asks for.
+    pub fn answering_text_with<F>(f: F) -> Self
+    where
+        F: Fn(&CompletionRequest) -> String + Send + Sync + 'static,
+    {
+        Self {
+            text: Some(Box::new(f)),
             ..Default::default()
         }
     }
@@ -190,6 +208,13 @@ impl MockModel {
         self
     }
 
+    /// Chat only, as Anthropic is: [`ModelProvider::embeds`] says no and
+    /// every embed call fails.
+    pub fn without_embeddings(mut self) -> Self {
+        self.chat_only = true;
+        self
+    }
+
     /// Sleep this long in every `complete` call. Real providers take seconds
     /// per batch; tests that need to observe a query *while it runs* — batch
     /// job progress, cancellation — need a mock that isn't instantaneous.
@@ -210,6 +235,10 @@ impl ModelProvider for MockModel {
             .clone()
             .map(ModelId)
             .unwrap_or_else(|| self.id())
+    }
+
+    fn embeds(&self) -> bool {
+        !self.chat_only
     }
 
     async fn embed_queries(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
@@ -241,6 +270,9 @@ impl ModelProvider for MockModel {
                 let matched = || self.truthy.iter().any(|n| req.input.contains(n.as_str()));
                 let text = match (&self.json, &req.schema) {
                     (Some(responder), Some(_)) => responder(&req).to_string(),
+                    (_, None) if self.text.is_some() => {
+                        (self.text.as_ref().expect("checked"))(&req)
+                    }
                     // A fused classify asks for one boolean per condition. The
                     // needles say whether *this document* is truthy, so every
                     // condition gets that same answer — the same verdict the
@@ -279,6 +311,11 @@ impl ModelProvider for MockModel {
 
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Embedding>> {
         self.embed_calls.fetch_add(1, Ordering::Relaxed);
+        if self.chat_only {
+            return Err(crate::SemcastError::Model(
+                "this mock is chat only: it cannot embed".to_owned(),
+            ));
+        }
         if texts.iter().any(|text| {
             self.failing_embeds
                 .iter()

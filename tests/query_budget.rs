@@ -421,3 +421,19 @@ async fn what_a_capped_statement_defines_outlives_it() {
         .unwrap();
     assert_eq!(ctx.state().config().options().execution.batch_size, 77);
 }
+
+#[tokio::test]
+async fn a_budget_stop_is_not_counted_as_row_failures() {
+    let model = Arc::new(MockModel::answering_yes_to(["furious"]));
+    let ctx = tickets(Arc::clone(&model), None).await;
+    for sql in [
+        format!("{QUERY} WITH MAX_CALLS 5 WITH MAX_ERROR_RATIO 0"),
+        "SELECT id, CASE WHEN body MEANS 'the customer is angry' THEN 'angry' ELSE 'calm' END \
+         FROM tickets WITH MAX_CALLS 5 WITH MAX_ERROR_RATIO 0"
+            .to_owned(),
+    ] {
+        let error = run(&ctx, &sql).await.unwrap_err().to_string();
+        assert!(error.contains("budget exceeded"), "{sql}: {error}");
+        assert!(!error.contains("max error ratio"), "{sql}: {error}");
+    }
+}

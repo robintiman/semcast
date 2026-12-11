@@ -58,8 +58,10 @@ SQL text
 | `MEANS` (label / `CASE`) | same | `rewrite.rs` → `classify.rs` | `sem_classify.rs` | `classify.rs` |
 | `CONFIDENCE(… MEANS …)` | `confidence_udf.rs` | same (Filter/Sort lift in `rewrite.rs`) | `sem_classify.rs` (`YesProbability`) | `classify.rs` (`score_batch`) |
 | Semantic column | `ddl.rs`, `statement.rs` (`ALTER TABLE … SEMANTIC`) | `semantic_column.rs` (analyzer rule: scan → `MEANS` projection) | — | — |
+| `a MEANS b` (join) | `dialect.rs`, `match_udf.rs` | `rewrite.rs` (`rewrite_semantic_join`) | `sem_join.rs` | `join.rs` |
 | `RELEVANCE TO` | `dialect.rs`, `rank.rs`, `rank_udf.rs` | `rank.rs` | `sem_rank.rs` | `rank.rs` |
 | `GROUP BY MEANING OF` | `cluster.rs`, `cluster_udf.rs` | `cluster.rs` | `sem_cluster.rs` | `cluster.rs` |
+| `sem_agg()` | `agg_udf.rs` | `aggregate.rs` (→ `ARRAY_AGG` + node) | `sem_aggregate.rs` | `aggregate.rs` |
 | `SEMANTIC DISTINCT ON` | `distinct.rs`, `distinct_udf.rs` | `distinct.rs` | `sem_distinct.rs` | `distinct.rs` |
 | `CAST`/`EXTRACT` typed | `typed.rs`, `extract_udf.rs` | `extract.rs` | `sem_extract.rs` | `extract.rs` |
 
@@ -129,7 +131,11 @@ candidates, and rows it doesn't cover are scored on full text).
 `MEANING OF` and `SEMANTIC DISTINCT ON` read document vectors (`EMBED`,
 `physical/doc_vectors.rs`): an index's own, and `SemanticIndex::vectors_of`
 for the rest, built the same way; a group's name is `AskType::Label`, keyed
-by its members (`answer_key_of_digest`). Every answer key is built in
+by its members (`answer_key_of_digest`); so is a `sem_agg` answer
+(`AskType::Text`, `aggregate_answer_key`; partials apart and keyed by the
+char budget, whole answers not). A semantic join's pair answer is
+`AskType::Bool` keyed by the ordered pair (`pair_answer_key`, prompt version
+`match-v1`). Every answer key is built in
 `src/semir/`.
 
 ### The funnel
@@ -173,7 +179,9 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   `DefaultHasher` is only stable within one binary and must not key anything
   durable. Stored vectors are keyed by `ModelProvider::embed_id` (the
   embedder, not the chat model); a provider wrapping another must forward it
-  and `embed_queries`, or the defaults silently stand in.
+  and `embed_queries`, or the defaults silently stand in. Voyage document
+  vectors are keyed `voyage/<model>@document` (embedded with `input_type`);
+  an index saved under the bare id is rebuilt on restore.
 - Cache keys carry a prompt version (`MEANS_PROMPT_VERSION`,
   `EXTRACT_PROMPT_VERSION`, `SemanticType::version`). Change a synthesized prompt
   and bump its constant, so stale verdicts are invalidated honestly.
@@ -189,13 +197,17 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   `progress.rs` reports the difference.
 - Rows fail, queries don't: a row the model errors on is excluded from a
   filter (counted in `rows_dropped`) or falls through to `ELSE` in a `CASE`,
-  rather than failing the statement. A failed calibration label stays in the
-  sample, assumed a lost match wherever the floor would prune it.
+  rather than failing the statement — until more than the max error ratio of
+  the rows one operator asked fail (`physical/errors.rs`: an outage fails
+  loudly). An operator that asks the model records into its `ErrorTally`. A
+  failed calibration label stays in the sample, assumed a lost match
+  wherever the floor would prune it.
   The exception is `SemcastError::BudgetExceeded` (`WITH MAX_CALLS` /
   `WITH MAX_COST`, `src/model/cap.rs`): an operator that swallows row
-  errors must re-raise it (`cap::budget_error`), or a capped statement
-  returns a silently short result. A new model holder in the physical
-  planner must charge the statement's `CallBudget` (`charge`).
+  errors must re-raise it (`cap::budget_error`) before recording its
+  `ErrorTally`, or a capped statement returns a silently short result. A
+  new model holder in the physical planner must charge the statement's
+  `CallBudget` (`charge`).
 - An index gap degrades, never drops: unindexed documents pass the index
   pre-filter through to full-text verify (a scorer floor calibrated under
   `WITH RECALL` may still prune them, inside its certificate); rank scores
@@ -216,7 +228,9 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   else (`NOT`, `OR`, `GROUP BY`, aggregate and window arguments, `ORDER BY`)
   it is lifted into a `SemClassify` column below the step
   (`rewrite.rs::lift_below`, `rewrite_lifted_filter`), one call per row
-  reaching it, shown by `EXPLAIN`. A JOIN condition, `UPDATE`/`DELETE`, and a
+  reaching it, shown by `EXPLAIN`. A `MEANS` comparing a column of each side
+  of an inner join is the join (`SemJoin`); any other JOIN condition that must
+  stay in the join, `UPDATE`/`DELETE`, and a
   marker reading another marker's output are plan-time errors. A label over
   NULL text is NULL, not `false`. `tests/binder_coverage.rs` measures the
   share of `tests/corpus/means.sql` that binds (the phase 2 gate, ≥90%).

@@ -2,7 +2,8 @@
 //! `RELEVANCE TO` operators.
 //!
 //! `text MEANS 'condition'` desugars at parse time into a call to the
-//! [`means`] marker UDF, and `text RELEVANCE TO 'query'` into [`relevance`],
+//! [`means`] marker UDF (a join's `a MEANS b FOR 'p' AT MOST n` into
+//! [`means_match`]), and `text RELEVANCE TO 'query'` into [`relevance`],
 //! so the dialect is pure surface syntax: the rewrite rules, extension nodes,
 //! and execution operators see exactly what they see today.
 //!
@@ -14,6 +15,7 @@
 //! because it only binds when followed by `TO`.
 //!
 //! [`means`]: crate::sql::means_udf
+//! [`means_match`]: crate::sql::match_udf
 //! [`relevance`]: crate::sql::rank_udf
 
 use datafusion::sql::sqlparser::ast::{
@@ -29,6 +31,7 @@ use crate::sql::cluster_udf::MEANING_OF_UDF_NAME;
 use crate::sql::ddl::parse_field_type;
 use crate::sql::extract_udf::SEM_EXTRACT_INLINE_UDF_NAME;
 use crate::sql::head::{peek_is_word, peek_nth_is_word};
+use crate::sql::match_udf::MEANS_MATCH_UDF_NAME;
 use crate::sql::means_udf::MEANS_UDF_NAME;
 use crate::sql::rank_udf::RELEVANCE_UDF_NAME;
 
@@ -169,6 +172,49 @@ fn parse_meaning_of(parser: &mut Parser) -> Result<Expr, ParserError> {
     Ok(marker_call(MEANING_OF_UDF_NAME, args))
 }
 
+/// After `lhs MEANS rhs`: a semantic join's optional `FOR 'instruction'` and
+/// `AT MOST n`. With neither, the plain `means(lhs, rhs)`; with either,
+/// `means_match(lhs, rhs, 'instruction', n)`, `''` and `0` standing for the
+/// absent clause. Errors here surface as they are (no backtracking).
+fn parse_match_clauses(parser: &mut Parser, lhs: Expr, rhs: Expr) -> Result<Expr, ParserError> {
+    let mut instruction = None;
+    if parser.parse_keyword(Keyword::FOR) {
+        match parser.next_token().token {
+            Token::SingleQuotedString(s) if !s.trim().is_empty() => instruction = Some(s),
+            other => {
+                return Err(ParserError::ParserError(format!(
+                    "expected a non-empty single-quoted instruction after MEANS ... FOR, \
+                     got {other}"
+                )));
+            }
+        }
+    }
+    let mut at_most = None;
+    if peek_is_word(parser, "AT") && peek_nth_is_word(parser, 1, "MOST") {
+        parser.next_token(); // AT
+        parser.next_token(); // MOST
+        let n = parser.parse_literal_uint()?;
+        if n == 0 {
+            return Err(ParserError::ParserError(
+                "AT MOST takes a positive number of candidates per left row".to_owned(),
+            ));
+        }
+        at_most = Some(n);
+    }
+    if instruction.is_none() && at_most.is_none() {
+        return Ok(marker_call(MEANS_UDF_NAME, vec![lhs, rhs]));
+    }
+    Ok(marker_call(
+        MEANS_MATCH_UDF_NAME,
+        vec![
+            lhs,
+            rhs,
+            string_literal(instruction.unwrap_or_default()),
+            Expr::Value(Value::Number(at_most.unwrap_or(0).to_string(), false).with_empty_span()),
+        ],
+    ))
+}
+
 /// Stands in for an absent `INTO` when a label forces the argument to exist.
 /// Negative because zero is a `k` a user can write, and writing it should be
 /// an error rather than silently meaning "choose for me".
@@ -255,6 +301,9 @@ impl Dialect for SemcastDialect {
             Ok(rhs) => rhs,
             Err(e) => return Some(Err(e)),
         };
+        if udf == MEANS_UDF_NAME {
+            return Some(parse_match_clauses(parser, expr.clone(), rhs));
+        }
         Some(Ok(marker_call(udf, vec![expr.clone(), rhs])))
     }
 
@@ -370,6 +419,29 @@ mod tests {
             parse("SELECT * FROM t WHERE body MEANS 'about ' || topic"),
             "SELECT * FROM t WHERE means(body, 'about ' || topic)"
         );
+    }
+
+    #[test]
+    fn join_clauses_desugar_to_means_match() {
+        assert_eq!(
+            parse("SELECT * FROM a JOIN b ON a.name MEANS b.name"),
+            "SELECT * FROM a JOIN b ON means(a.name, b.name)"
+        );
+        assert_eq!(
+            parse(
+                "SELECT * FROM a JOIN b ON a.x MEANS b.y FOR 'b answers a' AT MOST 3 AND a.k = 1"
+            ),
+            "SELECT * FROM a JOIN b ON means_match(a.x, b.y, 'b answers a', 3) AND a.k = 1"
+        );
+        assert_eq!(
+            parse("SELECT * FROM a JOIN b ON a.x MEANS b.y AT MOST 2"),
+            "SELECT * FROM a JOIN b ON means_match(a.x, b.y, '', 2)"
+        );
+        let zero = Parser::parse_sql(
+            &SemcastDialect::default(),
+            "SELECT * FROM a JOIN b ON a.x MEANS b.y AT MOST 0",
+        );
+        assert!(zero.is_err());
     }
 
     #[test]

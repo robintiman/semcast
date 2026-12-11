@@ -156,7 +156,11 @@ mod tests {
     #[tokio::test]
     async fn pg_views_holds_views_only_and_hides_the_shim_itself() {
         let ctx = shimmed().await;
-        assert!(rows(&ctx, "SELECT viewname FROM pg_views").await.is_empty());
+        // semcast's own relations (`semcast_verdicts`) are real views and
+        // stay listed; the shim's are hidden.
+        let user_views = "SELECT viewname FROM pg_views WHERE viewname NOT LIKE 'semcast\\_%'";
+        let user_tables = "SELECT tablename FROM pg_tables WHERE tablename NOT LIKE 'semcast\\_%'";
+        assert!(rows(&ctx, user_views).await.is_empty());
 
         ctx.sql("CREATE TABLE t AS SELECT 1 AS id")
             .await
@@ -185,11 +189,8 @@ mod tests {
         // A table must not show up as a view: dbt would then hold two cache
         // entries for it and reach for `DROP VIEW` on a table.
         // Nor an external table, which has a definition too.
-        assert_eq!(rows(&ctx, "SELECT viewname FROM pg_views").await, vec!["v"]);
-        assert_eq!(
-            rows(&ctx, "SELECT tablename FROM pg_tables").await,
-            vec!["ext", "t"]
-        );
+        assert_eq!(rows(&ctx, user_views).await, vec!["v"]);
+        assert_eq!(rows(&ctx, user_tables).await, vec!["ext", "t"]);
     }
 
     #[tokio::test]

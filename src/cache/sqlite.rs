@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{AskStats, CacheKey, CachedValue, PruneCurve, SemanticCache, stable_digest};
+use super::{AskStats, CacheKey, CachedValue, PruneCurve, SemanticCache, StoredVerdict};
 use crate::{Result, SemcastError};
 
 /// Bumped when the table layout changes; a file from another layout is
@@ -55,6 +55,9 @@ enum Message {
     Stats(u128, AskStats),
     /// Replace a filter's pruning curve.
     Curve(u128, String),
+    /// Delete these verdicts once everything sent before is committed, and
+    /// reply with how many were on disk.
+    Delete(Vec<RowKey>, Sender<usize>),
 }
 
 /// One verdict on its way to disk.
@@ -65,6 +68,8 @@ struct Row {
     field: String,
     model_id: String,
     prompt_version: String,
+    /// Little-endian, as `semcast_verdicts` pairs answers by it.
+    input_digest: [u8; 16],
     is_error: bool,
     value: String,
 }
@@ -72,9 +77,9 @@ struct Row {
 #[derive(Debug)]
 pub struct SqliteCache {
     reader: Mutex<Connection>,
-    /// Every verdict this instance has stored, committed or not. Never
-    /// shrinks, like the in-memory cache: it is what makes first evaluation
-    /// win within the instance whatever happens on disk.
+    /// Every verdict this instance has stored, committed or not. Shrinks
+    /// only by `INVALIDATE VERDICTS`: it is what makes first evaluation win
+    /// within the instance whatever happens on disk.
     stored: Mutex<HashMap<RowKey, CachedValue>>,
     /// `None` only while dropping, so the writer sees its channel close.
     messages: Option<Sender<Message>>,
@@ -175,6 +180,7 @@ impl SqliteCache {
                     field: key.field,
                     model_id: key.model_id.0,
                     prompt_version: key.prompt_version,
+                    input_digest: key.input_digest.to_le_bytes(),
                     is_error,
                     value,
                 });
@@ -217,6 +223,7 @@ fn write_loop(
         let mut stats: Vec<(u128, AskStats)> = Vec::new();
         let mut curves: Vec<(u128, String)> = Vec::new();
         let mut flushes: Vec<Sender<()>> = Vec::new();
+        let mut delete: Option<(Vec<RowKey>, Sender<usize>)> = None;
         let mut next = Some(first);
         while let Some(message) = next.take() {
             match message {
@@ -226,6 +233,12 @@ fn write_loop(
                 Message::Flush(done) => {
                     // Commit what precedes the flush before answering it.
                     flushes.push(done);
+                    break;
+                }
+                Message::Delete(keys, done) => {
+                    // After what precedes it, so a verdict queued before
+                    // the delete doesn't land after it.
+                    delete = Some((keys, done));
                     break;
                 }
             }
@@ -264,7 +277,27 @@ fn write_loop(
         for done in flushes {
             let _ = done.send(());
         }
+        if let Some((keys, done)) = delete {
+            let deleted = delete_rows(&mut connection, &keys).unwrap_or_else(|error| {
+                tracing::warn!(target: "semcast::store", %error, "store could not delete verdicts");
+                0
+            });
+            let _ = done.send(deleted);
+        }
     }
+}
+
+fn delete_rows(connection: &mut Connection, keys: &[RowKey]) -> rusqlite::Result<usize> {
+    let transaction = connection.transaction()?;
+    let mut deleted = 0;
+    {
+        let mut delete = transaction.prepare_cached("DELETE FROM verdicts WHERE key = ?1")?;
+        for key in keys {
+            deleted += delete.execute(params![key])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(deleted)
 }
 
 fn commit(connection: &mut Connection, batch: &[Row]) {
@@ -350,8 +383,9 @@ fn write_batch<'a>(
         // verdict an earlier query already returned.
         let mut insert = transaction.prepare_cached(
             "INSERT OR IGNORE INTO verdicts
-                 (key, type_version, field, model_id, prompt_version, is_error, value)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (key, type_version, field, model_id, prompt_version, is_error, value,
+                  input_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut stored =
             transaction.prepare_cached("SELECT is_error, value FROM verdicts WHERE key = ?1")?;
@@ -364,6 +398,7 @@ fn write_batch<'a>(
                 row.prompt_version,
                 row.is_error,
                 row.value,
+                row.input_digest,
             ])?;
             if inserted == 0 {
                 let (is_error, value): (bool, String) =
@@ -378,18 +413,7 @@ fn write_batch<'a>(
     Ok(conflicts)
 }
 
-/// The row key: a digest of every field of the [`CacheKey`], so two keys
-/// differing anywhere never share a row.
-fn row_key(key: &CacheKey) -> RowKey {
-    stable_digest(&[
-        key.type_version.as_bytes(),
-        key.field.as_bytes(),
-        &key.input_digest.to_le_bytes(),
-        key.model_id.0.as_bytes(),
-        key.prompt_version.as_bytes(),
-    ])
-    .to_le_bytes()
-}
+use super::row_key;
 
 impl SqliteCache {
     /// The verdict committed to disk under `row_key`, if any.
@@ -526,6 +550,69 @@ impl SemanticCache for SqliteCache {
 
     fn put(&self, key: CacheKey, value: CachedValue) {
         self.store(vec![(key, value)]);
+    }
+
+    /// What is committed, after committing what is queued. A verdict whose
+    /// write failed lives in memory only and isn't listed.
+    fn entries(&self) -> Vec<StoredVerdict> {
+        self.flush();
+        let reader = self.reader.lock().expect("store lock poisoned");
+        let read = reader
+            .prepare(
+                "SELECT key, type_version, field, model_id, prompt_version, is_error, value, \
+                 created_at, input_digest FROM verdicts",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        let key: Vec<u8> = row.get(0)?;
+                        let value: String = row.get(6)?;
+                        let digest: Option<Vec<u8>> = row.get(8)?;
+                        Ok(StoredVerdict {
+                            row_key: RowKey::try_from(key.as_slice()).unwrap_or_default(),
+                            type_version: row.get(1)?,
+                            field: row.get(2)?,
+                            model_id: row.get(3)?,
+                            prompt_version: row.get(4)?,
+                            input_digest: digest
+                                .and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok())
+                                .map(u128::from_le_bytes),
+                            value: if row.get::<_, bool>(5)? {
+                                CachedValue::Error(value)
+                            } else {
+                                CachedValue::Value(value)
+                            },
+                            created_at: row.get(7)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        read.unwrap_or_else(|error| {
+            tracing::warn!(target: "semcast::store", %error, "store could not list verdicts");
+            Vec::new()
+        })
+    }
+
+    /// Deleted on disk by the writer, after what is queued, then forgotten
+    /// in memory, so this instance asks again too.
+    fn delete_many(&self, row_keys: &[RowKey]) -> usize {
+        let (done, wait) = mpsc::channel();
+        let on_disk = match &self.messages {
+            Some(messages)
+                if messages
+                    .send(Message::Delete(row_keys.to_vec(), done))
+                    .is_ok() =>
+            {
+                wait.recv().unwrap_or(0)
+            }
+            _ => 0,
+        };
+        let mut stored = self.stored.lock().expect("store lock poisoned");
+        let in_memory_only = row_keys
+            .iter()
+            .filter(|key| stored.remove(*key).is_some())
+            .count();
+        on_disk.max(in_memory_only)
     }
 
     fn put_many(&self, entries: Vec<(CacheKey, CachedValue)>) {
@@ -685,6 +772,18 @@ pub(crate) fn open_store(path: &Path) -> Result<Connection> {
                  ) WITHOUT ROWID;",
             )
             .map_err(store_err)?;
+        // The input's digest, added in place so `INVALIDATE VERDICTS` can
+        // pair answers given in one call; rows from before it hold NULL, and
+        // an older build, naming its columns, never writes it.
+        let has_digest = setup
+            .prepare("SELECT 1 FROM pragma_table_info('verdicts') WHERE name = 'input_digest'")
+            .and_then(|mut statement| statement.exists([]))
+            .map_err(store_err)?;
+        if !has_digest {
+            setup
+                .execute("ALTER TABLE verdicts ADD COLUMN input_digest BLOB", [])
+                .map_err(store_err)?;
+        }
         setup
             .execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
@@ -733,6 +832,7 @@ pub(crate) fn store_err(error: rusqlite::Error) -> SemcastError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::stable_digest;
     use crate::model::ModelId;
 
     /// The store's row key must never change: rows written by one build are
@@ -933,6 +1033,38 @@ mod tests {
         );
     }
 
+    /// A file from before the input digest was kept gains the column on
+    /// open; its rows list with no digest, new ones with theirs.
+    #[test]
+    fn a_store_without_input_digests_gains_the_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        drop(SqliteCache::open(&path).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("ALTER TABLE verdicts DROP COLUMN input_digest", [])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO verdicts (key, type_version, field, model_id, prompt_version, \
+                 is_error, value) VALUES (?1, 'the customer is angry', 'means', 'mock', \
+                 'means-v2', 0, 'yes')",
+                params![row_key(&key("old"))],
+            )
+            .unwrap();
+        drop(connection);
+
+        let cache = SqliteCache::open(&path).unwrap();
+        cache.put(key("new"), CachedValue::Value("no".to_owned()));
+        let mut digests: Vec<Option<u128>> = cache
+            .entries()
+            .into_iter()
+            .map(|v| v.input_digest)
+            .collect();
+        digests.sort();
+        assert_eq!(digests, [None, Some(key("new").input_digest)]);
+    }
+
     /// Two instances on one file: the first commit wins on disk, and the
     /// instance that lost reports the disagreement rather than hiding it.
     #[test]
@@ -947,6 +1079,7 @@ mod tests {
             field: "means".to_owned(),
             model_id: "mock".to_owned(),
             prompt_version: "means-v2".to_owned(),
+            input_digest: key("a").input_digest.to_le_bytes(),
             is_error: false,
             value: value.to_owned(),
         };

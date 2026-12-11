@@ -44,6 +44,7 @@ use futures::TryStreamExt;
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::index::{ChunkHit, SearchParams, SemanticIndex, doc_hash};
 use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::physical::extract::parse_json_object;
 use crate::physical::verify::CHUNK_SEPARATOR;
 use crate::semir::{AskType, answer_key, normalize_instruction};
@@ -123,6 +124,8 @@ pub struct SemRankExec {
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     output_schema: SchemaRef,
+    /// Failed rows; fails the statement past its cap.
+    errors: Arc<ErrorTally>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -165,9 +168,16 @@ impl SemRankExec {
             model,
             cache,
             output_schema,
+            errors: Arc::new(ErrorTally::new("SemRankExec", DEFAULT_MAX_ERROR_RATIO)),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Fail the statement once more than `ratio` of the rows asked fail.
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemRankExec", ratio));
+        self
     }
 
     /// Search knobs for the candidate stage: no floor (the over-fetch count
@@ -228,17 +238,20 @@ impl ExecutionPlan for SemRankExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(
-            Arc::clone(&children[0]),
-            Arc::clone(&self.text),
-            self.query.clone(),
-            self.candidates,
-            self.score_column.clone(),
-            self.index.clone(),
-            self.chunks_per_doc,
-            Arc::clone(&self.model),
-            Arc::clone(&self.cache),
-        )?))
+        Ok(Arc::new(
+            Self::new(
+                Arc::clone(&children[0]),
+                Arc::clone(&self.text),
+                self.query.clone(),
+                self.candidates,
+                self.score_column.clone(),
+                self.index.clone(),
+                self.chunks_per_doc,
+                Arc::clone(&self.model),
+                Arc::clone(&self.cache),
+            )?
+            .with_max_error_ratio(self.errors.max_ratio()),
+        ))
     }
 
     fn execute(
@@ -267,6 +280,7 @@ impl ExecutionPlan for SemRankExec {
                 .counter("model_calls_merged", partition),
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
+            errors: Arc::clone(&self.errors),
         };
         // One future produces every output batch: nothing can be emitted
         // before the whole candidate set is scored.
@@ -339,6 +353,7 @@ struct Ranker {
     model_calls_merged: Count,
     cache_hits: Count,
     rows_failed: Count,
+    errors: Arc<ErrorTally>,
 }
 
 impl Ranker {
@@ -509,6 +524,7 @@ impl Ranker {
         self.model_calls_merged
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
+        let mut failures = Vec::new();
         for ((hash, input, chunked), completion) in pending.iter().zip(&completions) {
             match completion.as_ref().map(|c| parse_score(&c.text)) {
                 Ok(Some(score)) => {
@@ -521,13 +537,19 @@ impl Ranker {
                     );
                 }
                 // Row-level failure: NULL score, which sorts last under DESC.
-                Ok(None) | Err(_) => self.rows_failed.add(1),
+                Ok(None) | Err(_) => {
+                    self.rows_failed.add(1);
+                    failures.push(describe(completion, |c| {
+                        format!("unparseable answer {:?}", c.text)
+                    }));
+                }
             }
         }
         // A budget stop fails the statement; what was answered is stored.
         if let Some(error) = crate::model::cap::budget_error(&completions) {
             return Err(error.into());
         }
+        self.errors.record(pending.len(), failures)?;
         Ok(scores)
     }
 
