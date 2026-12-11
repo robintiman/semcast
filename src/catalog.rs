@@ -638,8 +638,12 @@ pub(crate) async fn rename_relation(
         None => None,
     };
     let refuse = |message: String| SemcastError::DataFusion(DataFusionError::Plan(message));
-    if rename.if_exists && !ctx.table_exist(from.clone())? {
-        return Ok(());
+    // A schema that doesn't resolve has no `from` in it.
+    if !ctx.table_exist(from.clone()).unwrap_or(false) {
+        if rename.if_exists {
+            return Ok(());
+        }
+        return Err(refuse(format!("relation {from} does not exist")));
     }
     if ctx.table_exist(to.clone())? {
         return Err(refuse(format!("relation {to} already exists")));
@@ -683,7 +687,12 @@ pub(crate) async fn rename_relation(
     // without a store there is none): one may have claimed `to` since the
     // check above, and registering over it fails. Put `from` back.
     if let Err(error) = ctx.register_table(to.clone(), Arc::clone(&provider)) {
-        ctx.register_table(from.clone(), provider)?;
+        if let Err(lost) = ctx.register_table(from.clone(), provider) {
+            return Err(refuse(format!(
+                "{error}; then {from} could not be put back ({lost}): it is gone from this \
+                 session"
+            )));
+        }
         return Err(error.into());
     }
     let Some(catalog) = catalog else {
@@ -708,6 +717,10 @@ pub(crate) async fn rename_relation(
         // takes the old name.
         Change::ForgetOrphanIndexes {
             table: from.table().to_owned(),
+        },
+        // Nor may one saved under the new name attach to the renamed table.
+        Change::ForgetOrphanIndexes {
+            table: to.table().to_owned(),
         },
     ];
     if let Some(definition) = definition {

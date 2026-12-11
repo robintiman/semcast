@@ -859,3 +859,14 @@ async fn a_rename_if_exists_of_a_missing_table_is_a_no_op() {
     run(&ctx, "ALTER TABLE IF EXISTS missing RENAME TO other").await;
     assert!(!ctx.table_exist("other").unwrap());
 }
+
+/// `IF EXISTS` over a schema that doesn't exist renames nothing.
+#[tokio::test]
+async fn a_rename_if_exists_in_a_missing_schema_is_a_no_op() {
+    let ctx = SemcastContextBuilder::new(Arc::new(MockModel::default())).build();
+    run(&ctx, "ALTER TABLE IF EXISTS nosuch.t RENAME TO u").await;
+    let error = semcast::sql(&ctx, "ALTER TABLE missing RENAME TO u")
+        .await
+        .expect_err("a missing table is an error without IF EXISTS");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+}

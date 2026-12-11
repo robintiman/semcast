@@ -17,7 +17,7 @@
 //! such a scope (a `SUBMIT`ted job, the library API) nothing owns it, and it
 //! is a plain table.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use datafusion::catalog::TableProvider;
 use datafusion::dataframe::DataFrame;
@@ -32,8 +32,9 @@ use datafusion::sql::sqlparser::ast::Statement as SQLStatement;
 use crate::SemcastError;
 
 /// The temporary tables one connection created, each with the provider it
-/// registered.
-pub type TemporaryTables = Arc<Mutex<Vec<(TableReference, Arc<dyn TableProvider>)>>>;
+/// registered. Weak: a table dropped by name frees its rows at once, not
+/// when the connection closes.
+pub type TemporaryTables = Arc<Mutex<Vec<(TableReference, Weak<dyn TableProvider>)>>>;
 
 tokio::task_local! {
     static TEMPORARY_TABLES: TemporaryTables;
@@ -98,7 +99,10 @@ async fn create_owned(
         .await?;
     let schema = Arc::clone(rows.schema().inner());
     let batches = rows.collect().await?;
-    let provider: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(schema, vec![batches])?);
+    let table = MemTable::try_new(schema, vec![batches])?
+        .with_constraints(create.constraints.clone())
+        .with_column_defaults(create.column_defaults.iter().cloned().collect());
+    let provider: Arc<dyn TableProvider> = Arc::new(table);
     // Another statement may have defined the name while the rows were
     // computed, and registering over it fails: its table stays.
     if let Err(error) = ctx.register_table(name.clone(), Arc::clone(&provider)) {
@@ -107,10 +111,9 @@ async fn create_owned(
             _ => Err(error.into()),
         };
     }
-    tables
-        .lock()
-        .expect("temporary tables poisoned")
-        .push((name.clone(), provider));
+    let mut tables = tables.lock().expect("temporary tables poisoned");
+    tables.retain(|(_, table)| table.strong_count() > 0);
+    tables.push((name.clone(), Arc::downgrade(&provider)));
     let no_rows = LogicalPlanBuilder::empty(false).build()?;
     Ok(DataFrame::new(ctx.state(), no_rows))
 }
@@ -118,20 +121,31 @@ async fn create_owned(
 /// Drop `tables`, as `DROP TABLE` would (an index on one goes with it), each
 /// only while its name still holds the provider it was created with.
 ///
-/// The check is the deregistration itself: a name rebound since gives back
-/// another provider, which is put straight back. For that moment the name
-/// is unbound.
+/// The name is checked before it is deregistered, and the provider the
+/// deregistration gives back is checked again: one rebound in between is put
+/// back, and if even that fails (a third statement took the name in that
+/// instant) the loss is logged as an error.
 pub async fn drop_temporary_tables(ctx: &SessionContext, tables: &TemporaryTables) {
     let tables = std::mem::take(&mut *tables.lock().expect("temporary tables poisoned"));
     for (name, provider) in tables {
+        // Gone already: dropped by name, its rows freed.
+        let Some(provider) = provider.upgrade() else {
+            continue;
+        };
+        let current = ctx.table_provider(name.clone()).await;
+        if !current.is_ok_and(|current| Arc::ptr_eq(&current, &provider)) {
+            continue;
+        }
         let dropped = match ctx.deregister_table(name.clone()) {
             Ok(Some(current)) if Arc::ptr_eq(&current, &provider) => {
                 crate::catalog::forget_dropped(ctx, &name).await
             }
-            Ok(Some(current)) => ctx
-                .register_table(name.clone(), current)
-                .map(|_| ())
-                .map_err(Into::into),
+            Ok(Some(current)) => {
+                if let Err(error) = ctx.register_table(name.clone(), current) {
+                    tracing::error!(%name, %error, "a table rebound while a temporary one was dropped could not be put back");
+                }
+                Ok(())
+            }
             Ok(None) => Ok(()),
             Err(error) => Err(error.into()),
         };
@@ -219,6 +233,23 @@ mod tests {
         drop_temporary_tables(&ctx, &tables).await;
         assert!(!ctx.table_exist("staging").unwrap());
         assert_eq!(run(&ctx, "SELECT id FROM kept").await.unwrap(), 1);
+    }
+
+    /// A temporary table dropped by name frees its rows then, not when the
+    /// connection closes; defaults it was declared with apply.
+    #[tokio::test]
+    async fn a_dropped_temporary_table_is_not_held() {
+        let ctx = semcast_context(Arc::new(MockModel::default()));
+        let tables = TemporaryTables::default();
+        with_temporary_tables(Arc::clone(&tables), async {
+            run(&ctx, "CREATE TEMPORARY TABLE staging AS SELECT 1 AS id")
+                .await
+                .unwrap();
+            run(&ctx, "DROP TABLE staging").await.unwrap();
+        })
+        .await;
+        let held = tables.lock().unwrap();
+        assert!(held.iter().all(|(_, table)| table.strong_count() == 0));
     }
 
     #[tokio::test]
