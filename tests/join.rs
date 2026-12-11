@@ -481,3 +481,35 @@ async fn duplicate_texts_are_asked_once_and_joined_per_row() {
     );
     assert_eq!(model.completion_calls(), 9, "3 distinct × 3, not 5 × 3");
 }
+
+#[tokio::test]
+async fn a_join_is_capped_by_max_calls() {
+    let model = Arc::new(mock());
+    let ctx = context(Arc::clone(&model), 10_000).await;
+    let error = semcast::sql(&ctx, &format!("{JOIN} WITH MAX_CALLS 4"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("budget exceeded"), "{error}");
+    assert_eq!(model.completion_calls(), 4, "never more than the cap");
+}
+
+#[tokio::test]
+async fn a_join_whose_pairs_all_fail_fails_loudly() {
+    // 3 × 7 = 21 pairs, every one failing: past the minimum of 10 asked.
+    let model = Arc::new(mock().failing_on(["A: "]));
+    let ctx = context(Arc::clone(&model), 10_000).await;
+    more_vendors(&ctx).await;
+    let error = semcast::sql(&ctx, JOIN)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("SemJoinExec"), "{error}");
+    assert!(error.contains("max error ratio"), "{error}");
+}

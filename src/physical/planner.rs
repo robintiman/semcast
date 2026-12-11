@@ -361,31 +361,39 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     column_behind_casts(text)
                         .and_then(|column| qualified_name(column, schema).ok())
                         .and_then(|(table, field)| index_for(&table, &field, session_state))
-                });
+                })
+                .map(charge_index)
+                .transpose()?;
             let vectors = match index {
                 Some(index) => Some(DocVectors::Index(index)),
                 None if runtime.embedder().embeds() => Some(DocVectors::Embed {
-                    embedder: Arc::clone(runtime.embedder()),
+                    embedder: match &budget {
+                        Some(budget) => budget.wrap(Arc::clone(runtime.embedder()), false, true)?,
+                        None => Arc::clone(runtime.embedder()),
+                    },
                     store: Arc::clone(runtime.chunk_store()),
                     dims: Arc::clone(runtime.embed_dims()),
                 }),
                 None => None,
             };
-            return Ok(Some(Arc::new(SemJoinExec::new(
-                Arc::clone(&physical_inputs[0]),
-                Arc::clone(&physical_inputs[1]),
-                left_text,
-                right_text,
-                on,
-                join.nulls_equal,
-                residual,
-                join.instruction.clone(),
-                join.at_most,
-                runtime.max_join_pairs(),
-                vectors,
-                Arc::clone(&self.model),
-                Arc::clone(&self.cache),
-            ))));
+            return Ok(Some(Arc::new(
+                SemJoinExec::new(
+                    Arc::clone(&physical_inputs[0]),
+                    Arc::clone(&physical_inputs[1]),
+                    left_text,
+                    right_text,
+                    on,
+                    join.nulls_equal,
+                    residual,
+                    join.instruction.clone(),
+                    join.at_most,
+                    runtime.max_join_pairs(),
+                    vectors,
+                    charge(&self.model)?,
+                    Arc::clone(&self.cache),
+                )
+                .with_max_error_ratio(self.max_error_ratio),
+            )));
         }
         if let Some(distinct) = node.as_any().downcast_ref::<SemDistinctNode>() {
             let schema = logical_inputs[0].schema();

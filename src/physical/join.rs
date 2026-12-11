@@ -60,6 +60,7 @@ use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::index::doc_hash;
 use crate::model::{CompletionRequest, Embedding, ModelId, ModelProvider};
 use crate::physical::doc_vectors::{DocVectors, VectorCounts};
+use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::physical::verify::{VERIFY_MAX_TOKENS, cache_verdict, merged_calls, parse_verdict};
 
 /// Version of the synthesized pair prompt. Part of every pair's answer key:
@@ -133,6 +134,8 @@ pub struct SemJoinExec {
     vectors: Option<DocVectors>,
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    /// Failed pair asks, judged against the max error ratio.
+    errors: Arc<ErrorTally>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -183,10 +186,18 @@ impl SemJoinExec {
             vectors,
             model,
             cache,
+            errors: Arc::new(ErrorTally::new("SemJoinExec", DEFAULT_MAX_ERROR_RATIO)),
             schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Fail the statement once more than `ratio` of the pairs asked fail
+    /// ([`crate::physical::errors`]).
+    pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
+        self.errors = Arc::new(ErrorTally::new("SemJoinExec", ratio));
+        self
     }
 }
 
@@ -290,21 +301,24 @@ impl ExecutionPlan for SemJoinExec {
                 "SemJoinExec takes two children".to_owned(),
             ));
         };
-        Ok(Arc::new(Self::new(
-            Arc::clone(left),
-            Arc::clone(right),
-            Arc::clone(&self.left_text),
-            Arc::clone(&self.right_text),
-            self.on.clone(),
-            self.nulls_equal,
-            self.residual.clone(),
-            self.instruction.clone(),
-            self.at_most,
-            self.max_pairs,
-            self.vectors.clone(),
-            Arc::clone(&self.model),
-            Arc::clone(&self.cache),
-        )))
+        Ok(Arc::new(
+            Self::new(
+                Arc::clone(left),
+                Arc::clone(right),
+                Arc::clone(&self.left_text),
+                Arc::clone(&self.right_text),
+                self.on.clone(),
+                self.nulls_equal,
+                self.residual.clone(),
+                self.instruction.clone(),
+                self.at_most,
+                self.max_pairs,
+                self.vectors.clone(),
+                Arc::clone(&self.model),
+                Arc::clone(&self.cache),
+            )
+            .with_max_error_ratio(self.errors.max_ratio()),
+        ))
     }
 
     fn execute(
@@ -337,6 +351,7 @@ impl ExecutionPlan for SemJoinExec {
             model_id: self.model.id(),
             model: Arc::clone(&self.model),
             cache: Arc::clone(&self.cache),
+            errors: Arc::clone(&self.errors),
             vectors: self.vectors.clone(),
             schema: Arc::clone(&self.schema),
             batch_size: context.session_config().batch_size().max(1),
@@ -494,6 +509,7 @@ struct Joiner {
     model_id: ModelId,
     model: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
+    errors: Arc<ErrorTally>,
     vectors: Option<DocVectors>,
     schema: SchemaRef,
     batch_size: usize,
@@ -591,7 +607,7 @@ impl Joiner {
         self.pairs_blocked.add(total.saturating_sub(needed.len()));
         self.pairs_considered.add(needed.len());
         let asked: Vec<(usize, usize)> = needed.iter().map(|&p| text_pairs[p]).collect();
-        let answers = self.decide(&left, &right, &asked).await;
+        let answers = self.decide(&left, &right, &asked).await?;
         let mut matched_pair = vec![false; text_pairs.len()];
         for (&p, answer) in needed.iter().zip(answers) {
             matched_pair[p] = answer == Some(true);
@@ -793,7 +809,7 @@ impl Joiner {
         left: &Side,
         right: &Side,
         asked: &[(usize, usize)],
-    ) -> Vec<Option<bool>> {
+    ) -> Result<Vec<Option<bool>>> {
         let keys: Vec<CacheKey> = asked
             .iter()
             .map(|&(l, r)| {
@@ -836,18 +852,35 @@ impl Joiner {
             self.model_calls.add(requests.len());
             let answers = self.model.complete(requests).await;
             self.model_calls_merged.add(merged_calls(&answers));
-            for ((i, key), answer) in wave.iter().zip(answers) {
-                match answer.map(|c| (parse_verdict(&c.text), c.yes_probability)) {
+            let mut failures = Vec::new();
+            for ((i, key), answer) in wave.iter().zip(&answers) {
+                match answer
+                    .as_ref()
+                    .map(|c| (parse_verdict(&c.text), c.yes_probability))
+                {
                     Ok((Some(matched), yes_probability)) => {
                         cache_verdict(self.cache.as_ref(), key.clone(), matched, yes_probability);
                         verdicts[*i] = Some(matched);
                     }
-                    // Rows fail, queries don't: no match, counted.
-                    Ok((None, _)) | Err(_) => self.pairs_failed.add(1),
+                    // A budget stop fails the statement, below.
+                    Err(error) if error.is_budget_exceeded() => {}
+                    // Rows fail, queries don't: no match, counted, until
+                    // more than the max error ratio of pairs fail.
+                    Ok((None, _)) | Err(_) => {
+                        self.pairs_failed.add(1);
+                        failures.push(describe(answer, |c| {
+                            format!("unparseable answer {:?}", c.text)
+                        }));
+                    }
                 }
             }
+            // What was paid for is stored above.
+            if let Some(error) = crate::model::cap::budget_error(&answers) {
+                return Err(error.into());
+            }
+            self.errors.record(wave.len(), failures)?;
         }
-        verdicts
+        Ok(verdicts)
     }
 
     /// The output rows for `row_pairs`: the left row's columns, then the
