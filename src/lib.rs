@@ -128,7 +128,7 @@ pub(crate) async fn run_sql(
     // planned, and yields an empty DataFrame like DataFusion's own DDL.
     // DataFusion has no `ALTER TABLE .. RENAME`; semcast rebinds the provider.
     if let Some(rename) = sql::rename::parse_rename(&query) {
-        catalog::rename_relation(ctx, &rename.from, &rename.to).await?;
+        catalog::rename_relation(ctx, &rename).await?;
         let no_rows = LogicalPlanBuilder::empty(false).build()?;
         return Ok(DataFrame::new(ctx.state(), no_rows));
     }

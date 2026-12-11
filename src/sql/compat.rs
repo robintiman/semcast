@@ -100,10 +100,12 @@ async fn create_owned(
     let batches = rows.collect().await?;
     let provider: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(schema, vec![batches])?);
     // Another statement may have defined the name while the rows were
-    // computed: keep its table, not ours.
-    if let Some(claimed) = ctx.register_table(name.clone(), Arc::clone(&provider))? {
-        ctx.register_table(name.clone(), claimed)?;
-        return taken();
+    // computed, and registering over it fails: its table stays.
+    if let Err(error) = ctx.register_table(name.clone(), Arc::clone(&provider)) {
+        return match ctx.table_exist(name.clone()) {
+            Ok(true) => taken(),
+            _ => Err(error.into()),
+        };
     }
     tables
         .lock()
@@ -115,17 +117,23 @@ async fn create_owned(
 
 /// Drop `tables`, as `DROP TABLE` would (an index on one goes with it), each
 /// only while its name still holds the provider it was created with.
+///
+/// The check is the deregistration itself: a name rebound since gives back
+/// another provider, which is put straight back. For that moment the name
+/// is unbound.
 pub async fn drop_temporary_tables(ctx: &SessionContext, tables: &TemporaryTables) {
     let tables = std::mem::take(&mut *tables.lock().expect("temporary tables poisoned"));
     for (name, provider) in tables {
-        let current = ctx.table_provider(name.clone()).await;
-        if !current.is_ok_and(|current| Arc::ptr_eq(&current, &provider)) {
-            continue;
-        }
-        let drop = format!("DROP TABLE IF EXISTS {}", name.to_quoted_string());
-        let dropped = match crate::sql(ctx, &drop).await {
-            Ok(df) => df.collect().await.map(|_| ()).map_err(Into::into),
-            Err(error) => Err(error),
+        let dropped = match ctx.deregister_table(name.clone()) {
+            Ok(Some(current)) if Arc::ptr_eq(&current, &provider) => {
+                crate::catalog::forget_dropped(ctx, &name).await
+            }
+            Ok(Some(current)) => ctx
+                .register_table(name.clone(), current)
+                .map(|_| ())
+                .map_err(Into::into),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error.into()),
         };
         if let Err(error) = dropped {
             tracing::warn!(%name, %error, "could not drop a temporary table");

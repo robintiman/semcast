@@ -102,7 +102,12 @@ impl SimpleQueryHandler for SemcastHandler {
                 }
                 Route::DiscardAll => {
                     router::apply_cap_setting(client.metadata_mut(), &router::CapSetting::ResetAll);
+                    self.drop_temporary_tables().await;
                     responses.push(Response::Execution(Tag::new("DISCARD ALL")));
+                }
+                Route::DiscardTemp => {
+                    self.drop_temporary_tables().await;
+                    responses.push(Response::Execution(Tag::new("DISCARD TEMP")));
                 }
                 Route::ShowCap(setting) => {
                     let value = client

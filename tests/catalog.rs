@@ -830,21 +830,32 @@ async fn a_rename_onto_a_taken_name_is_refused() {
     assert!(ctx.table_exist("a").unwrap());
 }
 
-/// Indexes are keyed by bare name, so an index on `raw.tickets` must not
-/// block renaming `analytics.tickets`, as dbt's swap of that model does.
+/// Indexes are keyed by bare name, so one on a same-named table in another
+/// schema can't be told from the renamed table's: the rename is refused.
 #[tokio::test]
-async fn an_index_on_a_same_named_table_elsewhere_does_not_block_a_rename() {
+async fn an_index_under_the_same_bare_name_refuses_a_rename() {
     let disk = Disk::new();
     let ctx = disk.session(Arc::new(MockModel::default())).await;
     run(&ctx, &disk.create_tickets()).await;
     run(&ctx, "CREATE SEMANTIC INDEX ON tickets(body)").await;
     run(&ctx, "CREATE SCHEMA analytics").await;
     run(&ctx, "CREATE TABLE analytics.tickets AS VALUES (1)").await;
-    run(
-        &ctx,
-        "ALTER TABLE analytics.tickets RENAME TO tickets__dbt_backup",
-    )
-    .await;
-    assert!(ctx.table_exist("analytics.tickets__dbt_backup").unwrap());
-    assert!(runtime(&ctx).index_for("tickets", "body").is_some());
+    assert!(
+        semcast::sql(
+            &ctx,
+            "ALTER TABLE analytics.tickets RENAME TO tickets__dbt_backup"
+        )
+        .await
+        .is_err()
+    );
+    assert!(ctx.table_exist("analytics.tickets").unwrap());
+}
+
+/// `ALTER TABLE IF EXISTS` on a missing table renames nothing, without an
+/// error, as in Postgres.
+#[tokio::test]
+async fn a_rename_if_exists_of_a_missing_table_is_a_no_op() {
+    let ctx = SemcastContextBuilder::new(Arc::new(MockModel::default())).build();
+    run(&ctx, "ALTER TABLE IF EXISTS missing RENAME TO other").await;
+    assert!(!ctx.table_exist("other").unwrap());
 }

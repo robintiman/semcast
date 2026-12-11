@@ -862,7 +862,8 @@ incremental strategies (semcast refuses `DELETE`/`UPDATE` with a subquery). Tabl
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it
 already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
-refuses a table that has a semantic index or saved semantic columns.
+refuses a table that has saved semantic columns, or that shares its bare name
+with an indexed table (indexes are keyed by bare name).
 
 ## Roadmap
 

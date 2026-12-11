@@ -596,6 +596,18 @@ async fn forget_relation(
     .await
 }
 
+/// `name` was deregistered outside a `DROP` (a connection's temporary
+/// table): forget it as `DROP TABLE` would, indexes included.
+pub(crate) async fn forget_dropped(ctx: &SessionContext, name: &TableReference) -> Result<()> {
+    let runtime = crate::index::runtime(ctx).ok();
+    let catalog = runtime.as_ref().and_then(|runtime| runtime.catalog());
+    let _guard = match catalog {
+        Some(catalog) => Some(catalog.lock().await),
+        None => None,
+    };
+    forget_relation(ctx, runtime.as_deref(), catalog, name).await
+}
+
 /// `ALTER TABLE from RENAME TO to`: rebind `from`'s provider to `to`, and
 /// move a saved definition with it, its name rewritten, so the relation
 /// comes back under the new name after a restart.
@@ -613,9 +625,9 @@ async fn forget_relation(
 /// is rebound at once, and its saved views read the new table.
 pub(crate) async fn rename_relation(
     ctx: &SessionContext,
-    from: &TableReference,
-    to: &TableReference,
+    rename: &crate::sql::rename::RenameTable,
 ) -> Result<()> {
+    let (from, to) = (&rename.from, &rename.to);
     let runtime = crate::index::runtime(ctx).ok();
     let catalog = runtime.as_ref().and_then(|runtime| runtime.catalog());
     let _guard = match catalog {
@@ -623,16 +635,18 @@ pub(crate) async fn rename_relation(
         None => None,
     };
     let refuse = |message: String| SemcastError::DataFusion(DataFusionError::Plan(message));
+    if rename.if_exists && !ctx.table_exist(from.clone())? {
+        return Ok(());
+    }
     if ctx.table_exist(to.clone())? {
         return Err(refuse(format!("relation {to} already exists")));
     }
     let provider = ctx.table_provider(from.clone()).await?;
-    // Indexes are keyed by bare name: one is `from`'s only if no other
-    // table has that name.
+    // Indexes are keyed by bare name, so one on a same-named table in
+    // another schema can't be told apart from `from`'s: refuse either way.
     if runtime
         .as_ref()
         .is_some_and(|runtime| runtime.has_indexes(from.table()))
-        && bare_name_count(ctx, from.table()) == 1
     {
         return Err(refuse(format!(
             "{from} has a semantic index, which is keyed by the table's name; drop the \
@@ -664,11 +678,10 @@ pub(crate) async fn rename_relation(
     ctx.deregister_table(from.clone())?;
     // Not every statement that defines a name takes the catalog lock (and
     // without a store there is none): one may have claimed `to` since the
-    // check above. Put both names back rather than replace its table.
-    if let Some(claimed) = ctx.register_table(to.clone(), Arc::clone(&provider))? {
-        ctx.register_table(to.clone(), claimed)?;
+    // check above, and registering over it fails. Put `from` back.
+    if let Err(error) = ctx.register_table(to.clone(), Arc::clone(&provider)) {
         ctx.register_table(from.clone(), provider)?;
-        return Err(refuse(format!("relation {to} already exists")));
+        return Err(error.into());
     }
     let Some(catalog) = catalog else {
         return Ok(());
@@ -686,6 +699,12 @@ pub(crate) async fn rename_relation(
         },
         Change::ForgetSemanticColumns {
             table: new_name.clone(),
+        },
+        // A saved index that failed to restore is not in the session, so
+        // the check above missed it: it must not reattach to whatever next
+        // takes the old name.
+        Change::ForgetOrphanIndexes {
+            table: from.table().to_owned(),
         },
     ];
     if let Some(definition) = definition {
@@ -907,26 +926,15 @@ fn refuse_relative_paths(ctx: &SessionContext, plan: &LogicalPlan) -> Result<()>
 
 /// Whether any schema of any catalog still has a table of bare name `table`.
 fn bare_name_in_use(ctx: &SessionContext, table: &str) -> bool {
-    bare_name_count(ctx, table) > 0
-}
-
-/// How many schemas, across catalogs, have a table of bare name `table`.
-fn bare_name_count(ctx: &SessionContext, table: &str) -> usize {
-    ctx.catalog_names()
-        .iter()
-        .filter_map(|name| ctx.catalog(name))
-        .map(|catalog| {
-            catalog
-                .schema_names()
-                .iter()
-                .filter(|schema| {
-                    catalog
-                        .schema(schema)
-                        .is_some_and(|schema| schema.table_exist(table))
-                })
-                .count()
+    ctx.catalog_names().iter().any(|name| {
+        ctx.catalog(name).is_some_and(|catalog| {
+            catalog.schema_names().iter().any(|schema| {
+                catalog
+                    .schema(schema)
+                    .is_some_and(|schema| schema.table_exist(table))
+            })
         })
-        .sum()
+    })
 }
 
 fn resolve(ctx: &SessionContext, name: &TableReference) -> String {

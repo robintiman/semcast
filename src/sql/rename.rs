@@ -23,6 +23,8 @@ use crate::sql::SemcastDialect;
 pub struct RenameTable {
     pub from: TableReference,
     pub to: TableReference,
+    /// `ALTER TABLE IF EXISTS`: a missing `from` renames nothing.
+    pub if_exists: bool,
 }
 
 /// `Some` only for a lone `ALTER TABLE .. RENAME TO ..`; anything else (a
@@ -49,7 +51,11 @@ pub fn parse_rename(query: &str) -> Option<RenameTable> {
         }
         TableReference::Bare { .. } => TableReference::bare(new_identifier),
     };
-    Some(RenameTable { from, to })
+    Some(RenameTable {
+        from,
+        to,
+        if_exists: alter.if_exists,
+    })
 }
 
 fn table_reference(name: &ObjectName) -> Option<TableReference> {

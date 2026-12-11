@@ -481,3 +481,30 @@ async fn a_temporary_table_is_dropped_when_its_connection_closes() {
     );
     assert!(ctx.table_exist("kept").unwrap(), "a plain table stays");
 }
+
+/// `DISCARD TEMP` (and a pooler's `DISCARD ALL`) drops the connection's
+/// temporary tables, as Postgres does.
+#[tokio::test]
+async fn discard_temp_drops_the_connections_temporary_tables() {
+    let ctx = Arc::new(SemcastContextBuilder::new(Arc::new(MockModel::default())).build());
+    let engine = Arc::new(QueryEngine::new(Arc::clone(&ctx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve(listener, engine));
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=test dbname=semcast"),
+        NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+
+    for discard in ["DISCARD TEMP", "DISCARD ALL"] {
+        client
+            .simple_query("CREATE TEMPORARY TABLE staging AS SELECT 1 AS id")
+            .await
+            .unwrap();
+        client.simple_query(discard).await.unwrap();
+        assert!(!ctx.table_exist("staging").unwrap(), "{discard}");
+    }
+}

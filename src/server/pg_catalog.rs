@@ -34,17 +34,32 @@ pub const RELATION_DEPENDENCY_COLUMNS: [&str; 4] = [
 /// Install the shim into `ctx`. Idempotent — every view is `OR REPLACE`.
 pub async fn install(ctx: &SessionContext) -> Result<()> {
     let hidden = SHIM_VIEWS.map(|name| format!("'{name}'")).join(", ");
+    // Postgres's catalog shows the current database only; dbt reads schema
+    // names alone and stamps its own database on every row.
+    let database = {
+        let state = ctx.state();
+        state
+            .config()
+            .options()
+            .catalog
+            .default_catalog
+            .replace('\'', "''")
+    };
     let statements = [
         // `oid` exists only to satisfy the `pg_proc` join below; nothing reads
         // it, and `pg_proc` is always empty.
-        "CREATE OR REPLACE VIEW pg_namespace AS \
-         SELECT schema_name AS nspname, 0 AS oid FROM information_schema.schemata"
-            .to_owned(),
-        "CREATE OR REPLACE VIEW pg_tables AS \
-         SELECT table_schema AS schemaname, table_name AS tablename, '' AS tableowner \
-         FROM information_schema.tables \
-         WHERE table_type = 'BASE TABLE' AND table_schema <> 'information_schema'"
-            .to_owned(),
+        format!(
+            "CREATE OR REPLACE VIEW pg_namespace AS \
+             SELECT schema_name AS nspname, 0 AS oid FROM information_schema.schemata \
+             WHERE catalog_name = '{database}'"
+        ),
+        format!(
+            "CREATE OR REPLACE VIEW pg_tables AS \
+             SELECT table_schema AS schemaname, table_name AS tablename, '' AS tableowner \
+             FROM information_schema.tables \
+             WHERE table_type = 'BASE TABLE' AND table_schema <> 'information_schema' \
+               AND table_catalog = '{database}'"
+        ),
         // `information_schema.views` lists every table, with whatever
         // definition it has (an external table's `CREATE` too): keep the
         // ones `information_schema.tables` calls views.
@@ -58,6 +73,7 @@ pub async fn install(ctx: &SessionContext) -> Result<()> {
               AND v.table_schema = t.table_schema \
               AND v.table_name = t.table_name \
              WHERE t.table_type = 'VIEW' \
+               AND v.table_catalog = '{database}' \
                AND v.table_schema <> 'information_schema' \
                AND v.table_name NOT IN ({hidden})"
         ),
@@ -198,6 +214,38 @@ mod tests {
         let ctx = shimmed().await;
         let schemas = rows(&ctx, "SELECT nspname FROM pg_namespace").await;
         assert!(schemas.contains(&"public".to_owned()), "got {schemas:?}");
+    }
+
+    /// Another database's schemas and tables are not this one's.
+    #[tokio::test]
+    async fn other_databases_are_not_listed() {
+        let ctx = shimmed().await;
+        for statement in [
+            "CREATE DATABASE other",
+            "CREATE SCHEMA other.analytics",
+            "CREATE TABLE other.analytics.model AS SELECT 1 AS id",
+            "CREATE VIEW other.analytics.v AS SELECT 1 AS id",
+        ] {
+            ctx.sql(statement).await.unwrap().collect().await.unwrap();
+        }
+        let schemas = rows(&ctx, "SELECT nspname FROM pg_namespace").await;
+        assert!(
+            !schemas.contains(&"analytics".to_owned()),
+            "got {schemas:?}"
+        );
+        assert!(
+            rows(
+                &ctx,
+                "SELECT tablename FROM pg_tables WHERE tablename = 'model'"
+            )
+            .await
+            .is_empty()
+        );
+        assert!(
+            rows(&ctx, "SELECT viewname FROM pg_views WHERE viewname = 'v'")
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
