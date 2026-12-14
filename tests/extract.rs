@@ -342,3 +342,55 @@ async fn means_and_cast_compose_extraction_runs_on_survivors_only() {
         .count();
     assert_eq!(schema_calls, 1, "extraction runs only on the survivor");
 }
+
+/// A fact the document lacks is NULL, whether the model writes `null` or,
+/// unable to (a schema without it), the string `"null"`; and it is an
+/// answer, stored, so a rerun asks nothing.
+#[tokio::test]
+async fn an_absent_fact_is_null_and_stored() {
+    let mock = Arc::new(MockModel::answering_json_with(|req| {
+        let shipped = req.input.contains("shipped");
+        serde_json::json!({
+            "launch_stage": if shipped { serde_json::json!("shipped") } else { serde_json::Value::Null },
+            "stage_quote": if shipped { "null" } else { "NULL " },
+            "products": serde_json::Value::Null,
+            "decisions": [],
+        })
+    }));
+    let cache = Arc::new(InMemoryCache::default());
+    let ctx = facts_context_with(semcast_context_with_cache(
+        Arc::clone(&mock) as Arc<_>,
+        cache,
+    ))
+    .await;
+    let query = "SELECT meeting_id,
+                        CAST(transcript AS MeetingFacts).launch_stage,
+                        CAST(transcript AS MeetingFacts).stage_quote,
+                        CAST(transcript AS MeetingFacts).products
+                 FROM meetings ORDER BY meeting_id";
+    let batches = rows(&ctx, query).await;
+    assert_eq!(
+        stage_pairs(&batches),
+        vec![(1, Some("shipped".to_owned())), (2, None), (3, None)],
+    );
+    for batch in &batches {
+        assert_eq!(
+            batch.column(2).null_count(),
+            batch.num_rows(),
+            "\"null\" is NULL"
+        );
+        assert_eq!(
+            batch.column(3).null_count(),
+            batch.num_rows(),
+            "a null list is NULL"
+        );
+    }
+    let after_first = mock.completion_calls();
+    assert_eq!(after_first, 2, "one call for each non-NULL row");
+    rows(&ctx, query).await;
+    assert_eq!(
+        mock.completion_calls(),
+        after_first,
+        "null answers are stored"
+    );
+}

@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 /// Version of the synthesized extraction prompt scheme. Participates in cache
 /// keys: bump it and every cached extraction is honestly invalidated.
-pub const EXTRACT_PROMPT_VERSION: &str = "extract-v1";
+///
+/// v2: every field may be `null`. Under v1's schema a constrained decoder
+/// could not write one, so an absent fact came back as `"null"` or `0`.
+pub const EXTRACT_PROMPT_VERSION: &str = "extract-v2";
 
 /// A named, versioned extraction spec. `version` identifies the type as a
 /// whole; cache keys use [`unit_hash`] instead, so editing one field's doc
@@ -72,7 +75,9 @@ impl SemanticType {
         let mut prompt = String::from(
             "You extract structured facts from a document. Return a single JSON \
              object with exactly these keys, and nothing else. Base every value \
-             only on the document; if a fact is not present, use null.\n",
+             only on the document, reading all of it. Use null only when the \
+             document says nothing about a fact; when it gives several values \
+             for a text fact, join them with commas.\n",
         );
         for spec in specs {
             prompt.push_str(&format!(
@@ -95,15 +100,18 @@ impl SemanticType {
         let mut properties = serde_json::Map::new();
         let mut required = Vec::with_capacity(specs.len());
         for spec in &specs {
-            let mut prop = spec.ty.json_type()?;
             let mut description = spec.doc.clone();
             if let FieldType::RealBounded { min, max } = &spec.ty {
                 description.push_str(&format!(" (between {} and {})", min.0, max.0));
             }
-            let object = prop
-                .as_object_mut()
-                .expect("json_type always returns an object");
-            object.insert("description".to_owned(), json!(description));
+            // Required, but nullable: the prompt says to answer `null` for a
+            // fact the document lacks, and a constrained decoder can write
+            // only what the schema allows. `anyOf` is the form every
+            // structured-output API takes (Anthropic, OpenAI strict, Ollama).
+            let prop = json!({
+                "anyOf": [spec.ty.json_type()?, {"type": "null"}],
+                "description": description,
+            });
             properties.insert(spec.name.clone(), prop);
             required.push(json!(spec.name));
         }
@@ -472,13 +480,22 @@ mod tests {
             .collect();
         assert!(required.contains(&"launch_stage") && required.contains(&"products"));
         let props = schema["properties"].as_object().unwrap();
-        assert_eq!(props["launch_stage"]["type"], "string");
+        let [stage, null] = props["launch_stage"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!("launch_stage is a value or null");
+        };
+        assert_eq!(stage["type"], "string");
         assert_eq!(
-            props["launch_stage"]["enum"],
+            stage["enum"],
             json!(["none", "idea", "planned", "scheduled", "shipped"]),
         );
-        assert_eq!(props["products"]["type"], "array");
-        assert_eq!(props["products"]["items"]["type"], "string");
+        assert_eq!(*null, json!({"type": "null"}));
+        let products = &props["products"]["anyOf"][0];
+        assert_eq!(products["type"], "array");
+        assert_eq!(products["items"]["type"], "string", "items are never null");
         assert!(props["launch_stage"]["description"].is_string());
     }
 
@@ -499,8 +516,8 @@ mod tests {
         };
         let schema = ty.json_schema(&["score"]).unwrap();
         let prop = &schema["properties"]["score"];
-        assert_eq!(prop["type"], "number");
-        assert!(prop.get("minimum").is_none() && prop.get("maximum").is_none());
+        assert_eq!(prop["anyOf"][0]["type"], "number");
+        assert!(!prop.to_string().contains("minimum") && !prop.to_string().contains("maximum"));
         assert!(
             prop["description"]
                 .as_str()
