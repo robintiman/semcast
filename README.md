@@ -543,7 +543,7 @@ you can select. A bare `ORDER BY relevance(...)` sorts best-first — write
 #### `GROUP BY MEANING OF`
 
 ```sql
-GROUP BY MEANING OF <text_column> [INTO <k>] [AS <label>]
+GROUP BY MEANING OF <text_column> [FOR '<aspect>'] [INTO <k>] [AS <label>]
 meaning_of(<text_column> [, <k>])   -- the label, as a value
 ```
 
@@ -557,6 +557,12 @@ over a computed column), the column is embedded the same way (the session's
 embedder, default chunking), and the chunk vectors are stored, so the next
 query reads them back. The groups match an index's built with those
 defaults; an index changes the cost.
+
+`FOR '<aspect>'` groups by one aspect of the text (what a company builds, not
+how its post reads): each row's aspect is first extracted as a short phrase,
+one model call per row, stored like any extraction, and the phrases are
+clustered and named. A row that never mentions the aspect lands in the NULL
+group.
 
 `INTO k` fixes the group count; without it, semcast sweeps a few values and
 keeps the best-separated. Clustering is seeded, so the same corpus always
@@ -704,6 +710,9 @@ EXTRACT(<field> <type> '<doc>' FROM <text_column>)  -- one-off, no type needed
 Run the extraction a semantic type describes; `EXTRACT` inlines a single
 field without declaring a type first. Allowed in the `SELECT` list only.
 Standard `EXTRACT(YEAR FROM ts)` is untouched.
+
+Both work in the `SELECT` list and in `GROUP BY`; to filter or join on an extracted
+field, extract it in a subquery.
 
 ```sql
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;

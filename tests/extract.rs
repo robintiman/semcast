@@ -423,3 +423,29 @@ async fn a_null_list_item_is_dropped() {
     assert_eq!(items.len(), 1);
     assert_eq!(items.value(0), "offline sync");
 }
+
+/// `GROUP BY` an extracted field directly: the extraction runs below the
+/// aggregate, once a row.
+#[tokio::test]
+async fn group_by_an_extracted_field() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage, count(*) AS n
+         FROM meetings
+         GROUP BY CAST(transcript AS MeetingFacts).launch_stage
+         ORDER BY stage",
+    )
+    .await;
+    let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(out.contains("| none    | 1 |"), "{out}");
+    assert!(out.contains("| shipped | 1 |"), "{out}");
+    assert!(
+        out.contains("|         | 1 |"),
+        "the NULL transcript: {out}"
+    );
+    assert_eq!(mock.completion_calls(), 2, "one call per non-NULL row");
+}

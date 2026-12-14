@@ -4,8 +4,11 @@
 //!
 //! This *is* field pushdown: the rule builds each node from the fields the
 //! projection actually references (plus their `TOGETHER` closure), so unused
-//! fields never enter the plan. Markers are only legal in the SELECT list;
-//! anywhere else is a plan-time error, with a subquery as the escape hatch.
+//! fields never enter the plan. Markers are legal in the SELECT list and in
+//! an aggregate (`GROUP BY` keys and aggregate arguments), where the node
+//! goes below the aggregate and each replaced expression is aliased back to
+//! the name its consumers use; anywhere else is a plan-time error, with a
+//! subquery as the escape hatch.
 //!
 //! [`SemExtractNode`]: crate::logical::SemExtractNode
 
@@ -16,7 +19,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, lit};
+use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Projection, lit};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -40,8 +43,8 @@ impl ExtractRewriteRule {
     }
 }
 
-const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list; \
-     wrap it in a subquery to filter or group on an extracted field";
+const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list and \
+     GROUP BY; wrap it in a subquery to filter or join on an extracted field";
 
 impl OptimizerRule for ExtractRewriteRule {
     fn name(&self) -> &str {
@@ -61,6 +64,9 @@ impl OptimizerRule for ExtractRewriteRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Aggregate(aggregate) = plan {
+            return self.rewrite_aggregate(aggregate);
+        }
         let LogicalPlan::Projection(projection) = plan else {
             // Markers anywhere but a projection are a plan-time error.
             for expr in plan.expressions() {
@@ -104,6 +110,50 @@ impl OptimizerRule for ExtractRewriteRule {
 
         let projection = Projection::try_new(new_exprs, Arc::new(stacked_input))?;
         Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+    }
+}
+
+impl ExtractRewriteRule {
+    /// Extract below the aggregate, so it groups and folds plain columns.
+    fn rewrite_aggregate(&self, aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
+        let mut markers = Vec::new();
+        for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+            collect_markers(expr, &mut markers)?;
+        }
+        if markers.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        }
+        let mut builder = NodeBuilder::new(&self.registry);
+        for marker in &markers {
+            builder.observe(marker)?;
+        }
+        let (input, lookup) = builder.build((*aggregate.input).clone())?;
+        // Alias each replaced expression back to its name: the aggregate's
+        // output columns are named after their expressions, and whatever
+        // reads them asks by that name.
+        let replace = |exprs: Vec<Expr>| {
+            exprs
+                .into_iter()
+                .map(|expr| {
+                    if !contains_marker(&expr)? {
+                        return Ok(expr);
+                    }
+                    let name = expr.schema_name().to_string();
+                    let rewritten = expr
+                        .transform(|e| replace_marker(e, &lookup))
+                        .map(|t| t.data)?;
+                    Ok(match rewritten {
+                        Expr::Alias(alias) if alias.name == name => Expr::Alias(alias),
+                        other => other.alias(name),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let group_expr = replace(aggregate.group_expr)?;
+        let aggr_expr = replace(aggregate.aggr_expr)?;
+        Ok(Transformed::yes(LogicalPlan::Aggregate(
+            Aggregate::try_new(Arc::new(input), group_expr, aggr_expr)?,
+        )))
     }
 }
 

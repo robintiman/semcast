@@ -135,8 +135,12 @@ fn marker_call(udf: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
-/// Parse `MEANING OF <expr> [INTO <k>] [AS <label>]` into a
-/// `meaning_of(source[, k][, 'label'])` call.
+/// Parse `MEANING OF <expr> [FOR '<aspect>'] [INTO <k>] [AS <label>]` into
+/// a `meaning_of(source[, k][, 'label'])` call.
+///
+/// `FOR` steers the grouping to one aspect of the text: the source becomes
+/// an inline extraction of that aspect, one short phrase a row, and the
+/// phrases are what get clustered and named.
 ///
 /// `INTO` and `AS` are consumed here rather than left to the surrounding
 /// clause because neither is legal where this appears: a `GROUP BY` list
@@ -146,7 +150,15 @@ fn marker_call(udf: &str, args: Vec<Expr>) -> Expr {
 fn parse_meaning_of(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.next_token(); // MEANING
     parser.next_token(); // OF
-    let source = parser.parse_subexpr(prec_value_like())?;
+    let mut source = parser.parse_subexpr(prec_value_like())?;
+    if parser.parse_keyword(Keyword::FOR) {
+        let Token::SingleQuotedString(aspect) = parser.next_token().token else {
+            return Err(ParserError::ParserError(
+                "expected a single-quoted aspect after MEANING OF ... FOR".to_owned(),
+            ));
+        };
+        source = steer(source, aspect);
+    }
 
     let mut args = vec![source];
     if parser.parse_keyword(Keyword::INTO) {
@@ -171,6 +183,23 @@ fn parse_meaning_of(parser: &mut Parser) -> Result<Expr, ParserError> {
     }
     Ok(marker_call(MEANING_OF_UDF_NAME, args))
 }
+
+/// What `MEANING OF <source> FOR '<aspect>'` clusters: the aspect, extracted
+/// from each row as a short phrase.
+fn steer(source: Expr, aspect: String) -> Expr {
+    marker_call(
+        SEM_EXTRACT_INLINE_UDF_NAME,
+        vec![
+            source,
+            string_literal(MEANING_ASPECT_FIELD.to_owned()),
+            string_literal(crate::types::FieldType::Text.to_string()),
+            string_literal(format!("{}, as a short phrase", aspect.trim())),
+        ],
+    )
+}
+
+/// The field name a `MEANING OF ... FOR` extraction answers under.
+const MEANING_ASPECT_FIELD: &str = "aspect";
 
 /// After `lhs MEANS rhs`: a semantic join's optional `FOR 'instruction'` and
 /// `AT MOST n`. With neither, the plain `means(lhs, rhs)`; with either,
