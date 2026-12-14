@@ -394,3 +394,32 @@ async fn an_absent_fact_is_null_and_stored() {
         "null answers are stored"
     );
 }
+
+/// A list holds what was found: a null item is dropped, not kept as NULL.
+#[tokio::test]
+async fn a_null_list_item_is_dropped() {
+    use datafusion::arrow::array::ListArray;
+    let mock = Arc::new(MockModel::answering_json_with(|_| {
+        serde_json::json!({
+            "launch_stage": "none",
+            "stage_quote": "q",
+            "products": [serde_json::Value::Null, "offline sync"],
+            "decisions": [],
+        })
+    }));
+    let ctx = facts_context_with(semcast_context(mock)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT CAST(transcript AS MeetingFacts).products FROM meetings WHERE meeting_id = 1",
+    )
+    .await;
+    let lists = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    let items = lists.value(0);
+    let items = items.as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items.value(0), "offline sync");
+}

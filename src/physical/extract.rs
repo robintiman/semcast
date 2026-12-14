@@ -518,6 +518,8 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
             let normalized: Vec<Value> = array
                 .iter()
                 .filter_map(|v| validate_field(inner, v))
+                // A list holds what was found: a null item is nothing.
+                .filter(|v| !v.is_null())
                 .collect();
             Some(Value::Array(normalized))
         }

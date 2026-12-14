@@ -19,6 +19,11 @@ use serde_json::{Value, json};
 /// could not write one, so an absent fact came back as `"null"` or `0`.
 pub const EXTRACT_PROMPT_VERSION: &str = "extract-v2";
 
+/// The most fields one extraction schema makes nullable: Anthropic's
+/// structured outputs refuse a request with more than 16 union-typed
+/// (`anyOf`) parameters.
+pub const MAX_NULLABLE_FIELDS: usize = 16;
+
 /// A named, versioned extraction spec. `version` identifies the type as a
 /// whole; cache keys use [`unit_hash`] instead, so editing one field's doc
 /// line invalidates exactly that field's unit and leaves its siblings valid.
@@ -95,8 +100,25 @@ impl SemanticType {
     /// `required` (both demanded by the hosted structured-output API); numeric
     /// bounds live in the field description, never as `minimum`/`maximum`
     /// (unsupported by the API subset and validated client-side regardless).
+    ///
+    /// Every field is required, but up to [`MAX_NULLABLE_FIELDS`] of them
+    /// may be `null`: the prompt asks for `null` for a fact the document
+    /// lacks, and a constrained decoder writes only what the schema allows.
+    /// `anyOf` is the form every structured-output API takes (Anthropic,
+    /// OpenAI strict, Ollama). Past the cap, text fields go without: a model
+    /// writes `"null"` there, which decodes as NULL anyway, and a number or
+    /// category has no such way out.
     pub fn json_schema(&self, fields: &[&str]) -> crate::Result<Value> {
         let specs = self.select(fields)?;
+        let mut nullable: HashSet<&str> = HashSet::new();
+        for spec in specs
+            .iter()
+            .filter(|spec| spec.ty != FieldType::Text)
+            .chain(specs.iter().filter(|spec| spec.ty == FieldType::Text))
+            .take(MAX_NULLABLE_FIELDS)
+        {
+            nullable.insert(spec.name.as_str());
+        }
         let mut properties = serde_json::Map::new();
         let mut required = Vec::with_capacity(specs.len());
         for spec in &specs {
@@ -104,14 +126,18 @@ impl SemanticType {
             if let FieldType::RealBounded { min, max } = &spec.ty {
                 description.push_str(&format!(" (between {} and {})", min.0, max.0));
             }
-            // Required, but nullable: the prompt says to answer `null` for a
-            // fact the document lacks, and a constrained decoder can write
-            // only what the schema allows. `anyOf` is the form every
-            // structured-output API takes (Anthropic, OpenAI strict, Ollama).
-            let prop = json!({
-                "anyOf": [spec.ty.json_type()?, {"type": "null"}],
-                "description": description,
-            });
+            let prop = if nullable.contains(spec.name.as_str()) {
+                json!({
+                    "anyOf": [spec.ty.json_type()?, {"type": "null"}],
+                    "description": description,
+                })
+            } else {
+                let mut prop = spec.ty.json_type()?;
+                prop.as_object_mut()
+                    .expect("json_type always returns an object")
+                    .insert("description".to_owned(), json!(description));
+                prop
+            };
             properties.insert(spec.name.clone(), prop);
             required.push(json!(spec.name));
         }
@@ -497,6 +523,36 @@ mod tests {
         assert_eq!(products["type"], "array");
         assert_eq!(products["items"]["type"], "string", "items are never null");
         assert!(props["launch_stage"]["description"].is_string());
+    }
+
+    /// Past the union cap, numbers and categories keep their nulls and text
+    /// fields give theirs up.
+    #[test]
+    fn json_schema_caps_nullable_fields_numbers_first() {
+        let mut fields: Vec<FieldSpec> = (0..12)
+            .map(|i| field(&format!("t{i}"), FieldType::Text, "text"))
+            .collect();
+        fields.extend((0..8).map(|i| field(&format!("n{i}"), FieldType::Int, "number")));
+        let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+        let ty = SemanticType {
+            name: "Wide".to_owned(),
+            version: "v1".to_owned(),
+            fields,
+            together: vec![],
+        };
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let schema = ty.json_schema(&names).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        let nullable = |name: &str| props[name].get("anyOf").is_some();
+        assert_eq!(
+            props.values().filter(|p| p.get("anyOf").is_some()).count(),
+            MAX_NULLABLE_FIELDS
+        );
+        assert!((0..8).all(|i| nullable(&format!("n{i}"))), "numbers first");
+        assert_eq!((0..12).filter(|i| nullable(&format!("t{i}"))).count(), 8);
+        assert_eq!(props["t11"]["type"], "string");
+        assert!(props["t11"]["description"].is_string());
+        assert_eq!(schema["required"].as_array().unwrap().len(), 20);
     }
 
     #[test]
