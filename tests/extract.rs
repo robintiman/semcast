@@ -423,3 +423,41 @@ async fn a_null_list_item_is_dropped() {
     assert_eq!(items.len(), 1);
     assert_eq!(items.value(0), "offline sync");
 }
+
+/// A replace re-plans views over the type, whatever letters its name has,
+/// from the statement as written.
+#[tokio::test]
+async fn a_replace_re_plans_views_from_their_text() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ärende AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW d AS SELECT SEMANTIC DISTINCT ON (transcript) meeting_id,
+                CAST(transcript AS Ärende).stage AS stage
+         FROM meetings WITH SIMILARITY 0.95",
+    )
+    .await;
+    let error = semcast::sql(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ärende AS (quote TEXT 'a line')",
+    )
+    .await
+    .expect_err("the view reads the removed field")
+    .to_string();
+    assert!(error.contains("view"), "{error}");
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ärende AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+    let provider = ctx.table_provider("d").await.unwrap();
+    let view = provider
+        .downcast_ref::<datafusion::datasource::ViewTable>()
+        .unwrap();
+    let definition = view.definition().unwrap();
+    assert!(definition.contains("WITH SIMILARITY 0.95"), "{definition}");
+}

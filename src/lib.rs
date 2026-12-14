@@ -269,6 +269,16 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     {
         create.temporary = true;
     }
+    // A view keeps its statement as written, so planning it again (a
+    // replaced semantic type, `types::views`) sees what a restart replays,
+    // trailing clauses included: DataFusion's own text is the AST after
+    // they were taken off.
+    if let datafusion::logical_expr::LogicalPlan::Ddl(
+        datafusion::logical_expr::DdlStatement::CreateView(create),
+    ) = &mut plan
+    {
+        create.definition = Some(text.to_owned());
+    }
     reject_handwritten_recall(&plan)?;
     match (clauses.recall, clauses.confidence) {
         // A view's plan runs inside whatever statement reads it, and the
@@ -329,6 +339,7 @@ async fn execute_semantic_ddl(
         }
         sql::ddl::SemanticDdl::CreateType { ty, on_exists } => {
             let runtime = index::runtime(ctx)?;
+            let _types = runtime.type_registry().lock_ddl().await;
             let catalog = runtime.catalog().filter(|_| record);
             let _guard = match catalog {
                 Some(catalog) => Some(catalog.lock().await),
@@ -393,6 +404,7 @@ async fn execute_semantic_ddl(
         }
         sql::ddl::SemanticDdl::DropType { name, if_exists } => {
             let runtime = index::runtime(ctx)?;
+            let _types = runtime.type_registry().lock_ddl().await;
             let catalog = runtime.catalog().filter(|_| record);
             let _guard = match catalog {
                 Some(catalog) => Some(catalog.lock().await),

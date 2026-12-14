@@ -19,6 +19,7 @@ use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{DdlStatement, Expr, LogicalPlan};
 use datafusion::scalar::ScalarValue;
 
+use crate::semantic_column::SemanticColumnsTable;
 use crate::sql::extract_udf::{SEM_EXTRACT_FIELD_UDF_NAME, SEM_EXTRACT_UDF_NAME};
 
 /// The views a replace re-planned, with what they were, innermost first.
@@ -61,7 +62,7 @@ pub(crate) async fn replan_views_using(
                 let Ok(Some(provider)) = schema.table(&table).await else {
                     continue;
                 };
-                let Some(view) = provider.downcast_ref::<ViewTable>() else {
+                let Some(view) = view_of(&provider) else {
                     continue;
                 };
                 if let Some(depth) = depth(view.logical_plan(), type_name)? {
@@ -77,14 +78,13 @@ pub(crate) async fn replan_views_using(
 
     let mut replanned = ReplannedViews::default();
     for (_, name, provider) in dependents {
-        let view = provider
-            .downcast_ref::<ViewTable>()
-            .expect("collected as a view");
+        let view = view_of(&provider).expect("collected as a view");
         let swapped = match replan(ctx, view).await {
-            Ok(new) => ctx
-                .deregister_table(name.clone())
-                .and_then(|_| ctx.register_table(name.clone(), Arc::new(new)))
-                .map_err(crate::SemcastError::from),
+            Ok(new) => rewrap(&provider, new).and_then(|new| {
+                ctx.deregister_table(name.clone())
+                    .and_then(|_| ctx.register_table(name.clone(), new))
+                    .map_err(crate::SemcastError::from)
+            }),
             Err(error) => Err(error),
         };
         if let Err(error) = swapped {
@@ -132,7 +132,7 @@ fn depth(plan: &LogicalPlan, type_name: &str) -> crate::Result<Option<usize>> {
         }
         if let LogicalPlan::TableScan(scan) = node
             && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
-            && let Some(view) = provider.downcast_ref::<ViewTable>()
+            && let Some(view) = view_of(&provider)
         {
             nested.push(view.logical_plan().clone());
         }
@@ -147,7 +147,25 @@ fn depth(plan: &LogicalPlan, type_name: &str) -> crate::Result<Option<usize>> {
     Ok(deepest)
 }
 
-/// Whether `expr` is an extraction marker naming `type_name`.
+/// The view `provider` is, through the semantic columns it may carry.
+fn view_of(provider: &Arc<dyn TableProvider>) -> Option<&ViewTable> {
+    if let Some(table) = provider.downcast_ref::<SemanticColumnsTable>() {
+        return table.inner().downcast_ref::<ViewTable>();
+    }
+    provider.downcast_ref::<ViewTable>()
+}
+
+/// `view` in the place of the one `old` is, with `old`'s semantic columns.
+fn rewrap(old: &Arc<dyn TableProvider>, view: ViewTable) -> crate::Result<Arc<dyn TableProvider>> {
+    let view: Arc<dyn TableProvider> = Arc::new(view);
+    match old.downcast_ref::<SemanticColumnsTable>() {
+        Some(table) => Ok(Arc::new(SemanticColumnsTable::new(view, table.columns())?)),
+        None => Ok(view),
+    }
+}
+
+/// Whether `expr` is an extraction marker naming `type_name` (lowercased,
+/// as the registry keys it).
 fn reads_type(expr: &Expr, type_name: &str) -> bool {
     let Expr::ScalarFunction(call) = expr else {
         return false;
@@ -165,6 +183,6 @@ fn reads_type(expr: &Expr, type_name: &str) -> bool {
                 | ScalarValue::LargeUtf8(Some(name))
                 | ScalarValue::Utf8View(Some(name)),
             _,
-        )) if name.eq_ignore_ascii_case(type_name)
+        )) if name.to_lowercase() == type_name
     )
 }

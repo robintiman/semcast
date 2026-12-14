@@ -28,9 +28,18 @@ pub enum OnExists {
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     types: Mutex<HashMap<String, Arc<SemanticType>>>,
+    /// Held across a type statement: a replace defines, re-plans the views
+    /// over the type and may roll back, and none of it may interleave.
+    ddl: tokio::sync::Mutex<()>,
 }
 
 impl TypeRegistry {
+    /// Serialize type DDL: hold this across a statement that defines or
+    /// drops a type.
+    pub async fn lock_ddl(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ddl.lock().await
+    }
+
     /// Register a type. Re-registering an existing name is an error.
     pub fn register(&self, ty: SemanticType) -> crate::Result<()> {
         self.define(ty, OnExists::Fail).map(|_| ())

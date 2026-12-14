@@ -526,6 +526,12 @@ async fn views_follow_a_replaced_semantic_type() {
         "CREATE VIEW whole AS SELECT id, CAST(body AS Ticket) AS t FROM tickets",
     )
     .await;
+    // A semantic column wraps the view; the replace still sees it.
+    run(
+        &first,
+        "ALTER TABLE moods ADD SEMANTIC COLUMN upset AS (mood MEANS 'the customer is upset')",
+    )
+    .await;
 
     // The field `moods` reads is gone: refused, and nothing changed.
     let err = semcast::sql(
