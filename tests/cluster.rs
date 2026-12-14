@@ -601,3 +601,22 @@ async fn meaning_of_for_needs_a_quoted_aspect() {
     .to_string();
     assert!(!error.is_empty());
 }
+
+/// Two aspects of one column are two questions, not one asked twice.
+#[tokio::test]
+async fn two_aspects_of_one_column_are_extracted_apart() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    let plan = semcast::sql(
+        &ctx,
+        "SELECT a, b, count(*) FROM notes
+         GROUP BY MEANING OF body FOR 'what the customer wants' INTO 2 AS a,
+                  MEANING OF body FOR 'the tone' INTO 2 AS b",
+    )
+    .await
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap();
+    let display = format!("{}", plan.display_indent());
+    assert_eq!(display.matches("SemExtract").count(), 2, "{display}");
+    assert!(display.contains("the tone"), "{display}");
+}

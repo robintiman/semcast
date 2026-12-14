@@ -711,8 +711,8 @@ Run the extraction a semantic type describes; `EXTRACT` inlines a single
 field without declaring a type first. Allowed in the `SELECT` list only.
 Standard `EXTRACT(YEAR FROM ts)` is untouched.
 
-Both work in the `SELECT` list and in `GROUP BY`; to filter or join on an extracted
-field, extract it in a subquery.
+Both work in the `SELECT` list, `WHERE`, `HAVING` and `GROUP BY` (not as a `ROLLUP`/`CUBE`
+key); to join or sort on an extracted field, extract it in a subquery.
 
 ```sql
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;

@@ -19,7 +19,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Projection, lit};
+use datafusion::logical_expr::{Aggregate, Expr, Extension, Filter, LogicalPlan, Projection, lit};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -43,8 +43,8 @@ impl ExtractRewriteRule {
     }
 }
 
-const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list and \
-     GROUP BY; wrap it in a subquery to filter or join on an extracted field";
+const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list, WHERE, \
+     HAVING and GROUP BY; wrap it in a subquery to join or sort on an extracted field";
 
 impl OptimizerRule for ExtractRewriteRule {
     fn name(&self) -> &str {
@@ -66,6 +66,9 @@ impl OptimizerRule for ExtractRewriteRule {
     ) -> Result<Transformed<LogicalPlan>> {
         if let LogicalPlan::Aggregate(aggregate) = plan {
             return self.rewrite_aggregate(aggregate);
+        }
+        if let LogicalPlan::Filter(filter) = plan {
+            return self.rewrite_filter(filter);
         }
         let LogicalPlan::Projection(projection) = plan else {
             // Markers anywhere but a projection are a plan-time error.
@@ -114,8 +117,48 @@ impl OptimizerRule for ExtractRewriteRule {
 }
 
 impl ExtractRewriteRule {
+    /// Extract below the filter, which then tests a plain column; the
+    /// columns it added are projected away again.
+    fn rewrite_filter(&self, filter: Filter) -> Result<Transformed<LogicalPlan>> {
+        let mut markers = Vec::new();
+        collect_markers(&filter.predicate, &mut markers)?;
+        if markers.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        }
+        let mut builder = NodeBuilder::new(&self.registry);
+        for marker in &markers {
+            builder.observe(marker)?;
+        }
+        let (input, lookup) = builder.build((*filter.input).clone())?;
+        let predicate = filter
+            .predicate
+            .transform(|e| replace_marker(e, &lookup))
+            .map(|t| t.data)?;
+        let columns = filter
+            .input
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect();
+        let filtered = Filter::try_new(predicate, Arc::new(input))?;
+        Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new(columns, Arc::new(LogicalPlan::Filter(filtered)))?,
+        )))
+    }
+
     /// Extract below the aggregate, so it groups and folds plain columns.
     fn rewrite_aggregate(&self, aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
+        if aggregate
+            .group_expr
+            .iter()
+            .any(|e| matches!(e, Expr::GroupingSet(_)) && contains_marker(e).unwrap_or(true))
+        {
+            return plan_err!(
+                "typed extraction cannot be a ROLLUP, CUBE or GROUPING SETS key; \
+                 extract it in a subquery and group the subquery"
+            );
+        }
         let mut markers = Vec::new();
         for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
             collect_markers(expr, &mut markers)?;
@@ -254,7 +297,13 @@ struct BuiltNode {
 #[derive(PartialEq)]
 enum NodeKey {
     Named(String),
-    Inline { field: String, spec: String },
+    /// The doc is part of the question: two inline extractions that differ
+    /// only in it ask different things.
+    Inline {
+        field: String,
+        spec: String,
+        doc: String,
+    },
 }
 
 /// Accumulates the distinct (source, type) groups a projection references,
@@ -309,11 +358,9 @@ impl<'a> NodeBuilder<'a> {
                 spec,
                 doc,
             } => {
-                if !self
-                    .inline
-                    .iter()
-                    .any(|g| &g.source == source && &g.field == field && &g.spec == spec)
-                {
+                if !self.inline.iter().any(|g| {
+                    &g.source == source && &g.field == field && &g.spec == spec && &g.doc == doc
+                }) {
                     self.inline.push(InlineGroup {
                         source: source.clone(),
                         field: field.clone(),
@@ -381,7 +428,7 @@ impl<'a> NodeBuilder<'a> {
             let spec = FieldSpec {
                 name: group.field.clone(),
                 ty,
-                doc: group.doc,
+                doc: group.doc.clone(),
             };
             let target = SemanticType {
                 name: format!("__extract_{}", group.field),
@@ -398,6 +445,7 @@ impl<'a> NodeBuilder<'a> {
                 key: NodeKey::Inline {
                     field: group.field,
                     spec: group.spec,
+                    doc: group.doc,
                 },
                 id,
                 target,
@@ -436,7 +484,7 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
             source,
             field,
             spec,
-            ..
+            doc,
         } => {
             let node = lookup
                 .iter()
@@ -446,6 +494,7 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
                             == NodeKey::Inline {
                                 field: field.clone(),
                                 spec: spec.clone(),
+                                doc: doc.clone(),
                             }
                 })
                 .expect("every marker has a built node");

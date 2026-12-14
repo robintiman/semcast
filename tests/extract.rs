@@ -143,18 +143,14 @@ async fn marker_outside_select_list_is_a_plan_error() {
     let ctx = facts_context().await;
     let err = semcast::sql(
         &ctx,
-        "SELECT meeting_id FROM meetings
-         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT m.meeting_id FROM meetings m JOIN meetings n
+         ON CAST(m.transcript AS MeetingFacts).launch_stage = n.transcript",
     )
     .await
     .unwrap()
     .into_optimized_plan()
     .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only supported in the SELECT list"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("to join or sort"), "got: {err}");
 }
 
 #[tokio::test]
@@ -448,4 +444,56 @@ async fn group_by_an_extracted_field() {
         "the NULL transcript: {out}"
     );
     assert_eq!(mock.completion_calls(), 2, "one call per non-NULL row");
+}
+
+/// A filter on an extracted field works in `WHERE`, over a grouped
+/// subquery (the filter is pushed below the aggregate) and in `HAVING`.
+#[tokio::test]
+async fn filter_on_an_extracted_field() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    for sql in [
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT meeting_id FROM (
+             SELECT meeting_id, CAST(transcript AS MeetingFacts).launch_stage AS stage
+             FROM meetings) WHERE stage = 'shipped'",
+        "SELECT count(*) AS meeting_id FROM meetings
+         GROUP BY CAST(transcript AS MeetingFacts).launch_stage
+         HAVING CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT n AS meeting_id FROM (
+             SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage, count(*) AS n
+             FROM meetings GROUP BY 1) WHERE stage = 'shipped'",
+    ] {
+        let batches = rows(&ctx, sql).await;
+        let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        assert!(out.contains("| 1          |"), "{sql}\n{out}");
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            1,
+            "{sql}\n{out}"
+        );
+        assert_eq!(
+            batches[0].num_columns(),
+            1,
+            "extracted columns stay hidden: {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rollup_over_an_extracted_field_is_a_clear_error() {
+    let ctx = facts_context().await;
+    let err = semcast::sql(
+        &ctx,
+        "SELECT count(*) FROM meetings
+         GROUP BY ROLLUP(CAST(transcript AS MeetingFacts).launch_stage)",
+    )
+    .await
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap_err();
+    assert!(err.to_string().contains("ROLLUP"), "got: {err}");
 }
