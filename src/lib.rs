@@ -960,8 +960,55 @@ impl SemcastContextBuilder {
         .expect("semcast_verdicts registers on a fresh context");
         // Must stay last: it consumes and rebuilds the context (everything
         // registered above carries over via `new_from_existing`).
-        ctx.enable_url_table()
+        enable_url_table(ctx)
     }
+}
+
+/// [`SessionContext::enable_url_table`], but a name is read as a file only
+/// when it looks like a path or a URL: `'data/t.csv'`, `'s3://b/k/'`.
+/// DataFusion's own reads any name, so a directory in the server's working
+/// folder (`target`, `examples`) is a table that "already exists" to
+/// `CREATE TABLE target`.
+fn enable_url_table(ctx: SessionContext) -> SessionContext {
+    use datafusion::catalog::{DynamicFileCatalog, UrlTableFactory};
+    use datafusion::datasource::dynamic_file::DynamicListTableFactory;
+
+    let factory = Arc::new(PathTables(DynamicListTableFactory::default()));
+    let catalog_list = Arc::new(DynamicFileCatalog::new(
+        Arc::clone(ctx.state().catalog_list()),
+        Arc::clone(&factory) as Arc<dyn UrlTableFactory>,
+    ));
+    let session_id = ctx.session_id();
+    let ctx: SessionContext = ctx
+        .into_state_builder()
+        .with_session_id(session_id)
+        .with_catalog_list(catalog_list)
+        .build()
+        .into();
+    factory.0.session_store().with_state(ctx.state_weak_ref());
+    ctx
+}
+
+/// The URL-table factory, for names that look like paths or URLs only.
+#[derive(Debug)]
+struct PathTables(datafusion::datasource::dynamic_file::DynamicListTableFactory);
+
+#[async_trait::async_trait]
+impl datafusion::catalog::UrlTableFactory for PathTables {
+    async fn try_new(
+        &self,
+        url: &str,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        if !looks_like_a_path(url) {
+            return Ok(None);
+        }
+        self.0.try_new(url).await
+    }
+}
+
+/// A separator, an extension or a scheme: what no bare table name has.
+fn looks_like_a_path(name: &str) -> bool {
+    name.contains(['/', '\\', '.', ':'])
 }
 
 /// A recall target is the statement's (`WITH RECALL`, split across its lossy
