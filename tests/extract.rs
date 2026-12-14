@@ -423,3 +423,23 @@ async fn a_null_list_item_is_dropped() {
     assert_eq!(items.len(), 1);
     assert_eq!(items.value(0), "offline sync");
 }
+
+/// `EXPLAIN` reads semantic casts like the query does, and every stage
+/// above a `MEANS` filter still prices itself from the filter's input.
+#[tokio::test]
+async fn explain_prices_every_stage_above_a_filter() {
+    let ctx = facts_context().await;
+    let batches = rows(
+        &ctx,
+        "EXPLAIN SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage,
+                transcript MEANS 'someone shipped' AS shipped
+         FROM meetings WHERE transcript MEANS 'a product meeting'",
+    )
+    .await;
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemExtractExec"), "{display}");
+    assert!(display.contains("SemClassifyExec"), "{display}");
+    assert!(!display.contains("calls unknown"), "{display}");
+}

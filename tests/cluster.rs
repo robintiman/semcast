@@ -534,3 +534,19 @@ async fn a_stale_embedder_size_is_probed_again() {
         "the size seen now replaces the stale one"
     );
 }
+
+/// `EXPLAIN` binds the label the way the query does.
+#[tokio::test]
+async fn explain_binds_the_label() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    let batches = semcast::sql(&ctx, &format!("EXPLAIN {BY_THEME}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemCluster"), "{display}");
+}
