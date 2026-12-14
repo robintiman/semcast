@@ -59,13 +59,17 @@ pub fn parse_semcast_statement(query: &str) -> crate::Result<SemcastStatement> {
     // The whole custom-DDL dispatch: two tokens of lookahead, no text
     // inspection. Requiring *unquoted* words keeps `"CREATE" "SEMANTIC"` —
     // quoted identifiers — out of the branch.
+    let or_replace = peek_nth_is_word(&df_parser.parser, 1, "OR")
+        && peek_nth_is_word(&df_parser.parser, 2, "REPLACE");
+    let semantic_at = if or_replace { 3 } else { 1 };
     if peek_nth_is_word(&df_parser.parser, 0, "CREATE")
-        && peek_nth_is_word(&df_parser.parser, 1, "SEMANTIC")
+        && peek_nth_is_word(&df_parser.parser, semantic_at, "SEMANTIC")
     {
         let parser = &mut df_parser.parser;
-        parser.next_token(); // CREATE
-        parser.next_token(); // SEMANTIC
-        return ddl::parse_semantic_ddl(parser).map(ddl);
+        for _ in 0..=semantic_at {
+            parser.next_token(); // CREATE [OR REPLACE] SEMANTIC
+        }
+        return ddl::parse_semantic_ddl(parser, or_replace).map(ddl);
     }
     if peek_nth_is_word(&df_parser.parser, 0, "DROP")
         && peek_nth_is_word(&df_parser.parser, 1, "SEMANTIC")
@@ -254,7 +258,7 @@ mod tests {
     fn a_comment_never_hides_create_semantic_type() {
         let ddl = ddl_of("/* hi */\nCREATE SEMANTIC TYPE Foo AS (claim TEXT 'the main claim')");
         match ddl {
-            SemanticDdl::CreateType(ty) => {
+            SemanticDdl::CreateType { ty, .. } => {
                 assert_eq!(ty.name, "Foo");
                 assert_eq!(ty.fields.len(), 1);
             }

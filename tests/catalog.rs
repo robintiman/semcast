@@ -446,6 +446,54 @@ async fn a_dropped_semantic_type_stays_dropped() {
     assert!(runtime(&second).type_registry().get("ticket").is_none());
 }
 
+/// `OR REPLACE` changes a type and saves the change; `IF NOT EXISTS` over
+/// a defined name keeps the old one, saved or not.
+#[tokio::test]
+async fn a_replaced_semantic_type_restores_as_replaced() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood ONEOF(angry, calm) 'how the customer feels')",
+    )
+    .await;
+    let err = semcast::sql(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await
+    .expect_err("a taken name is an error")
+    .to_string();
+    assert!(err.contains("CREATE OR REPLACE"), "{err}");
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (urgency INT 'days until it matters')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE IF NOT EXISTS ticket AS (ignored TEXT 'never defined')",
+    )
+    .await;
+    let fields = |ctx: &SessionContext| -> Vec<String> {
+        let ty = runtime(ctx).type_registry().get("ticket").unwrap();
+        ty.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    assert_eq!(fields(&first), ["urgency"]);
+    drop(first);
+
+    let second = disk.session(Arc::new(MockModel::default())).await;
+    assert_eq!(fields(&second), ["urgency"]);
+    run(
+        &second,
+        "CREATE SEMANTIC TYPE IF NOT EXISTS Fresh AS (x TEXT 'a new type')",
+    )
+    .await;
+    drop(second);
+    let third = disk.session(Arc::new(MockModel::default())).await;
+    assert!(runtime(&third).type_registry().get("fresh").is_some());
+}
+
 #[tokio::test]
 async fn a_relative_location_is_saved_absolute() {
     let disk = Disk::new();

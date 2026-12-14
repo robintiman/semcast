@@ -11,6 +11,18 @@ use datafusion::error::DataFusionError;
 
 use super::SemanticType;
 
+/// What `CREATE SEMANTIC TYPE` does when the name is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnExists {
+    /// Plain `CREATE`: an error.
+    #[default]
+    Fail,
+    /// `CREATE OR REPLACE`: the new definition wins.
+    Replace,
+    /// `IF NOT EXISTS`: the old definition stays.
+    Skip,
+}
+
 /// Registered semantic types, keyed by lowercased name. Names are matched
 /// case-insensitively (a `CAST(x AS MeetingFacts)` resolves `meetingfacts`).
 #[derive(Debug, Default)]
@@ -19,22 +31,33 @@ pub struct TypeRegistry {
 }
 
 impl TypeRegistry {
-    /// Register a type. Re-registering an existing name is an error — there is
-    /// no `CREATE OR REPLACE` yet, so a name is defined once per session.
+    /// Register a type. Re-registering an existing name is an error.
     pub fn register(&self, ty: SemanticType) -> crate::Result<()> {
+        self.define(ty, OnExists::Fail).map(|_| ())
+    }
+
+    /// Register a type, doing `on_exists` if the name is taken; whether
+    /// `ty` is now the definition.
+    pub fn define(&self, ty: SemanticType, on_exists: OnExists) -> crate::Result<bool> {
         let key = ty.name.to_lowercase();
         let mut types = self.types.lock().expect("type registry poisoned");
         if types.contains_key(&key) {
-            return Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
-                format!(
-                    "semantic type {} is already defined; CREATE OR REPLACE is not \
-                     implemented yet, so use a new name",
-                    ty.name
-                ),
-            )));
+            match on_exists {
+                OnExists::Fail => {
+                    return Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
+                        format!(
+                            "semantic type {} is already defined; use CREATE OR REPLACE \
+                             SEMANTIC TYPE to change it",
+                            ty.name
+                        ),
+                    )));
+                }
+                OnExists::Skip => return Ok(false),
+                OnExists::Replace => {}
+            }
         }
         types.insert(key, Arc::new(ty));
-        Ok(())
+        Ok(true)
     }
 
     /// Remove the type registered under `name` (case-insensitive); whether

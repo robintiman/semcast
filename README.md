@@ -691,7 +691,9 @@ semcast synthesizes the prompt and constrains decoding.
 Fields are extracted independently. `TOGETHER` groups (two or more fields) are generated in
 one shot, never pruned apart.
 
-Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+`CREATE OR REPLACE SEMANTIC TYPE` redefines a type; stored answers for unchanged fields
+stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. A view reads the
+current definition. Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 

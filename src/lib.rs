@@ -327,7 +327,7 @@ async fn execute_semantic_ddl(
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
             Ok(DataFrame::new(ctx.state(), no_rows))
         }
-        sql::ddl::SemanticDdl::CreateType(ty) => {
+        sql::ddl::SemanticDdl::CreateType { ty, on_exists } => {
             let runtime = index::runtime(ctx)?;
             let catalog = runtime.catalog().filter(|_| record);
             let _guard = match catalog {
@@ -335,8 +335,10 @@ async fn execute_semantic_ddl(
                 None => None,
             };
             let name = ty.name.to_lowercase();
-            runtime.type_registry().register(ty)?;
-            if let Some(catalog) = catalog {
+            // Save what the statement did: `IF NOT EXISTS` over a defined
+            // name changes nothing.
+            let defined = runtime.type_registry().define(ty, on_exists)?;
+            if let Some(catalog) = catalog.filter(|_| defined) {
                 let entry = catalog::Entry {
                     kind: catalog::EntryKind::SemanticType,
                     name: name.clone(),
