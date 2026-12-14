@@ -494,6 +494,87 @@ async fn a_replaced_semantic_type_restores_as_replaced() {
     assert!(runtime(&third).type_registry().get("fresh").is_some());
 }
 
+/// Views over a replaced type read the new definition now, as after a
+/// restart; a view the new definition breaks refuses the replace.
+#[tokio::test]
+async fn views_follow_a_replaced_semantic_type() {
+    let disk = Disk::new();
+    let model = || {
+        Arc::new(MockModel::answering_json_with(
+            |_| serde_json::json!({"mood": "angry", "urgency": 3, "feeling": "angry"}),
+        ))
+    };
+    let first = disk.session(model()).await;
+    run(&first, &disk.create_tickets()).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood ONEOF(angry, calm) 'how the customer feels')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW moods AS SELECT id, CAST(body AS Ticket).mood AS mood FROM tickets",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW angry AS SELECT id FROM moods WHERE mood = 'angry'",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW whole AS SELECT id, CAST(body AS Ticket) AS t FROM tickets",
+    )
+    .await;
+
+    // The field `moods` reads is gone: refused, and nothing changed.
+    let err = semcast::sql(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (urgency INT 'days until it matters')",
+    )
+    .await
+    .expect_err("a view reads the removed field")
+    .to_string();
+    assert!(err.contains("moods"), "{err}");
+    let ty = runtime(&first).type_registry().get("ticket").unwrap();
+    assert_eq!(ty.fields[0].name, "mood");
+    assert!(
+        run(&first, "SELECT * FROM angry ORDER BY id")
+            .await
+            .contains("| 3  |")
+    );
+
+    // A respelled name would re-ask every stored answer.
+    let err = semcast::sql(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await
+    .expect_err("respelled")
+    .to_string();
+    assert!(err.contains("spelled Ticket"), "{err}");
+
+    // A field that changes type: both views follow, the outer one too.
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels', \
+         urgency INT 'days until it matters')",
+    )
+    .await;
+    let out = run(&first, "SELECT * FROM angry ORDER BY id").await;
+    assert!(out.contains("| 3  |"), "{out}");
+    let out = run(&first, "SELECT t['urgency'] AS u FROM whole ORDER BY id").await;
+    assert!(out.contains("| 3 |"), "the struct has the new field: {out}");
+    drop(first);
+
+    // After a restart the type replays before the views that read it.
+    let second = disk.session(model()).await;
+    let out = run(&second, "SELECT * FROM angry ORDER BY id").await;
+    assert!(out.contains("| 3  |"), "{out}");
+    let ty = runtime(&second).type_registry().get("ticket").unwrap();
+    assert_eq!(ty.fields.len(), 2);
+}
+
 #[tokio::test]
 async fn a_relative_location_is_saved_absolute() {
     let disk = Disk::new();

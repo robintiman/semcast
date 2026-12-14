@@ -335,20 +335,58 @@ async fn execute_semantic_ddl(
                 None => None,
             };
             let name = ty.name.to_lowercase();
+            let registry = runtime.type_registry();
+            let previous = registry.get(&name);
+            // Stored answers are keyed by the name as spelled: a respelled
+            // replace would ask every row again.
+            if on_exists == types::registry::OnExists::Replace
+                && let Some(previous) = &previous
+                && previous.name != ty.name
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "semantic type {} is spelled {}; replace it under that spelling, \
+                     which its stored answers are keyed by",
+                    ty.name, previous.name
+                ))
+                .into());
+            }
             // Save what the statement did: `IF NOT EXISTS` over a defined
             // name changes nothing.
-            let defined = runtime.type_registry().define(ty, on_exists)?;
+            let defined = registry.define(ty, on_exists)?;
+            let mut replanned = types::views::ReplannedViews::default();
+            if defined && let Some(previous) = previous {
+                match types::views::replan_views_using(ctx, &name).await {
+                    Ok(views) => replanned = views,
+                    Err(error) => {
+                        registry.define((*previous).clone(), types::registry::OnExists::Replace)?;
+                        return Err(error);
+                    }
+                }
+            }
             if let Some(catalog) = catalog.filter(|_| defined) {
                 let entry = catalog::Entry {
                     kind: catalog::EntryKind::SemanticType,
                     name: name.clone(),
                     definition: text.to_owned(),
                 };
+                let mut changes = vec![catalog::Change::Put(entry)];
+                // Saving the type moves it to the end of the replay order:
+                // the saved views that read it move after it, in order.
+                let names: Vec<String> = replanned.names().collect();
+                let saved = catalog.entries()?;
+                for view in &names {
+                    if let Some(entry) = saved
+                        .iter()
+                        .find(|e| e.kind == catalog::EntryKind::Relation && &e.name == view)
+                    {
+                        changes.push(catalog::Change::Put(entry.clone()));
+                    }
+                }
                 let failure = format!(
                     "semantic type {name} is defined for this session but will be \
                      gone after a restart"
                 );
-                catalog::save(catalog, vec![catalog::Change::Put(entry)], &failure).await?;
+                catalog::save(catalog, changes, &failure).await?;
             }
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
             Ok(DataFrame::new(ctx.state(), no_rows))

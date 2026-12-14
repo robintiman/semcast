@@ -692,8 +692,8 @@ Fields are extracted independently. `TOGETHER` groups (two or more fields) are g
 one shot, never pruned apart.
 
 `CREATE OR REPLACE SEMANTIC TYPE` redefines a type; stored answers for unchanged fields
-stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. A view reads the
-current definition. Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. Views reading the type are
+re-planned against the new definition; one it breaks refuses the replace. Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 
