@@ -861,7 +861,7 @@ mod tests {
             "launch_stage",
             "we ship in Q3",
             &model,
-            crate::types::EXTRACT_PROMPT_VERSION,
+            "extract-v1",
         );
         let before = CacheKey {
             type_version: format!("{}@{:x}", "meeting_facts", 0x1234_abcd_u128),

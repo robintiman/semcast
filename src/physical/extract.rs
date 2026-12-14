@@ -483,9 +483,22 @@ fn strip_code_fence(text: &str) -> &str {
 
 /// Validate a raw JSON value against a field type, returning the *normalized*
 /// value (enum casing folded, bounds checked) or `None` if it doesn't fit.
+///
+/// `null` fits every type: the model's answer that the document lacks the
+/// fact, stored like any answer so it isn't asked again. So does a text
+/// `"null"`, which a model that can't write `null` writes instead.
 fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
+    if value.is_null() {
+        return Some(Value::Null);
+    }
     match ty {
-        FieldType::Text => value.as_str().map(|s| Value::from(s.to_owned())),
+        FieldType::Text => value.as_str().map(|s| {
+            if s.trim().eq_ignore_ascii_case("null") {
+                Value::Null
+            } else {
+                Value::from(s.to_owned())
+            }
+        }),
         FieldType::Int => value.as_i64().map(Value::from),
         FieldType::Real => value.as_f64().map(Value::from),
         FieldType::RealBounded { min, max } => {
@@ -505,6 +518,8 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
             let normalized: Vec<Value> = array
                 .iter()
                 .filter_map(|v| validate_field(inner, v))
+                // A list holds what was found: a null item is nothing.
+                .filter(|v| !v.is_null())
                 .collect();
             Some(Value::Array(normalized))
         }
@@ -514,6 +529,15 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
 
 /// Convert an already-normalized JSON value into the field's Arrow scalar.
 fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
+    // A null of the column's own type: an untyped one can't share an array
+    // with a list.
+    if value.is_null() {
+        return ty
+            .arrow_type()
+            .ok()
+            .and_then(|arrow| ScalarValue::try_from(&arrow).ok())
+            .unwrap_or(ScalarValue::Null);
+    }
     match ty {
         FieldType::Text | FieldType::OneOf(_) | FieldType::Level(_) => {
             ScalarValue::Utf8(value.as_str().map(str::to_owned))
