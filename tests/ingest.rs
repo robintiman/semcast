@@ -210,3 +210,42 @@ async fn semantic_index_builds_on_an_external_table() {
     .await;
     assert_eq!(first_column(&batches), vec![1]);
 }
+
+/// A bare name is a table name, never a file: a directory of that name in
+/// the working folder, holding a file DataFusion can read (as `target/` holds
+/// `.rustc_info.json`), is no table, so `CREATE TABLE` under its name works
+/// and reads back what it made.
+#[tokio::test]
+async fn a_bare_name_is_never_a_directory() {
+    let name = format!("semcast_bare_name_{}", std::process::id());
+    let dir = PathBuf::from(&name);
+    std::fs::create_dir(&dir).unwrap();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _remove = Remove(dir.clone());
+    let csv = write_meetings_csv(&dir);
+    let ctx = test_context();
+    run(
+        &ctx,
+        &format!("CREATE TABLE {name} AS SELECT CAST(7 AS BIGINT) AS n"),
+    )
+    .await;
+    assert_eq!(
+        first_column(&run(&ctx, &format!("SELECT n FROM {name}")).await),
+        vec![7]
+    );
+    // A path still reads as one.
+    let ids = run(
+        &ctx,
+        &format!(
+            "SELECT meeting_id FROM '{}' ORDER BY meeting_id",
+            csv.display()
+        ),
+    )
+    .await;
+    assert!(!first_column(&ids).is_empty());
+}
