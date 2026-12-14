@@ -135,6 +135,7 @@ impl Scorer<'_> {
                         max_tokens: 8,
                         schema: None,
                         logprobs: true,
+                        decision: crate::physical::verify::means_decision(&prompt),
                     });
                     pending.push((hash, key));
                 }

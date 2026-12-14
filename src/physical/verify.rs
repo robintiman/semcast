@@ -76,6 +76,15 @@ pub fn synthesize_means_prompt_chunked(condition: &str) -> String {
     )
 }
 
+/// The closed form of a synthesized `MEANS` prompt, for a decision model:
+/// every yes/no `MEANS` request carries it. `None` for any other prompt.
+pub fn means_decision(system: &str) -> Option<crate::model::Decision> {
+    let (condition, chunked) = parse_means_prompt(system)?;
+    Some(crate::model::Decision::YesNo {
+        question: crate::model::means_question(condition, chunked),
+    })
+}
+
 /// The condition a synthesized `MEANS` prompt asks, and whether it is the
 /// chunked variant: the inverse of [`synthesize_means_prompt`] and
 /// [`synthesize_means_prompt_chunked`]. `None` for any other prompt. A
@@ -505,6 +514,7 @@ impl Verifier {
                 max_tokens: VERIFY_MAX_TOKENS,
                 schema: None,
                 logprobs: true,
+                decision: means_decision(prompt),
             });
             pending.push((row, input, chunked));
         }

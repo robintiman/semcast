@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::{Completion, CompletionRequest, Embedding, ModelId, ModelProvider};
+use super::{Completion, CompletionRequest, Decision, Embedding, ModelId, ModelProvider};
 use crate::Result;
 
 type JsonResponder = Box<dyn Fn(&CompletionRequest) -> Value + Send + Sync>;
@@ -48,6 +48,9 @@ pub struct MockModel {
     query_embeds: AtomicUsize,
     /// See [`MockModel::without_embeddings`].
     chat_only: bool,
+    /// See [`MockModel::deciding`].
+    decides_only: bool,
+    decisions: Mutex<Vec<Option<Decision>>>,
 }
 
 type YesProbability = Arc<dyn Fn(&str) -> f32 + Send + Sync>;
@@ -112,6 +115,56 @@ impl MockModel {
     {
         self.truthy = needles.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// A decision model's answer: the needles' verdict in the request's
+    /// own contract, as [`crate::model::SystemOneProvider`] gives it.
+    fn decide(&self, req: &CompletionRequest, matched: bool) -> Result<Completion> {
+        let Some(decision) = &req.decision else {
+            return Err(crate::SemcastError::Model(
+                "mock decision model asked an open question".to_owned(),
+            ));
+        };
+        let p = match &self.yes_probability {
+            Some(probability) => probability(&req.input),
+            None if matched => 0.9,
+            None => 0.1,
+        };
+        let (text, yes_probability) = match decision {
+            Decision::YesNo { .. } => (if p >= 0.5 { "yes" } else { "no" }.to_owned(), Some(p)),
+            Decision::Scale { .. } => (serde_json::json!({ "score": p }).to_string(), None),
+            Decision::YesNoFields(fields) => (
+                Value::Object(
+                    fields
+                        .iter()
+                        .map(|(name, _)| (name.clone(), Value::Bool(p >= 0.5)))
+                        .collect(),
+                )
+                .to_string(),
+                None,
+            ),
+        };
+        Ok(Completion {
+            text,
+            input_tokens: req.input.len() / 4,
+            output_tokens: 0,
+            yes_probability,
+            merged: false,
+        })
+    }
+
+    /// A mock decision model: it answers only requests carrying a
+    /// [`Decision`] (from the needles, as the yes/no path does) and fails
+    /// the rest, as [`crate::model::SystemOneProvider`] does. Embeds nothing.
+    pub fn deciding(mut self) -> Self {
+        self.decides_only = true;
+        self.chat_only = true;
+        self
+    }
+
+    /// The decision every completion request carried, in order.
+    pub fn completion_decisions(&self) -> Vec<Option<Decision>> {
+        self.decisions.lock().expect("decisions poisoned").clone()
     }
 
     /// Completion requests served so far — lets tests assert what the cache
@@ -254,9 +307,11 @@ impl ModelProvider for MockModel {
         {
             let mut inputs = self.inputs.lock().expect("inputs poisoned");
             let mut schemas = self.schemas.lock().expect("schemas poisoned");
+            let mut decisions = self.decisions.lock().expect("decisions poisoned");
             for req in &requests {
                 inputs.push(req.input.clone());
                 schemas.push(req.schema.clone());
+                decisions.push(req.decision.clone());
             }
         }
         requests
@@ -268,6 +323,9 @@ impl ModelProvider for MockModel {
                     ));
                 }
                 let matched = || self.truthy.iter().any(|n| req.input.contains(n.as_str()));
+                if self.decides_only {
+                    return self.decide(&req, matched());
+                }
                 let text = match (&self.json, &req.schema) {
                     (Some(responder), Some(_)) => responder(&req).to_string(),
                     (_, None) if self.text.is_some() => {
@@ -390,6 +448,7 @@ mod tests {
             max_tokens: 64,
             schema,
             logprobs: false,
+            decision: None,
         }
     }
 

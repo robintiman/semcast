@@ -103,6 +103,10 @@ Flags of `semcast serve`:
 | `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on. Changes the verdict cache key |
 | `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
 | `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
+| `--decision-model` | off | model for closed questions; see [Decision models](#decision-models) |
+| `--decision-provider` | `systemone` | serves `--decision-model`: `systemone` (a decision model behind `/v1/systemone`), or a chat model via `ollama`, `openai` or `anthropic` |
+| `--decision-url` | `--ollama-url` | root URL of the `/v1/systemone` server (Ollama, llama.cpp's `llama-server`) |
+| `--decision-max-bytes` | `49152` | longest text a decision model reads per request; longer texts are read in overlapping windows, and any window that shows the condition decides |
 | `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
 | `--voyage-model` | `voyage-4-large` | Voyage embedding model; documents and queries are embedded with their `input_type`. Indexes saved by v0.5 or earlier are rebuilt once on restore |
@@ -121,6 +125,23 @@ Flags of `semcast serve`:
 | `--replay-store`, `--replay-log` | off | with `--provider replay`: the recorded store (pass a copy; `--model` is its model id, e.g. `ollama/gemma4:e4b`), and a JSON line per request |
 | `--allow-http-locations` | off | allow `http(s)://` locations; see [Ingest](#examples) |
 | `--instance-metadata-credentials` | off | read cloud credentials from the VM's metadata service |
+
+### Decision models
+
+Closed questions (`MEANS` filters and labels, `CONFIDENCE()`, calibration
+labels, join pairs, `RELEVANCE TO` scores) can go to a second model, the
+decider; the session model keeps `CAST`, `MEANING OF` names and `sem_agg`.
+The decider may be any chat model, or a decision model (Span-02, d3, openjev)
+served at `/v1/systemone`, which picks among fixed answers instead of
+generating them and asks a row's `CASE` conditions in one call:
+
+```sh
+ollama pull d3
+semcast serve --decision-model d3
+```
+
+Answers are stored under the model that gave them, so changing the decider
+asks again. `EXPLAIN` shows it as `model=`.
 
 ### Persistence
 
@@ -934,6 +955,8 @@ show its old rows, so select them too (`-s m+`).
 - [x] Fail loudly — `--max-error-ratio`, `WITH MAX_ERROR_RATIO`
 - [x] Providers — OpenAI-compatible APIs, `--fallback-model`
 - [x] Stored answers as a table — `semcast_verdicts`, `INVALIDATE VERDICTS`
+- [x] Decision models — `--decision-model`: closed questions to a second
+      model, a `/v1/systemone` decision model or any chat model
 - [ ] Run artifacts — a query returns rows; the evidence lands beside it. Per-run
       table of calls, cost and funnel counts, plus a per-row table of verdict,
       margin and the chunk that decided it, joinable back to the result

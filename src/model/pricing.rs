@@ -15,15 +15,18 @@ use super::ModelId;
 pub const PRICES_AS_OF: &str = "2026-11";
 
 /// USD per million input and output tokens for `model`, if known. A local
-/// Ollama model costs nothing, as does an OpenAI-compatible server on a
-/// loopback host; a fallback chain is priced by its primary, which answers
+/// Ollama model costs nothing, as does an OpenAI-compatible or
+/// `/v1/systemone` server on a loopback host; a fallback chain is priced by its primary, which answers
 /// everything it can.
 pub fn price_per_mtok(model: &ModelId) -> Option<(f64, f64)> {
     let primary = model.0.split('+').next().unwrap_or_default();
     if primary.starts_with("ollama/") {
         return Some((0.0, 0.0));
     }
-    if let Some(rest) = primary.strip_prefix("openai/") {
+    if let Some(rest) = primary
+        .strip_prefix("openai/")
+        .or_else(|| primary.strip_prefix("systemone/"))
+    {
         let host = rest.split('/').next().unwrap_or_default();
         return is_loopback(host).then_some((0.0, 0.0));
     }
@@ -82,6 +85,7 @@ mod tests {
     fn openai_compatible_is_free_on_loopback_only() {
         for local in [
             "openai/localhost:8080/qwen3",
+            "systemone/localhost:11434/d3@decide-v1",
             "openai/127.0.0.1:8000/Qwen/Qwen3-8B",
             "openai/[::1]:8080/m",
         ] {

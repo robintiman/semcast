@@ -265,6 +265,8 @@ impl ExecutionPlan for SemRankExec {
             query: self.query.clone(),
             prompt: synthesize_relevance_prompt(&self.query),
             full_prompt: synthesize_relevance_prompt_full(&self.query),
+            decision: crate::model::relevance_question(&self.query, true),
+            full_decision: crate::model::relevance_question(&self.query, false),
             candidates: self.candidates,
             params: self.search_params(),
             index: self.index.clone(),
@@ -337,6 +339,9 @@ struct Ranker {
     prompt: String,
     /// Over a document's full text.
     full_prompt: String,
+    /// The two prompts in closed form, for a decision model.
+    decision: crate::model::Decision,
+    full_decision: crate::model::Decision,
     candidates: usize,
     params: SearchParams,
     index: Option<Arc<dyn SemanticIndex>>,
@@ -514,6 +519,11 @@ impl Ranker {
                 max_tokens: 32,
                 schema: Some(score_schema()),
                 logprobs: false,
+                decision: Some(if chunked {
+                    self.decision.clone()
+                } else {
+                    self.full_decision.clone()
+                }),
             });
             pending.push((hash, input, chunked));
         }

@@ -537,7 +537,7 @@ impl MeansRewriteRule {
     fn condition_stats(&self, condition: &str, text: &Expr) -> Option<crate::cache::AskStats> {
         let key = crate::physical::verify::stats_key(
             condition,
-            &self.runtime.model.id(),
+            &self.runtime.decider().id(),
             &text.to_string(),
         );
         self.runtime.cache().stats(key).filter(|s| s.asked > 0)

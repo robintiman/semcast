@@ -38,6 +38,8 @@ use crate::physical::{
 #[derive(Debug)]
 pub struct SemcastQueryPlanner {
     model: Arc<dyn ModelProvider>,
+    /// Answers closed questions; see [`Self::with_decider`].
+    decider: Option<Arc<dyn ModelProvider>>,
     cache: Arc<dyn SemanticCache>,
     scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
     max_error_ratio: f64,
@@ -47,6 +49,7 @@ impl SemcastQueryPlanner {
     pub fn new(model: Arc<dyn ModelProvider>, cache: Arc<dyn SemanticCache>) -> Self {
         Self {
             model,
+            decider: None,
             cache,
             scorer: None,
             max_error_ratio: DEFAULT_MAX_ERROR_RATIO,
@@ -57,6 +60,13 @@ impl SemcastQueryPlanner {
     /// statement's own `WITH MAX_ERROR_RATIO` overrides it.
     pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
         self.max_error_ratio = ratio;
+        self
+    }
+
+    /// The model closed questions go to (`MEANS`, `CONFIDENCE`, join
+    /// pairs, relevance scores); `None` leaves them with the session model.
+    pub fn with_decider(mut self, decider: Option<Arc<dyn ModelProvider>>) -> Self {
+        self.decider = decider;
         self
     }
 
@@ -78,6 +88,7 @@ impl QueryPlanner for SemcastQueryPlanner {
         let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(
             SemcastExtensionPlanner {
                 model: Arc::clone(&self.model),
+                decider: Arc::clone(self.decider.as_ref().unwrap_or(&self.model)),
                 cache: Arc::clone(&self.cache),
                 scorer: self.scorer.clone(),
                 max_error_ratio: session_state
@@ -102,7 +113,11 @@ impl QueryPlanner for SemcastQueryPlanner {
 /// every `SemFilter` becomes a verify-only [`VerifyExec`] — correct first,
 /// cheap later; funnel stages slot in with roadmap step 2.
 struct SemcastExtensionPlanner {
+    /// Open questions: extraction, group names, `sem_agg`.
     model: Arc<dyn ModelProvider>,
+    /// Closed questions: verdicts and scores. The session model unless the
+    /// session has a decider.
+    decider: Arc<dyn ModelProvider>,
     cache: Arc<dyn SemanticCache>,
     scorer: Option<(Arc<dyn ModelProvider>, Arc<ScorerHealth>)>,
     /// This statement's max error ratio, for every operator that asks.
@@ -137,7 +152,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             }
         };
         if let Some(filter) = node.as_any().downcast_ref::<SemFilterNode>() {
-            let model = charge(&self.model)?;
+            let model = charge(&self.decider)?;
             let text = planner.create_physical_expr(
                 &filter.text,
                 logical_inputs[0].schema(),
@@ -151,7 +166,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             // the stages that see an unbiased view of it.
             let stats_key = crate::physical::verify::stats_key(
                 &filter.condition,
-                &self.model.id(),
+                &self.decider.id(),
                 &filter.text.to_string(),
             );
             // What the store has seen of this filter, for the estimate below.
@@ -182,7 +197,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                             stats_key,
                             index && scorer && filter.recall.is_some(),
                         )),
-                        model: self.model.id(),
+                        model: self.decider.id(),
                     },
                 );
                 match &budget {
@@ -194,7 +209,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 Arc::clone(&physical_inputs[0]),
                 Arc::clone(&text),
                 filter.condition.clone(),
-                self.model.id(),
+                self.decider.id(),
                 Arc::clone(&self.cache),
                 Arc::clone(&store),
             ));
@@ -236,7 +251,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                 if let Some((scorer, health)) = self
                     .scorer
                     .as_ref()
-                    .filter(|(scorer, _)| scorer.id() != self.model.id())
+                    .filter(|(scorer, _)| scorer.id() != self.decider.id())
                     .filter(|_| has_calibration)
                 {
                     scan = scan.with_scorer(charge(scorer)?, Arc::clone(health));
@@ -288,7 +303,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             let scorer = self
                 .scorer
                 .as_ref()
-                .filter(|(scorer, _)| scorer.id() != self.model.id());
+                .filter(|(scorer, _)| scorer.id() != self.decider.id());
             if let (Some((scorer, health)), Some(target_recall)) = (scorer, filter.recall) {
                 input = Arc::new(
                     ScoreScanExec::new(
@@ -389,7 +404,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     join.at_most,
                     runtime.max_join_pairs(),
                     vectors,
-                    charge(&self.model)?,
+                    charge(&self.decider)?,
                     Arc::clone(&self.cache),
                 )
                 .with_max_error_ratio(self.max_error_ratio),
@@ -456,7 +471,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
             )));
         }
         if let Some(classify) = node.as_any().downcast_ref::<SemClassifyNode>() {
-            let model = charge(&self.model)?;
+            let model = charge(&self.decider)?;
             let schema = logical_inputs[0].schema();
             let text = planner.create_physical_expr(&classify.text, schema, session_state)?;
             let guard = classify
@@ -484,14 +499,14 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     classify
                         .conditions
                         .iter()
-                        .map(|c| crate::physical::verify::stats_key(c, &self.model.id(), &text))
+                        .map(|c| crate::physical::verify::stats_key(c, &self.decider.id(), &text))
                         .collect(),
                 );
             }
             return Ok(Some(Arc::new(exec)));
         }
         if let Some(rank) = node.as_any().downcast_ref::<SemRankNode>() {
-            let model = charge(&self.model)?;
+            let model = charge(&self.decider)?;
             let text = planner.create_physical_expr(
                 &rank.text,
                 logical_inputs[0].schema(),

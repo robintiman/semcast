@@ -67,9 +67,9 @@ SQL text
 
 Wiring lives in `SemcastContextBuilder::build` (`src/lib.rs`): registers the
 optimizer rules, the marker UDFs, and `SemcastQueryPlanner`, and wraps the
-session model (and any separate embedder) in a `model::Scheduler` — one cap on
-requests in flight for the session model, fallbacks included, and one for a
-separate embedder, with identical in-flight requests merged. `enable_url_table()`
+session model (and any separate embedder or decider) in a `model::Scheduler` — one cap on
+requests in flight for the session model, fallbacks included, and one each for a
+separate embedder and decider, with identical in-flight requests merged. `enable_url_table()`
 must stay the last call — it consumes and rebuilds the context. Remote
 locations (`s3://`, `gs://`, Azure, `http(s)://`) resolve through
 `storage::EnvObjectStores`, installed on the runtime env there: one store per
@@ -94,6 +94,19 @@ Consequence: **`ctx.sql()` cannot parse semcast syntax** — always go through
 `semcast::sql(&ctx, query)`. Plain SQL still works either way. Any new
 statement-level clause belongs in that function, alphabetically after parsing but
 before `statement_to_plan`.
+
+### The decider
+
+Closed questions (`MEANS` verify and labels, `CONFIDENCE`, calibration labels,
+join pairs, relevance scores) go to `SemcastRuntime::decider()`: the decider
+if the session has one (`with_decider`, `--decision-model`), else the session
+model. The physical planner hands those operators `decider`, and the rest
+(`CAST`, `MEANING OF` names, `sem_agg`) `model`; any code keying a `MEANS`
+answer outside the planner must use `decider().id()`. Every request for a
+closed question carries `CompletionRequest::decision`, the question in closed
+form: a chat model ignores it, a decision model (`model/systemone.rs`)
+answers only it, in the text the request's contract expects. Its question
+wording is versioned in the provider's id (`DECISION_PROMPT_VERSION`).
 
 ### Session state
 

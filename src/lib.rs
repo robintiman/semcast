@@ -679,6 +679,7 @@ pub struct SemcastContextBuilder {
     fallbacks: Vec<Arc<dyn ModelProvider>>,
     embedder: Option<Arc<dyn ModelProvider>>,
     scorer: Option<Arc<dyn ModelProvider>>,
+    decider: Option<Arc<dyn ModelProvider>>,
     cache: Arc<dyn SemanticCache>,
     chunk_store: Option<Arc<dyn crate::index::stored::ChunkStore>>,
     information_schema: bool,
@@ -699,6 +700,7 @@ impl SemcastContextBuilder {
             fallbacks: Vec::new(),
             embedder: None,
             scorer: None,
+            decider: None,
             cache: Arc::new(InMemoryCache::default()),
             chunk_store: None,
             information_schema: false,
@@ -744,6 +746,19 @@ impl SemcastContextBuilder {
     /// own cap on requests in flight.
     pub fn with_scorer(mut self, scorer: Arc<dyn ModelProvider>) -> Self {
         self.scorer = Some(scorer);
+        self
+    }
+
+    /// The model closed questions go to: `MEANS` verdicts (filters,
+    /// labels, `CONFIDENCE`, calibration labels), semantic join pairs and
+    /// `RELEVANCE TO` scores. A decision model
+    /// ([`crate::model::SystemOneProvider`]) or any chat model; the session
+    /// model keeps the open questions (`CAST`, `MEANING OF` names,
+    /// `sem_agg`). Stored answers are keyed by the model that gave them, so
+    /// a decider change asks afresh. It gets its own cap on requests in
+    /// flight, and no fallbacks.
+    pub fn with_decider(mut self, decider: Arc<dyn ModelProvider>) -> Self {
+        self.decider = Some(decider);
         self
     }
 
@@ -870,16 +885,21 @@ impl SemcastContextBuilder {
                 self.max_in_flight,
             )));
         }
+        let decider: Option<Arc<dyn ModelProvider>> = self.decider.map(|decider| {
+            Arc::new(crate::model::Scheduler::new(decider, self.max_in_flight)) as _
+        });
+        if let Some(decider) = &decider {
+            runtime = runtime.with_decider(Arc::clone(decider));
+        }
         let scorer: Option<Arc<dyn ModelProvider>> = self
             .scorer
             .map(|scorer| Arc::new(crate::model::Scheduler::new(scorer, self.max_in_flight)) as _);
-        // The physical planner uses a scorer only when it is not the session
-        // model, which would save nothing; the budget rule must agree.
-        runtime = runtime.with_scorer(
-            scorer
-                .as_ref()
-                .is_some_and(|scorer| scorer.id() != model.id()),
-        );
+        // The physical planner uses a scorer only when it is not the model
+        // that verifies, which would save nothing; the budget rule must agree.
+        let distinct_scorer = scorer
+            .as_ref()
+            .is_some_and(|scorer| scorer.id() != runtime.decider().id());
+        runtime = runtime.with_scorer(distinct_scorer);
         if let Some(store) = self.chunk_store {
             runtime = runtime.with_chunk_store(store);
         }
@@ -933,6 +953,7 @@ impl SemcastContextBuilder {
             )))
             .with_query_planner(Arc::new(
                 SemcastQueryPlanner::new(model, self.cache)
+                    .with_decider(decider)
                     .with_scorer(scorer)
                     .with_max_error_ratio(self.max_error_ratio),
             ))

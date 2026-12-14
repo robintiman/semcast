@@ -242,12 +242,20 @@ fn request_key(request: &CompletionRequest) -> u128 {
         .as_ref()
         .map(|schema| schema.to_string())
         .unwrap_or_default();
+    // In-process only (merging in-flight requests): `Debug` is stable
+    // enough within one binary.
+    let decision = request
+        .decision
+        .as_ref()
+        .map(|decision| format!("{decision:?}"))
+        .unwrap_or_default();
     stable_digest(&[
         request.system.as_bytes(),
         request.input.as_bytes(),
         &request.max_tokens.to_le_bytes(),
         schema.as_bytes(),
         &[u8::from(request.logprobs)],
+        decision.as_bytes(),
     ])
 }
 
@@ -316,6 +324,7 @@ mod tests {
             max_tokens: 4,
             schema: None,
             logprobs: false,
+            decision: None,
         }
     }
 
