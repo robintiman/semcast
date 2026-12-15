@@ -107,6 +107,114 @@ pub fn count_frame(ctx: &SessionContext, count: u64, verb: &'static str) -> Resu
     Ok(DataFrame::new(state, plan))
 }
 
+/// What each `$n` of `dml` takes, for Describe: a probe query is planned
+/// with the statement's tables, conditions and assignments (as
+/// `<column> = <value>`, so a value is typed by its column).
+pub async fn parameter_types(
+    ctx: &SessionContext,
+    dml: &CompatDml,
+) -> Result<std::collections::HashMap<String, Option<DataType>>> {
+    let column = |table: &TableFactor, name: &ObjectName| -> String {
+        let column = name.0.last().map(|p| p.to_string()).unwrap_or_default();
+        match table {
+            TableFactor::Table {
+                alias: Some(alias), ..
+            } => format!("{}.{column}", alias.name),
+            TableFactor::Table { name, .. } => format!("{name}.{column}"),
+            _ => column,
+        }
+    };
+    let assigned = |table: &TableFactor, assignments: &[Assignment]| -> Vec<String> {
+        assignments
+            .iter()
+            .filter_map(|a| match &a.target {
+                AssignmentTarget::ColumnName(name) => {
+                    Some(format!("{} = {}", column(table, name), a.value))
+                }
+                AssignmentTarget::Tuple(_) => None,
+            })
+            .collect()
+    };
+    let (mut selected, from, mut conditions) = match dml {
+        CompatDml::UpdateFrom(update) => {
+            let tables = match &update.from {
+                Some(UpdateTableFromKind::BeforeSet(t) | UpdateTableFromKind::AfterSet(t)) => {
+                    t.clone()
+                }
+                None => Vec::new(),
+            };
+            let from = std::iter::once(update.table.to_string())
+                .chain(tables.iter().map(ToString::to_string))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                assigned(&update.table.relation, &update.assignments),
+                from,
+                update.selection.iter().map(ToString::to_string).collect(),
+            )
+        }
+        CompatDml::DeleteUsing(delete) => {
+            let tables = match &delete.from {
+                ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => t,
+            };
+            let from = tables
+                .iter()
+                .chain(delete.using.iter().flatten())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                Vec::new(),
+                from,
+                delete.selection.iter().map(ToString::to_string).collect(),
+            )
+        }
+        CompatDml::Merge(merge) => {
+            let mut selected = Vec::new();
+            let mut conditions = Vec::new();
+            for clause in &merge.clauses {
+                conditions.extend(clause.predicate.iter().map(ToString::to_string));
+                match &clause.action {
+                    MergeAction::Update(update) => {
+                        selected.extend(assigned(&merge.table, &update.assignments));
+                    }
+                    MergeAction::Insert(insert) => {
+                        if let MergeInsertKind::Values(values) = &insert.kind {
+                            for row in &values.rows {
+                                for (name, value) in insert.columns.iter().zip(row.iter()) {
+                                    selected
+                                        .push(format!("{} = {value}", column(&merge.table, name)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let from = format!("{} JOIN {} ON {}", merge.table, merge.source, merge.on);
+            (selected, from, conditions)
+        }
+    };
+    if selected.is_empty() {
+        selected.push("1".to_owned());
+    }
+    conditions.retain(|c| !c.is_empty());
+    // Named apart: two assignments may read the same.
+    let selected: Vec<String> = selected
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| format!("{expr} AS \"__semcast_probe_{i}\""))
+        .collect();
+    let mut probe = format!("SELECT {} FROM {from}", selected.join(", "));
+    if !conditions.is_empty() {
+        probe.push_str(&format!(" WHERE ({})", conditions.join(") AND (")));
+    }
+    let crate::Planned::Plan(plan, _) = Box::pin(crate::plan(ctx, &probe)).await? else {
+        return Ok(Default::default());
+    };
+    Ok(plan.get_parameter_types()?)
+}
+
 // ---------------------------------------------------------------- subqueries
 
 /// Write every uncorrelated subquery in a `DELETE`/`UPDATE` predicate into
@@ -259,6 +367,7 @@ fn failed_rows(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
             "groups_failed",
             "labels_failed",
             "docs_unembedded",
+            "rows_unscored",
         ]
         .iter()
         .filter_map(|name| metrics.sum_by_name(name))
@@ -318,6 +427,15 @@ pub async fn settle_constant_conditions(
             kept.push(condition.clone());
             continue;
         }
+        // `random() < 0.5` names no column but is asked per row: DataFusion
+        // would drop it, and settling it once would touch all rows or none.
+        if condition.is_volatile() {
+            return Err(plan_error(
+                "a DELETE or UPDATE condition that names no column must not be volatile \
+                 (random() and the like): it would be decided once for every row",
+            ));
+        }
+
         settled = true;
         let batches = DataFrame::new(
             ctx.state(),
@@ -337,7 +455,7 @@ pub async fn settle_constant_conditions(
         }
     }
     if !settled {
-        return Ok(Some(plan));
+        return touches_something(ctx, plan);
     }
     let rewritten = plan.transform_down(|node| match node {
         LogicalPlan::Filter(found) if found == filter => Ok(Transformed::new(
@@ -350,7 +468,26 @@ pub async fn settle_constant_conditions(
         )),
         other => Ok(Transformed::no(other)),
     })?;
-    Ok(Some(rewritten.data))
+    touches_something(ctx, rewritten.data)
+}
+
+/// `plan`, unless its condition can never hold. A subquery that answered
+/// only NULL leaves `id IN (NULL)`, which DataFusion folds to NULL and then
+/// drops with its filter, so the table would get no condition at all and
+/// the statement would touch every row: such a statement touches nothing.
+fn touches_something(ctx: &SessionContext, plan: LogicalPlan) -> Result<Option<LogicalPlan>> {
+    let optimized = ctx.state().optimize(&plan)?;
+    let mut never = false;
+    optimized.apply(|node| {
+        if let LogicalPlan::EmptyRelation(empty) = node
+            && !empty.produce_one_row
+        {
+            never = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok((!never).then_some(plan))
 }
 
 // ------------------------------------------------------------- the target
@@ -362,6 +499,9 @@ struct Target {
     reference: TableReference,
     /// The alias, or else the last part of the name.
     alias: Ident,
+    /// The table's full name, `catalog.schema.table`, whichever way it was
+    /// written: what its turn is keyed by.
+    resolved: String,
     /// Whether the statement gave an alias: then only it names the table,
     /// as in Postgres, and the bare name may be another table's.
     aliased: bool,
@@ -394,7 +534,16 @@ impl Target {
                 .cloned()
                 .ok_or_else(|| plan_error(format!("{name} is not a table name")))?,
         };
+        let resolved = {
+            let state = ctx.state();
+            let defaults = &state.config_options().catalog;
+            reference
+                .clone()
+                .resolve(&defaults.default_catalog, &defaults.default_schema)
+                .to_string()
+        };
         Ok(Self {
+            resolved,
             name: name.clone(),
             reference,
             alias,
@@ -820,7 +969,7 @@ async fn target_lock(target: &Target) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(
             locks
                 .get_or_insert_with(HashMap::new)
-                .entry(target.reference.to_string())
+                .entry(target.resolved.clone())
                 .or_default(),
         )
     };
@@ -903,6 +1052,42 @@ async fn delete_using(ctx: &SessionContext, delete: ast::Delete) -> Result<u64> 
     .await
 }
 
+/// Whether `batches`, the rows a MERGE inserts, fit the target: a value
+/// for every NOT NULL column, each castable to its column's type.
+fn check_inserts(target: &Target, batches: &[RecordBatch]) -> Result<()> {
+    let Some(first) = batches.first() else {
+        return Ok(());
+    };
+    let given = first.schema();
+    for field in target.schema.fields() {
+        let Ok(index) = given.index_of(field.name()) else {
+            if !field.is_nullable() {
+                return Err(plan_error(format!(
+                    "MERGE inserts no value for column {}, which can't be NULL",
+                    field.name()
+                )));
+            }
+            continue;
+        };
+        for batch in batches {
+            let column = batch.column(index);
+            if !field.is_nullable() && column.null_count() > 0 {
+                return Err(plan_error(format!(
+                    "MERGE inserts NULL into column {}, which can't be NULL",
+                    field.name()
+                )));
+            }
+            datafusion::arrow::compute::cast(column, field.data_type()).map_err(|error| {
+                plan_error(format!(
+                    "MERGE inserts a value column {} can't hold: {error}",
+                    field.name()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------- MERGE
 
 async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
@@ -983,6 +1168,9 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
         let batches = collect(ctx, &sql).await?;
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
         if rows > 0 {
+            // Checked before anything is written: a MERGE whose inserts
+            // fail must not leave its updates behind.
+            check_inserts(&target, &batches)?;
             let schema = batches[0].schema();
             let table = scratch.register("inserts", schema, batches)?;
             inserts = Some((table, columns, rows));

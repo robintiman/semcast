@@ -1293,3 +1293,25 @@ async fn compat_dml_answers_as_a_write() {
         "a command, not rows"
     );
 }
+
+/// A parameter of UPDATE ... FROM is described by the column it meets, so a
+/// client can bind a typed value.
+#[tokio::test]
+async fn compat_dml_parameters_are_typed() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    client
+        .batch_execute(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name);
+             CREATE TABLE s AS SELECT * FROM (VALUES (2, 'B')) AS v(id, name)",
+        )
+        .await
+        .unwrap();
+    let changed = client
+        .execute(
+            "UPDATE t SET name = s.name FROM s WHERE s.id = t.id AND t.id = $1",
+            &[&2i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+}

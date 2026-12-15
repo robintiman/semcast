@@ -401,3 +401,46 @@ async fn a_quoted_name_is_its_own_table() {
         "{out}"
     );
 }
+
+#[tokio::test]
+async fn a_volatile_condition_naming_no_column_is_refused() {
+    let ctx = tables().await;
+    let sql = "DELETE FROM t WHERE random() < 0.5";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("volatile"), "{err}");
+    assert!(rows(&ctx).await.contains("| 3  | c    |"));
+}
+
+/// A subquery answering only NULL leaves a condition that never holds:
+/// nothing is touched, not every row.
+#[tokio::test]
+async fn a_null_answer_touches_nothing() {
+    let ctx = tables().await;
+    for sql in [
+        "DELETE FROM t WHERE id = (SELECT max(id) FROM s WHERE id > 100)",
+        "DELETE FROM t WHERE id IN (SELECT CAST(NULL AS BIGINT) FROM s LIMIT 1)",
+        "UPDATE t SET name = 'z' WHERE id = (SELECT max(id) FROM s WHERE id > 100)",
+    ] {
+        run(&ctx, sql).await;
+        let out = rows(&ctx).await;
+        for row in ["| 1  | a    |", "| 2  | b    |", "| 3  | c    |"] {
+            assert!(out.contains(row), "{sql}: {out}");
+        }
+    }
+}
+
+/// A MERGE whose inserts can't land writes none of its updates either.
+#[tokio::test]
+async fn a_merge_with_a_bad_insert_changes_nothing() {
+    let ctx = tables().await;
+    run(&ctx, "CREATE TABLE n (id INT NOT NULL, name TEXT)").await;
+    run(&ctx, "INSERT INTO n VALUES (2, 'b')").await;
+    let sql = "MERGE INTO n USING (SELECT * FROM (VALUES (2, 'B'), (CAST(NULL AS INT), 'X')) AS v(id, name)) AS s \
+               ON n.id = s.id \
+               WHEN MATCHED THEN UPDATE SET name = s.name \
+               WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("NULL"), "{err}");
+    let out = run(&ctx, "SELECT id, name FROM n").await;
+    assert!(out.contains("| 2  | b    |"), "not updated: {out}");
+}

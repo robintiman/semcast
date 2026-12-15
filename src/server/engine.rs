@@ -203,9 +203,15 @@ impl QueryEngine {
             },
             None => match crate::plan(&self.ctx, sql).await? {
                 Planned::Plan(plan, _) => *plan,
-                Planned::Rename(_) | Planned::CompatDml(_) => {
+                Planned::Rename(_) => {
                     return Ok(Shape {
                         parameters: HashMap::new(),
+                        columns: None,
+                    });
+                }
+                Planned::CompatDml(dml) => {
+                    return Ok(Shape {
+                        parameters: crate::sql::dml::parameter_types(&self.ctx, &dml).await?,
                         columns: None,
                     });
                 }
