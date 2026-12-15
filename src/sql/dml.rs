@@ -1190,6 +1190,27 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
                 .map(|f| quote(f.name()))
                 .collect()
         } else {
+            // Checked before anything is written, as the inserts are.
+            let mut seen = std::collections::HashSet::new();
+            for column in &insert.columns {
+                let Some(ident) = column.0.last().and_then(|part| part.as_ident()) else {
+                    return Err(plan_error(format!(
+                        "MERGE INSERT column {column} is not a name"
+                    )));
+                };
+                let name = normalized(ident);
+                if target.schema.field_with_name(&name).is_err() {
+                    return Err(plan_error(format!(
+                        "MERGE INSERT names column {column}, which {} doesn't have",
+                        target.name
+                    )));
+                }
+                if !seen.insert(name) {
+                    return Err(plan_error(format!(
+                        "MERGE INSERT names column {column} twice"
+                    )));
+                }
+            }
             insert.columns.iter().map(|c| c.to_string()).collect()
         };
         if columns.len() != row.len() {

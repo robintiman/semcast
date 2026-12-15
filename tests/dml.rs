@@ -496,3 +496,20 @@ async fn plain_explain_of_a_write_changes_nothing() {
         assert!(out.contains("| 3  | c    |"), "{sql}: {plan}\n{out}");
     }
 }
+
+/// An INSERT column the target lacks, or one named twice, is refused before
+/// any update lands.
+#[tokio::test]
+async fn a_merge_insert_with_a_bad_column_changes_nothing() {
+    for columns in ["(id, nmae)", "(id, id)"] {
+        let ctx = tables().await;
+        let sql = format!(
+            "MERGE INTO t USING s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET name = s.name \
+             WHEN NOT MATCHED THEN INSERT {columns} VALUES (s.id, s.name)"
+        );
+        let err = semcast::sql(&ctx, &sql).await.expect_err(&sql).to_string();
+        assert!(err.contains("MERGE INSERT names column"), "{err}");
+        assert!(rows(&ctx).await.contains("| 2  | b    |"), "{sql}");
+    }
+}
