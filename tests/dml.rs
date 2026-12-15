@@ -272,3 +272,89 @@ async fn a_failed_write_back_keeps_the_rows() {
         "{out}"
     );
 }
+
+/// dbt's `delete+insert` with a key of several columns.
+#[tokio::test]
+async fn delete_using_deletes_the_matched_rows() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "delete from t as DBT_INTERNAL_DEST using s as DBT_INTERNAL_SOURCE \
+         where (DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id and lower(DBT_INTERNAL_SOURCE.name) = DBT_INTERNAL_DEST.name)",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(
+        !out.contains("| 2  |") && out.contains("| 1  |") && out.contains("| 3  |"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn explain_analyze_refuses_what_only_the_statement_settles() {
+    let ctx = tables().await;
+    for sql in [
+        "EXPLAIN ANALYZE DELETE FROM t WHERE id IN (SELECT id FROM s)",
+        "EXPLAIN ANALYZE DELETE FROM t WHERE false",
+    ] {
+        let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+        assert!(err.contains("EXPLAIN ANALYZE"), "{sql}: {err}");
+    }
+    assert!(
+        rows(&ctx).await.contains("| 1  | a    |"),
+        "nothing deleted"
+    );
+}
+
+#[tokio::test]
+async fn merge_refuses_to_match_on_means() {
+    let ctx = tables().await;
+    let sql = "MERGE INTO t USING s ON t.name MEANS s.name \
+               WHEN MATCHED THEN UPDATE SET name = s.name";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("match on MEANS"), "{err}");
+}
+
+/// A table in several partitions reads back in any order; that is not a
+/// change.
+#[tokio::test]
+async fn a_table_in_partitions_updates() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "CREATE TABLE p AS SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b' \
+         UNION ALL SELECT 3, 'c' UNION ALL SELECT 4, 'd'",
+    )
+    .await;
+    for _ in 0..5 {
+        run(
+            &ctx,
+            "UPDATE p SET name = upper(s.name) FROM s WHERE s.id = p.id",
+        )
+        .await;
+    }
+    let out = run(&ctx, "SELECT id, name FROM p ORDER BY id").await;
+    assert!(
+        out.contains("| 2  | B    |") && out.contains("| 4  | D    |") && out.contains("| 3  | c    |"),
+        "{out}"
+    );
+}
+
+/// A row the model fails on in a NOT IN subquery would be left out of its
+/// answer, and deleted: the statement is refused instead.
+#[tokio::test]
+async fn a_failed_row_under_not_in_refuses_the_delete() {
+    let model = Arc::new(MockModel::answering_yes_to(["keep"]).failing_on(["flaky"]));
+    let ctx = semcast_context(Arc::clone(&model) as _);
+    run(
+        &ctx,
+        "CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'keep this'), (2, 'flaky one'), (3, 'drop')) AS v(id, body)",
+    )
+    .await;
+    let sql =
+        "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes WHERE body MEANS 'worth keeping')";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("NOT IN"), "{err}");
+    let out = run(&ctx, "SELECT id FROM notes ORDER BY id").await;
+    assert!(out.contains("| 2  |"), "the failed row stays: {out}");
+}

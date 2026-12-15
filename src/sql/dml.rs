@@ -46,6 +46,9 @@ pub enum CompatDml {
     UpdateFrom(Box<ast::Update>),
     /// `MERGE INTO target USING source ON ... WHEN ...`
     Merge(Box<ast::Merge>),
+    /// `DELETE FROM target USING ... [WHERE ...]`: dbt's `delete+insert`
+    /// with a key of several columns.
+    DeleteUsing(Box<ast::Delete>),
 }
 
 /// The statement, if it is one DataFusion can't run and this module can.
@@ -58,6 +61,9 @@ pub fn take(statement: &datafusion::sql::parser::Statement) -> Option<CompatDml>
             Some(CompatDml::UpdateFrom(Box::new(update.clone())))
         }
         ast::Statement::Merge(merge) => Some(CompatDml::Merge(Box::new(merge.clone()))),
+        ast::Statement::Delete(delete) if delete.using.is_some() => {
+            Some(CompatDml::DeleteUsing(Box::new(delete.clone())))
+        }
         _ => None,
     }
 }
@@ -72,6 +78,7 @@ pub async fn execute(ctx: &SessionContext, dml: CompatDml) -> Result<DataFrame> 
     let (count, verb) = match dml {
         CompatDml::UpdateFrom(update) => (update_from(ctx, *update).await?, "UPDATE"),
         CompatDml::Merge(merge) => (merge_into(ctx, *merge).await?, "MERGE"),
+        CompatDml::DeleteUsing(delete) => (delete_using(ctx, *delete).await?, "DELETE"),
     };
     count_frame(ctx, count, verb)
 }
@@ -115,13 +122,28 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
     // Async can't run inside a tree rewrite: collect, answer, then rewrite.
     // Each with whether it is an EXISTS, which asks only for a row.
     let mut subqueries: Vec<(Subquery, bool)> = Vec::new();
+    // Those under NOT: a row the model fails on, left out of the answer,
+    // would make the statement touch that row.
+    let mut negated_subqueries: Vec<Subquery> = Vec::new();
     plan.apply(|node| {
         for expr in node.expressions() {
             expr.apply(|e| {
                 let asked = match e {
-                    Expr::InSubquery(InSubquery { subquery, .. })
-                    | Expr::ScalarSubquery(subquery) => (subquery.clone(), false),
-                    Expr::Exists(Exists { subquery, .. }) => (subquery.clone(), true),
+                    Expr::InSubquery(InSubquery {
+                        subquery, negated, ..
+                    }) => {
+                        if *negated {
+                            negated_subqueries.push(subquery.clone());
+                        }
+                        (subquery.clone(), false)
+                    }
+                    Expr::ScalarSubquery(subquery) => (subquery.clone(), false),
+                    Expr::Exists(Exists { subquery, negated }) => {
+                        if *negated {
+                            negated_subqueries.push(subquery.clone());
+                        }
+                        (subquery.clone(), true)
+                    }
                     _ => return Ok(TreeNodeRecursion::Continue),
                 };
                 if asked.0.outer_ref_columns.is_empty() && !subqueries.contains(&asked) {
@@ -144,7 +166,23 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
                 .limit(0, Some(1))?
                 .build()?;
         }
-        let batches = ctx.execute_logical_plan(query).await?.collect().await?;
+        let batches = if negated_subqueries.contains(&subquery) {
+            let frame = ctx.execute_logical_plan(query).await?;
+            let task = frame.task_ctx();
+            let plan = frame.create_physical_plan().await?;
+            let batches =
+                datafusion::physical_plan::collect(Arc::clone(&plan), Arc::new(task)).await?;
+            if failed_rows(plan.as_ref()) > 0 {
+                return Err(plan_error(
+                    "the model failed on a row of a NOT IN or NOT EXISTS subquery; left out \
+                     of its answer, that row would be touched. Nothing was changed: run it \
+                     again",
+                ));
+            }
+            batches
+        } else {
+            ctx.execute_logical_plan(query).await?.collect().await?
+        };
         let mut values = Vec::new();
         for batch in &batches {
             if exists {
@@ -220,6 +258,22 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
         })
     })?;
     Ok(rewritten.data)
+}
+
+/// Rows the model failed on anywhere in `plan`, as its operators count them.
+fn failed_rows(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
+    let own = plan.metrics().map_or(0, |metrics| {
+        ["rows_dropped", "rows_failed", "pairs_failed"]
+            .iter()
+            .filter_map(|name| metrics.sum_by_name(name))
+            .map(|value| value.as_usize())
+            .sum()
+    });
+    own + plan
+        .children()
+        .into_iter()
+        .map(|child| failed_rows(child.as_ref()))
+        .sum::<usize>()
 }
 
 // ------------------------------------------------------- constant conditions
@@ -632,7 +686,7 @@ async fn rewrite_rows(
     }
     rebuilt.push_str(&format!(" ORDER BY n.{row}"));
     let rebuilt = collect(ctx, &rebuilt).await?;
-    write_back(ctx, target, &mut scratch, read, rebuilt).await?;
+    write_back(ctx, target, read, rebuilt).await?;
     Ok(count)
 }
 
@@ -665,16 +719,18 @@ fn first_per_row(batches: Vec<RecordBatch>, repeats: Repeats) -> Result<Vec<Reco
 /// `rows`, through its own provider.
 ///
 /// Refused if the table no longer holds `read`: another statement wrote it
-/// meanwhile, and writing back would lose that. If the new rows fail to
-/// insert, the old ones are put back.
+/// meanwhile. (Compat statements on one table take turns, see
+/// [`target_lock`]; a plain write landing in the instant between this check
+/// and the write-back is not seen.) The delete and insert run in a task of
+/// their own, so a cancelled statement can't stop between them, and if the
+/// new rows fail to insert the old ones are put back.
 async fn write_back(
     ctx: &SessionContext,
     target: &Target,
-    scratch: &mut Scratch<'_>,
     read: Vec<RecordBatch>,
     rows: Vec<RecordBatch>,
 ) -> Result<()> {
-    let name = &target.name;
+    let name = target.name.to_string();
     for (index, field) in target.schema.fields().iter().enumerate() {
         if !field.is_nullable() && rows.iter().any(|b| b.column(index).null_count() > 0) {
             return Err(plan_error(format!(
@@ -684,44 +740,94 @@ async fn write_back(
         }
     }
     let now = ctx.table(target.reference.clone()).await?.collect().await?;
-    if !same_rows(&target.schema, &read, &now)? {
+    if !same_rows(&read, &now)? {
         return Err(plan_error(format!(
             "{name} changed while the statement ran; nothing was written, run it again"
         )));
     }
-    let schema = rows
-        .first()
-        .map(|batch| batch.schema())
-        .unwrap_or_else(|| Arc::clone(&target.schema));
-    let rebuilt = scratch.register("rebuilt", schema, rows)?;
-    ctx.sql(&format!("DELETE FROM {name}"))
-        .await?
-        .collect()
-        .await?;
-    let inserted = async {
-        ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {rebuilt}"))
-            .await?
-            .collect()
-            .await
-    }
-    .await;
-    if let Err(error) = inserted {
-        let before = scratch.register("before", Arc::clone(&target.schema), read)?;
-        ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {before}"))
-            .await?
-            .collect()
-            .await?;
-        return Err(error.into());
-    }
-    Ok(())
+    let ctx = ctx.clone();
+    let target_schema = Arc::clone(&target.schema);
+    let task = tokio::spawn(async move {
+        let mut scratch = Scratch::new(&ctx);
+        let rows_schema = rows
+            .first()
+            .map(|batch| batch.schema())
+            .unwrap_or_else(|| Arc::clone(&target_schema));
+        let rebuilt = scratch.register("rebuilt", rows_schema, rows)?;
+        let read_schema = read
+            .first()
+            .map(|batch| batch.schema())
+            .unwrap_or_else(|| Arc::clone(&target_schema));
+        let before = scratch.register("before", read_schema, read)?;
+        let run = |sql: String| {
+            let ctx = ctx.clone();
+            async move { ctx.sql(&sql).await?.collect().await }
+        };
+        run(format!("DELETE FROM {name}")).await?;
+        if let Err(error) = run(format!("INSERT INTO {name} SELECT * FROM {rebuilt}")).await {
+            if let Err(again) = run(format!("INSERT INTO {name} SELECT * FROM {before}")).await {
+                return Err(plan_error(format!(
+                    "{name} is left empty: its new rows failed to insert ({error}), and so \
+                     did its old ones ({again})"
+                )));
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    });
+    task.await.map_err(|error| {
+        plan_error(format!(
+            "the write-back of {} stopped: {error}",
+            target.name
+        ))
+    })?
 }
 
-/// Whether two reads of a table hold the same rows in the same order.
-fn same_rows(schema: &SchemaRef, a: &[RecordBatch], b: &[RecordBatch]) -> Result<bool> {
-    use datafusion::arrow::compute::concat_batches;
-    let a = concat_batches(schema, a).map_err(DataFusionError::from)?;
-    let b = concat_batches(schema, b).map_err(DataFusionError::from)?;
-    Ok(a.columns() == b.columns())
+/// Whether two reads of a table hold the same rows, in any order: a table
+/// in several partitions reads back in whichever order they finish.
+fn same_rows(a: &[RecordBatch], b: &[RecordBatch]) -> Result<bool> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    let schema = match a.first().or(b.first()) {
+        Some(batch) => batch.schema(),
+        None => return Ok(true),
+    };
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| SortField::new(field.data_type().clone()))
+        .collect();
+    let converter = RowConverter::new(fields).map_err(DataFusionError::from)?;
+    let rows_of = |batches: &[RecordBatch]| -> Result<Vec<Vec<u8>>> {
+        let mut all = Vec::new();
+        for batch in batches {
+            let rows = converter
+                .convert_columns(batch.columns())
+                .map_err(DataFusionError::from)?;
+            all.extend(rows.iter().map(|row| row.as_ref().to_vec()));
+        }
+        all.sort();
+        Ok(all)
+    };
+    Ok(rows_of(a)? == rows_of(b)?)
+}
+
+/// Held by a compat statement for the whole of its run, per target table:
+/// two `MERGE`s into one table take turns, so neither writes back over the
+/// other.
+async fn target_lock(target: &Target) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LOCKS: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+    let lock = {
+        let mut locks = LOCKS.lock().expect("target locks poisoned");
+        Arc::clone(
+            locks
+                .get_or_insert_with(HashMap::new)
+                .entry(target.reference.to_string())
+                .or_default(),
+        )
+    };
+    lock.lock_owned().await
 }
 
 /// `, <table>[, <table>...]`: the FROM list, read after the target.
@@ -746,6 +852,7 @@ async fn update_from(ctx: &SessionContext, update: ast::Update) -> Result<u64> {
         ));
     }
     let target = Target::resolve(ctx, &update.table.relation).await?;
+    let _turn = target_lock(&target).await;
     let tables = match update.from.expect("taken for its FROM") {
         UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables) => tables,
     };
@@ -764,6 +871,68 @@ async fn update_from(ctx: &SessionContext, update: ast::Update) -> Result<u64> {
     .await
 }
 
+// ----------------------------------------------------------- DELETE ... USING
+
+async fn delete_using(ctx: &SessionContext, delete: ast::Delete) -> Result<u64> {
+    let tables = match &delete.from {
+        ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => tables,
+    };
+    let ([table], true) = (tables.as_slice(), delete.tables.is_empty()) else {
+        return Err(plan_error("DELETE ... USING takes one target table"));
+    };
+    if !table.joins.is_empty()
+        || delete.returning.is_some()
+        || delete.limit.is_some()
+        || !delete.order_by.is_empty()
+    {
+        return Err(plan_error(
+            "DELETE ... USING with joins, RETURNING, ORDER BY or LIMIT is not supported",
+        ));
+    }
+    let target = Target::resolve(ctx, &table.relation).await?;
+    let _turn = target_lock(&target).await;
+    let from = from_list(&target, delete.using.as_deref().unwrap_or_default());
+    let selection = delete
+        .selection
+        .map(|selection| qualify(&target, selection).to_string());
+    rewrite_rows(
+        ctx,
+        &target,
+        &from,
+        selection.as_deref(),
+        Action::Delete,
+        Repeats::FirstMatch,
+    )
+    .await
+}
+
+/// Whether `expr` holds a semantic marker that asks the model.
+fn asks_model(expr: &ast::Expr) -> bool {
+    struct Finds(bool);
+    impl ast::Visitor for Finds {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(function) = expr {
+                let name = function.name.to_string().to_lowercase();
+                if [
+                    crate::sql::means_udf::MEANS_UDF_NAME,
+                    crate::sql::match_udf::MEANS_MATCH_UDF_NAME,
+                    crate::sql::confidence_udf::CONFIDENCE_UDF_NAME,
+                ]
+                .contains(&name.as_str())
+                {
+                    self.0 = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut finds = Finds(false);
+    let _ = ast::Visit::visit(expr, &mut finds);
+    finds.0
+}
+
 // ------------------------------------------------------------------- MERGE
 
 async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
@@ -773,6 +942,16 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
         return Err(plan_error("MERGE ... OUTPUT is not supported"));
     }
     let target = Target::resolve(ctx, &merge.table).await?;
+    // A row the model fails on would read as unmatched: inserted next to
+    // the row it matches.
+    if asks_model(&merge.on) {
+        return Err(plan_error(
+            "MERGE can't match on MEANS: a row the model failed on would count as \
+             unmatched and be inserted twice. Match on a key, and filter on MEANS in \
+             USING (SELECT ... WHERE ... MEANS ...)",
+        ));
+    }
+    let _turn = target_lock(&target).await;
     let mut matched = None;
     let mut not_matched = None;
     for clause in &merge.clauses {

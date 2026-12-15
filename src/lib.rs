@@ -529,6 +529,9 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
     use datafusion::logical_expr::{Expr, LogicalPlan, WriteOp};
 
     let mut refusal: Option<String> = None;
+    // Subqueries and constant conditions are settled only for a statement
+    // that is the DML itself, not one under `EXPLAIN ANALYZE`.
+    let settled = matches!(plan, LogicalPlan::Dml(_));
     plan.apply_with_subqueries(|node| {
         let LogicalPlan::Dml(dml) = node else {
             return Ok(TreeNodeRecursion::Continue);
@@ -600,6 +603,18 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                 ));
                 return Ok(TreeNodeRecursion::Stop);
             }
+            if !settled
+                && let LogicalPlan::Filter(filter) = node
+                && datafusion::logical_expr::utils::split_conjunction(&filter.predicate)
+                    .iter()
+                    .any(|condition| condition.column_refs().is_empty())
+            {
+                refusal = Some(format!(
+                    "EXPLAIN ANALYZE cannot run a {op} with a condition naming no column: \
+                     it would affect every row. Run the {op} itself"
+                ));
+                return Ok(TreeNodeRecursion::Stop);
+            }
             for expr in node.expressions() {
                 if optimizer::rewrite::contains_means(&expr)? {
                     refusal = Some(format!(
@@ -619,11 +634,20 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                         | Expr::Exists(datafusion::logical_expr::expr::Exists {
                             subquery, ..
                         })
-                        | Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+                        | Expr::ScalarSubquery(subquery) => {
+                            !settled || !subquery.outer_ref_columns.is_empty()
+                        }
                         _ => false,
                     })
                 })?;
                 if subquery {
+                    if !settled {
+                        refusal = Some(format!(
+                            "EXPLAIN ANALYZE cannot run a {op} with a subquery: it would \
+                             affect every row. Run the {op} itself"
+                        ));
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
                     refusal = Some(format!(
                         "{op} cannot use a correlated subquery: DataFusion drops \
                          subquery predicates from {op}, so it would affect every row. Keep \
