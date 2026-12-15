@@ -16,14 +16,18 @@ use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
+use crate::types::registry::OnExists;
 use crate::types::{FieldSpec, FieldType, OrderedF64, SemanticType};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SemanticDdl {
     /// `CREATE SEMANTIC INDEX ON table(column)`
     CreateIndex { table: String, column: String },
-    /// `CREATE SEMANTIC TYPE Name AS (...)`
-    CreateType(SemanticType),
+    /// `CREATE [OR REPLACE] SEMANTIC TYPE [IF NOT EXISTS] Name AS (...)`
+    CreateType {
+        ty: SemanticType,
+        on_exists: OnExists,
+    },
     /// `DROP SEMANTIC TYPE [IF EXISTS] Name`
     DropType { name: String, if_exists: bool },
     /// `ALTER TABLE table ADD SEMANTIC COLUMN name AS (column MEANS 'condition')`
@@ -70,13 +74,19 @@ pub enum SemanticDdl {
     },
 }
 
-/// Parse the tail of a semantic DDL statement — the leading `CREATE SEMANTIC`
-/// is already consumed by [`crate::sql::statement::parse_semcast_statement`],
-/// which is the only thing that decides whether a statement is ours.
-pub fn parse_semantic_ddl(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+/// Parse the tail of a semantic DDL statement — the leading `CREATE [OR
+/// REPLACE] SEMANTIC` is already consumed by
+/// [`crate::sql::statement::parse_semcast_statement`], which is the only
+/// thing that decides whether a statement is ours.
+pub fn parse_semantic_ddl(parser: &mut Parser, or_replace: bool) -> crate::Result<SemanticDdl> {
     match parser.next_token().token {
+        Token::Word(word) if word.value.eq_ignore_ascii_case("type") => {
+            parse_create_type(parser, or_replace)
+        }
+        _ if or_replace => Err(type_error(
+            "OR REPLACE applies only to CREATE SEMANTIC TYPE".to_owned(),
+        )),
         Token::Word(word) if word.value.eq_ignore_ascii_case("index") => parse_create_index(parser),
-        Token::Word(word) if word.value.eq_ignore_ascii_case("type") => parse_create_type(parser),
         Token::Word(word) if word.value.eq_ignore_ascii_case("predicate") => {
             Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
                 "CREATE SEMANTIC PREDICATE is not implemented yet (needs template \
@@ -332,8 +342,8 @@ fn parse_create_index(parser: &mut Parser) -> crate::Result<SemanticDdl> {
     })
 }
 
-/// Parse the tail of `CREATE SEMANTIC TYPE Name AS ( entries )` (the leading
-/// `CREATE SEMANTIC TYPE` is already consumed).
+/// Parse the tail of `CREATE [OR REPLACE] SEMANTIC TYPE [IF NOT EXISTS] Name
+/// AS ( entries )` (everything up to `TYPE` is already consumed).
 ///
 /// ```text
 /// entry     := field_def | TOGETHER ( field_def [, field_def]+ )
@@ -344,7 +354,22 @@ fn parse_create_index(parser: &mut Parser) -> crate::Result<SemanticDdl> {
 ///            | ONEOF ( <ident> [, <ident>]* )
 ///            | LEVEL ( <ident> [, <ident>]* )
 /// ```
-fn parse_create_type(parser: &mut Parser) -> crate::Result<SemanticDdl> {
+fn parse_create_type(parser: &mut Parser, or_replace: bool) -> crate::Result<SemanticDdl> {
+    let if_not_exists = parser.parse_keywords(&[
+        datafusion::sql::sqlparser::keywords::Keyword::IF,
+        datafusion::sql::sqlparser::keywords::Keyword::NOT,
+        datafusion::sql::sqlparser::keywords::Keyword::EXISTS,
+    ]);
+    let on_exists = match (or_replace, if_not_exists) {
+        (true, true) => {
+            return Err(type_error(
+                "OR REPLACE and IF NOT EXISTS cannot both be given".to_owned(),
+            ));
+        }
+        (true, false) => OnExists::Replace,
+        (false, true) => OnExists::Skip,
+        (false, false) => OnExists::Fail,
+    };
     let name = parser
         .parse_identifier()
         .map_err(|e| type_error(e.to_string()))?
@@ -414,12 +439,15 @@ fn parse_create_type(parser: &mut Parser) -> crate::Result<SemanticDdl> {
     }
 
     let version = canonical_version(&fields, &together);
-    Ok(SemanticDdl::CreateType(SemanticType {
-        name,
-        version,
-        fields,
-        together,
-    }))
+    Ok(SemanticDdl::CreateType {
+        ty: SemanticType {
+            name,
+            version,
+            fields,
+            together,
+        },
+        on_exists,
+    })
 }
 
 fn parse_field_def(parser: &mut Parser) -> crate::Result<FieldSpec> {
@@ -709,8 +737,42 @@ mod tests {
 
     fn create_type(sql: &str) -> SemanticType {
         match ddl(sql) {
-            SemanticDdl::CreateType(ty) => ty,
+            SemanticDdl::CreateType { ty, .. } => ty,
             other => panic!("expected CreateType, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_type_reads_or_replace_and_if_not_exists() {
+        for (sql, expected) in [
+            ("CREATE SEMANTIC TYPE T AS (x TEXT 'a')", OnExists::Fail),
+            (
+                "CREATE OR REPLACE SEMANTIC TYPE T AS (x TEXT 'a')",
+                OnExists::Replace,
+            ),
+            (
+                "create or replace semantic type T AS (x TEXT 'a')",
+                OnExists::Replace,
+            ),
+            (
+                "CREATE SEMANTIC TYPE IF NOT EXISTS T AS (x TEXT 'a')",
+                OnExists::Skip,
+            ),
+        ] {
+            match ddl(sql) {
+                SemanticDdl::CreateType { ty, on_exists } => {
+                    assert_eq!(ty.name, "T", "for `{sql}`");
+                    assert_eq!(on_exists, expected, "for `{sql}`");
+                }
+                other => panic!("expected CreateType, got {other:?}"),
+            }
+        }
+        for sql in [
+            "CREATE OR REPLACE SEMANTIC TYPE IF NOT EXISTS T AS (x TEXT 'a')",
+            "CREATE OR REPLACE SEMANTIC INDEX ON t(c)",
+        ] {
+            let err = parse_err(sql).to_string();
+            assert!(err.contains("OR REPLACE"), "for `{sql}`: {err}");
         }
     }
 

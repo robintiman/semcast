@@ -3,6 +3,7 @@
 //! field. semcast synthesizes the prompt from this; users never write one.
 
 pub mod registry;
+pub(crate) mod views;
 
 use std::collections::HashSet;
 use std::fmt;

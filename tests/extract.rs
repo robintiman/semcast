@@ -421,6 +421,401 @@ async fn a_null_list_item_is_dropped() {
     assert_eq!(items.value(0), "offline sync");
 }
 
+/// A replace re-plans views over the type, whatever letters its name has,
+/// from the statement as written.
+#[tokio::test]
+async fn a_replace_re_plans_views_from_their_text() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ärende AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW d AS SELECT SEMANTIC DISTINCT ON (transcript) meeting_id,
+                CAST(transcript AS Ärende).stage AS stage
+         FROM meetings WITH SIMILARITY 0.95",
+    )
+    .await;
+    let error = semcast::sql(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ärende AS (quote TEXT 'a line')",
+    )
+    .await
+    .expect_err("the view reads the removed field")
+    .to_string();
+    assert!(error.contains("view"), "{error}");
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ärende AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+    let provider = ctx.table_provider("d").await.unwrap();
+    let view = provider
+        .downcast_ref::<datafusion::datasource::ViewTable>()
+        .unwrap();
+    let definition = view.definition().unwrap();
+    assert!(definition.contains("WITH SIMILARITY 0.95"), "{definition}");
+}
+
+/// A view whose text no longer plans for another reason (its table was
+/// dropped; it still reads the table it was planned over) doesn't block a
+/// replace: it is left as it is.
+#[tokio::test]
+async fn a_view_stale_for_another_reason_does_not_block_a_replace() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW over_copy AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let before = ctx.table_provider("over_copy").await.unwrap();
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+    let after = ctx.table_provider("over_copy").await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &after), "left as it was");
+}
+
+/// A view over a plain view copies that view's plan in: after a replace it
+/// is planned again after the inner one, whichever the catalog lists first.
+#[tokio::test]
+async fn a_view_over_a_view_follows_a_replaced_type() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW inner_v AS SELECT CAST(transcript AS Ticket).stage AS stage FROM meetings",
+    )
+    .await;
+    // Several outer views, so some are listed before the inner one.
+    for i in 0..6 {
+        rows(
+            &ctx,
+            &format!("CREATE VIEW outer_{i} AS SELECT * FROM inner_v"),
+        )
+        .await;
+    }
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    for name in std::iter::once("inner_v".to_owned()).chain((0..6).map(|i| format!("outer_{i}"))) {
+        let provider = ctx.table_provider(name.as_str()).await.unwrap();
+        let ty = provider.schema().field(0).data_type().clone();
+        assert!(ty.is_integer(), "{name}: {ty}");
+    }
+}
+
+/// A view whose text no longer plans keeps its plan, so a replace that
+/// would break that plan is refused.
+#[tokio::test]
+async fn a_replace_that_breaks_a_stale_view_is_refused() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW over_copy AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    for replace in [
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')",
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days', quote TEXT 'a line')",
+    ] {
+        let error = semcast::sql(&ctx, replace)
+            .await
+            .expect_err(replace)
+            .to_string();
+        assert!(
+            error.contains("over_copy") && error.contains("break"),
+            "{replace}: {error}"
+        );
+    }
+}
+
+/// A field a stale view reads only in its WHERE counts too.
+#[tokio::test]
+async fn a_stale_view_reading_a_field_in_where_is_checked() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW filtered AS SELECT meeting_id FROM copy
+         WHERE CAST(transcript AS Ticket).stage = 'x'",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace = "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(
+        error.contains("filtered") && error.contains("stage"),
+        "{error}"
+    );
+    // A change that leaves the field alone goes through.
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+}
+
+/// A stale view reading the type only through a view it scans is checked
+/// through that view.
+#[tokio::test]
+async fn a_stale_view_is_checked_through_the_views_it_scans() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT meeting_id, CAST(transcript AS Ticket).stage AS stage,
+                CAST(transcript AS Ticket).quote AS quote FROM meetings",
+    )
+    .await;
+    // A semantic column keeps `staged` a scan inside the view below.
+    rows(
+        &ctx,
+        "ALTER TABLE staged ADD SEMANTIC COLUMN early AS (stage MEANS 'an early stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW joined AS SELECT s.quote FROM staged s JOIN copy c ON s.meeting_id = c.meeting_id",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace =
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote INT 'a count')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(
+        error.contains("joined") && error.contains("quote"),
+        "{error}"
+    );
+}
+
+/// A view whose table was made again keeps reading the table it was created
+/// over: a replace doesn't rebind it to the new one.
+#[tokio::test]
+async fn a_replace_does_not_rebind_a_view_to_a_new_table() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT *, CAST(transcript AS Ticket).stage AS stage FROM meetings",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE TABLE meetings AS SELECT 9 AS meeting_id, 'other' AS transcript, 1 AS extra",
+    )
+    .await;
+    let columns = |batches: &[datafusion::arrow::array::RecordBatch]| batches[0].num_columns();
+    let before = columns(&rows(&ctx, "SELECT * FROM staged").await);
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'how far the launch got')",
+    )
+    .await;
+    let after = columns(&rows(&ctx, "SELECT * FROM staged").await);
+    assert_eq!(before, after, "the view kept its table");
+}
+
+/// A replace that only changes a field name's case breaks a stale view
+/// reading the field by its old spelling: refused.
+#[tokio::test]
+async fn a_case_only_rename_is_checked_against_a_stale_view() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace = "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (\"Stage\" TEXT 'the launch stage')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(error.contains("staged"), "{error}");
+}
+
+/// A view reading a file path directly is the same table each time the path
+/// is looked up: a replace re-plans it.
+#[tokio::test]
+async fn a_view_over_a_path_follows_a_replaced_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.csv");
+    std::fs::write(&path, "id,body\n1,we shipped it\n").unwrap();
+    let ctx = semcast_context(json_mock());
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        &format!(
+            "CREATE VIEW staged AS SELECT CAST(body AS Ticket).stage AS stage FROM '{}'",
+            path.display()
+        ),
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64,
+        "re-planned to the new type"
+    );
+}
+
+/// A view over a table function (a fresh table each lookup) follows a
+/// replace rather than being taken for stale.
+#[tokio::test]
+async fn a_view_over_a_table_function_follows_a_replaced_type() {
+    let ctx = semcast_context(json_mock());
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(t.s AS Ticket).stage AS stage
+         FROM (SELECT 'x' AS s, value FROM generate_series(1, 3)) t",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64
+    );
+}
+
+/// An external table made again over the same file is another table: a
+/// view over the first keeps its plan.
+#[tokio::test]
+async fn a_view_over_a_remade_external_table_keeps_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.csv");
+    std::fs::write(&path, "id,body\n1,we shipped it\n").unwrap();
+    let ctx = semcast_context(json_mock());
+    let create = |columns: &str| {
+        format!(
+            "CREATE EXTERNAL TABLE notes ({columns}) STORED AS CSV LOCATION '{}' \
+             OPTIONS ('format.has_header' 'true')",
+            path.display()
+        )
+    };
+    rows(&ctx, &create("id INT, body TEXT")).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT *, CAST(body AS Ticket).stage AS stage FROM notes",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE notes").await;
+    rows(&ctx, &create("body TEXT, id INT")).await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'how far the launch got')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).name(),
+        "id",
+        "kept the first table's plan"
+    );
+}
+
+/// A stale view planned against an earlier definition of the type (dropped
+/// and defined again since) is refused rather than trusted.
+#[tokio::test]
+async fn a_stale_view_from_an_earlier_definition_refuses_a_replace() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    rows(&ctx, "DROP SEMANTIC TYPE Ticket").await;
+    rows(&ctx, "CREATE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')").await;
+    let replace =
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days', quote TEXT 'a line')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(error.contains("staged"), "{error}");
+}
+
 /// `GROUP BY` an extracted field directly: the extraction runs below the
 /// aggregate, once a row.
 #[tokio::test]

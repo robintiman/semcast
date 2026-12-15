@@ -446,6 +446,154 @@ async fn a_dropped_semantic_type_stays_dropped() {
     assert!(runtime(&second).type_registry().get("ticket").is_none());
 }
 
+/// `OR REPLACE` changes a type and saves the change; `IF NOT EXISTS` over
+/// a defined name keeps the old one, saved or not.
+#[tokio::test]
+async fn a_replaced_semantic_type_restores_as_replaced() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood ONEOF(angry, calm) 'how the customer feels')",
+    )
+    .await;
+    let err = semcast::sql(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await
+    .expect_err("a taken name is an error")
+    .to_string();
+    assert!(err.contains("CREATE OR REPLACE"), "{err}");
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (urgency INT 'days until it matters')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE IF NOT EXISTS ticket AS (ignored TEXT 'never defined')",
+    )
+    .await;
+    let fields = |ctx: &SessionContext| -> Vec<String> {
+        let ty = runtime(ctx).type_registry().get("ticket").unwrap();
+        ty.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    assert_eq!(fields(&first), ["urgency"]);
+    drop(first);
+
+    let second = disk.session(Arc::new(MockModel::default())).await;
+    assert_eq!(fields(&second), ["urgency"]);
+    run(
+        &second,
+        "CREATE SEMANTIC TYPE IF NOT EXISTS Fresh AS (x TEXT 'a new type')",
+    )
+    .await;
+    drop(second);
+    let third = disk.session(Arc::new(MockModel::default())).await;
+    assert!(runtime(&third).type_registry().get("fresh").is_some());
+}
+
+/// Views over a replaced type read the new definition now, as after a
+/// restart; a view the new definition breaks refuses the replace.
+#[tokio::test]
+async fn views_follow_a_replaced_semantic_type() {
+    let disk = Disk::new();
+    let model = || {
+        Arc::new(MockModel::answering_json_with(
+            |_| serde_json::json!({"mood": "angry", "urgency": 3, "feeling": "angry"}),
+        ))
+    };
+    let first = disk.session(model()).await;
+    run(&first, &disk.create_tickets()).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood ONEOF(angry, calm) 'how the customer feels')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW moods AS SELECT id, CAST(body AS Ticket).mood AS mood FROM tickets",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW angry AS SELECT id FROM moods WHERE mood = 'angry'",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW whole AS SELECT id, CAST(body AS Ticket) AS t FROM tickets",
+    )
+    .await;
+    // A semantic column wraps the view; the replace still sees it.
+    run(
+        &first,
+        "ALTER TABLE moods ADD SEMANTIC COLUMN upset AS (mood MEANS 'the customer is upset')",
+    )
+    .await;
+    run(&first, "CREATE VIEW all_moods AS SELECT * FROM moods").await;
+
+    // The field `moods` reads is gone: refused, and nothing changed.
+    let err = semcast::sql(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (urgency INT 'days until it matters')",
+    )
+    .await
+    .expect_err("a view reads the removed field")
+    .to_string();
+    assert!(err.contains("moods"), "{err}");
+    let ty = runtime(&first).type_registry().get("ticket").unwrap();
+    assert_eq!(ty.fields[0].name, "mood");
+    assert!(
+        run(&first, "SELECT * FROM angry ORDER BY id")
+            .await
+            .contains("| 3  |")
+    );
+
+    // A respelled name would re-ask every stored answer.
+    let err = semcast::sql(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await
+    .expect_err("respelled")
+    .to_string();
+    assert!(err.contains("spelled Ticket"), "{err}");
+
+    // A field that changes type: both views follow, the outer one too.
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels', \
+         urgency INT 'days until it matters')",
+    )
+    .await;
+    let out = run(&first, "SELECT * FROM angry ORDER BY id").await;
+    assert!(out.contains("| 3  |"), "{out}");
+    let out = run(&first, "SELECT t['urgency'] AS u FROM whole ORDER BY id").await;
+    assert!(out.contains("| 3 |"), "the struct has the new field: {out}");
+    drop(first);
+
+    // After a restart the type replays before the views that read it.
+    let second = disk.session(model()).await;
+    let out = run(&second, "SELECT * FROM angry ORDER BY id").await;
+    assert!(out.contains("| 3  |"), "{out}");
+    let ty = runtime(&second).type_registry().get("ticket").unwrap();
+    assert_eq!(ty.fields.len(), 2);
+    let moods = second.table_provider("moods").await.unwrap();
+    assert!(
+        moods
+            .downcast_ref::<semcast::semantic_column::SemanticColumnsTable>()
+            .is_some(),
+        "the view's semantic column replays after the view"
+    );
+    let all = second.table_provider("all_moods").await.unwrap();
+    assert!(
+        all.schema().field_with_name("upset").is_ok(),
+        "a view over the view sees its semantic column"
+    );
+}
+
 #[tokio::test]
 async fn a_relative_location_is_saved_absolute() {
     let disk = Disk::new();
@@ -869,4 +1017,36 @@ async fn a_rename_if_exists_in_a_missing_schema_is_a_no_op() {
         .await
         .expect_err("a missing table is an error without IF EXISTS");
     assert!(error.to_string().contains("does not exist"), "{error}");
+}
+
+/// A replace that leaves a view's plan as it was still moves the view after
+/// the type in the replay order: it reads the type, and replays after it.
+#[tokio::test]
+async fn an_unchanged_view_replays_after_its_replaced_type() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(&first, &disk.create_tickets()).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood TEXT 'how they feel')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW moods AS SELECT CAST(body AS Ticket).mood AS mood FROM tickets",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await;
+    let order: Vec<String> = disk.entries().into_iter().map(|(_, name)| name).collect();
+    let at = |name: &str| {
+        order
+            .iter()
+            .position(|n| n.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} in {order:?}"))
+    };
+    assert!(at("ticket") < at("moods"), "{order:?}");
 }

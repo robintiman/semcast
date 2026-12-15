@@ -697,7 +697,13 @@ semcast synthesizes the prompt and constrains decoding.
 Fields are extracted independently. `TOGETHER` groups (two or more fields) are generated in
 one shot, never pruned apart.
 
-Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+`CREATE OR REPLACE SEMANTIC TYPE` redefines a type; stored answers for unchanged fields
+stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. Views reading the type are
+re-planned against the new definition; one it breaks refuses the replace. A query already
+running when the type is replaced may fail on a field the new definition drops, or briefly
+not find a view being re-planned; a prepared statement reading the type must be prepared again.
+A view is re-planned from its text, as on a restart: one over a view redefined since reads the
+new definition (one over a table made again, external or not, keeps its old plan). Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 

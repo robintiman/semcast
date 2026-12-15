@@ -11,40 +11,97 @@ use datafusion::error::DataFusionError;
 
 use super::SemanticType;
 
+/// What `CREATE SEMANTIC TYPE` does when the name is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnExists {
+    /// Plain `CREATE`: an error.
+    #[default]
+    Fail,
+    /// `CREATE OR REPLACE`: the new definition wins.
+    Replace,
+    /// `IF NOT EXISTS`: the old definition stays.
+    Skip,
+}
+
 /// Registered semantic types, keyed by lowercased name. Names are matched
 /// case-insensitively (a `CAST(x AS MeetingFacts)` resolves `meetingfacts`).
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     types: Mutex<HashMap<String, Arc<SemanticType>>>,
+    /// Held across a type statement: a replace defines, re-plans the views
+    /// over the type and may roll back, and none of it may interleave.
+    ddl: tokio::sync::Mutex<()>,
+    /// Bumped by every change, so a statement planned against the types can
+    /// tell whether they changed before it took effect.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl TypeRegistry {
-    /// Register a type. Re-registering an existing name is an error — there is
-    /// no `CREATE OR REPLACE` yet, so a name is defined once per session.
+    /// Serialize type DDL: hold this across a statement that defines or
+    /// drops a type.
+    pub async fn lock_ddl(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ddl.lock().await
+    }
+
+    /// How many times the types have changed.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count a change the types' readers must plan again for: the views
+    /// over a replaced type, swapped after the type itself changed.
+    pub fn touch(&self) {
+        self.changed();
+    }
+
+    fn changed(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Register a type. Re-registering an existing name is an error.
     pub fn register(&self, ty: SemanticType) -> crate::Result<()> {
+        self.define(ty, OnExists::Fail).map(|_| ())
+    }
+
+    /// Register a type, doing `on_exists` if the name is taken; whether
+    /// `ty` is now the definition.
+    pub fn define(&self, ty: SemanticType, on_exists: OnExists) -> crate::Result<bool> {
         let key = ty.name.to_lowercase();
         let mut types = self.types.lock().expect("type registry poisoned");
         if types.contains_key(&key) {
-            return Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
-                format!(
-                    "semantic type {} is already defined; CREATE OR REPLACE is not \
-                     implemented yet, so use a new name",
-                    ty.name
-                ),
-            )));
+            match on_exists {
+                OnExists::Fail => {
+                    return Err(crate::SemcastError::DataFusion(DataFusionError::Plan(
+                        format!(
+                            "semantic type {} is already defined; use CREATE OR REPLACE \
+                             SEMANTIC TYPE to change it",
+                            ty.name
+                        ),
+                    )));
+                }
+                OnExists::Skip => return Ok(false),
+                OnExists::Replace => {}
+            }
         }
         types.insert(key, Arc::new(ty));
-        Ok(())
+        self.changed();
+        Ok(true)
     }
 
     /// Remove the type registered under `name` (case-insensitive); whether
     /// there was one.
     pub fn unregister(&self, name: &str) -> bool {
-        self.types
+        let removed = self
+            .types
             .lock()
             .expect("type registry poisoned")
             .remove(&name.to_lowercase())
-            .is_some()
+            .is_some();
+        if removed {
+            self.changed();
+        }
+        removed
     }
 
     /// The type registered under `name` (case-insensitive), if any.
