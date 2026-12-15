@@ -401,7 +401,6 @@ impl Extractor {
                 }));
                 continue;
             };
-            let mut all_valid = true;
             for &unit_idx in &pending_row.pending_units {
                 let valid = self.apply_unit(
                     &units[unit_idx],
@@ -412,16 +411,11 @@ impl Extractor {
                 );
                 // Its fields read NULL; under a WHERE they are unknown, the
                 // other units' fields stand.
+                // Counted in `fields_failed`, not against the error ratio:
+                // the row may still be decided by another OR branch.
                 if !valid {
                     fail_unit(&units[unit_idx]);
                 }
-                all_valid &= valid;
-            }
-            // Under a WHERE a partial answer counts as a failed row; in a
-            // SELECT list it is the NULL fields it has always been.
-            if !all_valid && self.flag_failed {
-                self.rows_failed.add(1);
-                failures.push("an answer field failed to validate".to_owned());
             }
         }
         // A budget stop fails the statement; what was answered is stored.
