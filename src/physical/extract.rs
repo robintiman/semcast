@@ -495,7 +495,8 @@ fn strip_code_fence(text: &str) -> &str {
 ///
 /// `null` fits every type: the model's answer that the document lacks the
 /// fact, stored like any answer so it isn't asked again. So does a text
-/// `"null"`, which a model that can't write `null` writes instead.
+/// or category `"null"`, which a model that can't write `null` writes
+/// instead.
 fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
     if value.is_null() {
         return Some(Value::Null);
@@ -517,10 +518,14 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
         FieldType::Bool => value.as_bool().map(Value::from),
         FieldType::OneOf(variants) | FieldType::Level(variants) => {
             let got = value.as_str()?;
-            variants
-                .iter()
-                .find(|v| v.eq_ignore_ascii_case(got))
-                .map(|v| Value::from(v.clone()))
+            match variants.iter().find(|v| v.eq_ignore_ascii_case(got)) {
+                Some(v) => Some(Value::from(v.clone())),
+                // The schema's way for a category to say "not stated".
+                None => got
+                    .trim()
+                    .eq_ignore_ascii_case("null")
+                    .then_some(Value::Null),
+            }
         }
         FieldType::List(inner) => {
             let array = value.as_array()?;
