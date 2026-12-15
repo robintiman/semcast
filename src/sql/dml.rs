@@ -535,8 +535,9 @@ struct Target {
     /// as in Postgres, and the bare name may be another table's.
     aliased: bool,
     schema: SchemaRef,
-    /// Columns with a DEFAULT: an INSERT may leave them out.
-    defaulted: Vec<String>,
+    /// Columns with a DEFAULT, and its expression: an INSERT may leave
+    /// them out.
+    defaults: std::collections::HashMap<String, Expr>,
 }
 
 impl Target {
@@ -579,12 +580,15 @@ impl Target {
             reference,
             alias,
             aliased,
-            defaulted: provider
+            defaults: provider
                 .schema()
                 .fields()
                 .iter()
-                .filter(|f| provider.get_column_default(f.name()).is_some())
-                .map(|f| f.name().clone())
+                .filter_map(|f| {
+                    provider
+                        .get_column_default(f.name())
+                        .map(|default| (f.name().clone(), default.clone()))
+                })
                 .collect(),
             schema: provider.schema(),
         })
@@ -708,8 +712,13 @@ impl<'a> Scratch<'a> {
         schema: SchemaRef,
         batches: Vec<RecordBatch>,
     ) -> Result<String> {
-        let name = format!("{}_{what}", self.prefix);
         let table = MemTable::try_new(schema, vec![batches])?;
+        self.register_table(what, table)
+    }
+
+    /// Register `table` under a fresh name; that name, quoted for SQL.
+    fn register_table(&mut self, what: &str, table: MemTable) -> Result<String> {
+        let name = format!("{}_{what}", self.prefix);
         self.ctx.register_table(name.as_str(), Arc::new(table))?;
         self.names.push(name.clone());
         Ok(quote(&name))
@@ -794,9 +803,16 @@ async fn rewrite_rows(
     selection: Option<&str>,
     action: Action<'_>,
     repeats: Repeats,
+    inserting: Option<&Inserting>,
 ) -> Result<u64> {
     let mut scratch = Scratch::new(ctx);
     let (rows, read) = number_rows(ctx, target, &mut scratch).await?;
+    // Decided on the same rows the write-back checks are still there.
+    let inserted = match inserting {
+        Some(inserting) => insert_rows(ctx, target, &mut scratch, inserting, &rows).await?,
+        None => Vec::new(),
+    };
+    let inserted_count = inserted.iter().map(|b| b.num_rows() as u64).sum::<u64>();
     let alias = target.alias.to_string();
     let row = quote(ROW);
 
@@ -838,10 +854,30 @@ async fn rewrite_rows(
     }
     let matched = first_per_row(collect(ctx, &matching).await?, repeats)?;
     let count = matched.iter().map(|b| b.num_rows() as u64).sum::<u64>();
-    if count == 0 {
+    if count + inserted_count == 0 {
         return Ok(0);
     }
-    let matched_schema = matched[0].schema();
+    // Nothing matched (a MERGE that only inserts): every row stays.
+    let Some(matched_schema) = matched.first().map(|batch| batch.schema()) else {
+        let kept: Vec<String> = target
+            .schema
+            .fields()
+            .iter()
+            .map(|field| format!("n.{}", quote(field.name())))
+            .collect();
+        let kept = collect(
+            ctx,
+            &format!(
+                "SELECT {} FROM {rows} AS n ORDER BY n.{row}",
+                kept.join(", ")
+            ),
+        )
+        .await?;
+        let mut rebuilt = kept;
+        append_inserted(&mut rebuilt, inserted)?;
+        write_back(ctx, target, read, rebuilt).await?;
+        return Ok(inserted_count);
+    };
     let matches = scratch.register("matches", matched_schema, matched)?;
 
     let columns: Vec<String> = target
@@ -869,9 +905,68 @@ async fn rewrite_rows(
         rebuilt.push_str(&format!(" WHERE m.{row} IS NULL"));
     }
     rebuilt.push_str(&format!(" ORDER BY n.{row}"));
-    let rebuilt = collect(ctx, &rebuilt).await?;
+    let mut rebuilt = collect(ctx, &rebuilt).await?;
+    append_inserted(&mut rebuilt, inserted)?;
     write_back(ctx, target, read, rebuilt).await?;
-    Ok(count)
+    Ok(count + inserted_count)
+}
+
+/// The inserts land with the rest, in the same write, under its schema.
+fn append_inserted(rebuilt: &mut Vec<RecordBatch>, inserted: Vec<RecordBatch>) -> Result<()> {
+    for batch in inserted {
+        let schema = match rebuilt.first() {
+            Some(first) => first.schema(),
+            None => batch.schema(),
+        };
+        rebuilt.push(
+            RecordBatch::try_new(schema, batch.columns().to_vec())
+                .map_err(DataFusionError::from)?,
+        );
+    }
+    Ok(())
+}
+
+/// The rows a MERGE inserts: `select` with [`SNAPSHOT`] naming the
+/// target's rows as read, giving `columns`.
+struct Inserting {
+    select: String,
+    columns: Vec<String>,
+}
+
+/// Where [`Inserting::select`] reads the target's rows as read.
+const SNAPSHOT: &str = "__semcast_snapshot__";
+
+/// The full rows `inserting` adds to `target`, every column filled as an
+/// INSERT fills it (its DEFAULT, or NULL), checked before anything is
+/// written.
+async fn insert_rows(
+    ctx: &SessionContext,
+    target: &Target,
+    scratch: &mut Scratch<'_>,
+    inserting: &Inserting,
+    snapshot: &str,
+) -> Result<Vec<RecordBatch>> {
+    let batches = collect(ctx, &inserting.select.replace(SNAPSHOT, snapshot)).await?;
+    if batches.iter().all(|b| b.num_rows() == 0) {
+        return Ok(Vec::new());
+    }
+    check_inserts(target, &batches)?;
+    let given = scratch.register("inserts", batches[0].schema(), batches)?;
+    let filled = MemTable::try_new(Arc::clone(&target.schema), vec![vec![]])?
+        .with_column_defaults(target.defaults.clone());
+    let filled = scratch.register_table("filled", filled)?;
+    ctx.sql(&format!(
+        "INSERT INTO {filled} ({}) SELECT * FROM {given}",
+        inserting.columns.join(", ")
+    ))
+    .await?
+    .collect()
+    .await?;
+    Ok(ctx
+        .sql(&format!("SELECT * FROM {filled}"))
+        .await?
+        .collect()
+        .await?)
 }
 
 /// Keep each row number's first match only, or refuse a repeat.
@@ -1162,6 +1257,7 @@ async fn update_from(ctx: &SessionContext, update: ast::Update) -> Result<u64> {
         selection.as_deref(),
         Action::Update(&update.assignments),
         Repeats::FirstMatch,
+        None,
     )
     .await
 }
@@ -1197,6 +1293,7 @@ async fn delete_using(ctx: &SessionContext, delete: ast::Delete) -> Result<u64> 
         selection.as_deref(),
         Action::Delete,
         Repeats::FirstMatch,
+        None,
     )
     .await
 }
@@ -1210,7 +1307,7 @@ fn check_inserts(target: &Target, batches: &[RecordBatch]) -> Result<()> {
     let given = first.schema();
     for field in target.schema.fields() {
         let Ok(index) = given.index_of(field.name()) else {
-            if !field.is_nullable() && !target.defaulted.contains(field.name()) {
+            if !field.is_nullable() && !target.defaults.contains_key(field.name()) {
                 return Err(plan_error(format!(
                     "MERGE inserts no value for column {}, which can't be NULL",
                     field.name()
@@ -1277,7 +1374,6 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
 
     // Which source rows insert, decided before any row changes: an update
     // may change what the ON condition reads.
-    let mut scratch = Scratch::new(ctx);
     let mut inserts = None;
     if let Some(clause) = not_matched {
         let MergeAction::Insert(insert) = &clause.action else {
@@ -1335,68 +1431,52 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
             .map(|(value, column)| format!("{value} AS {column}"))
             .collect();
         let alias = &target.alias;
-        let name = &target.name;
-        let sql = format!(
-            "SELECT {} FROM {source} WHERE NOT EXISTS \
-             (SELECT 1 FROM {name} AS {alias} WHERE {on}){}",
-            selected.join(", "),
-            and(&clause.predicate),
-        );
-        let batches = collect(ctx, &sql).await?;
-        let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
-        if rows > 0 {
-            // Checked before anything is written: a MERGE whose inserts
-            // fail must not leave its updates behind.
-            check_inserts(&target, &batches)?;
-            let schema = batches[0].schema();
-            let table = scratch.register("inserts", schema, batches)?;
-            inserts = Some((table, columns, rows));
-        }
+        // Against the rows the write-back checks, and written with them:
+        // a row inserted meanwhile refuses the MERGE, not doubles a key.
+        inserts = Some(Inserting {
+            select: format!(
+                "SELECT {} FROM {source} WHERE NOT EXISTS \
+                 (SELECT 1 FROM {SNAPSHOT} AS {alias} WHERE {on}){}",
+                selected.join(", "),
+                and(&clause.predicate),
+            ),
+            columns,
+        });
     }
 
-    let mut count = 0;
-    if let Some(clause) = matched {
-        let selection = format!("({on}){}", and(&clause.predicate));
-        let from = format!(", {source}");
-        count += match &clause.action {
-            MergeAction::Update(update) => {
-                if update.update_predicate.is_some() || update.delete_predicate.is_some() {
-                    return Err(plan_error(SUBSET));
-                }
-                rewrite_rows(
-                    ctx,
-                    &target,
-                    &from,
-                    Some(&selection),
-                    Action::Update(&update.assignments),
-                    Repeats::Refuse,
-                )
-                .await?
+    // One read, one write: the matched rows' change and the inserts.
+    let from = format!(", {source}");
+    let Some(clause) = matched else {
+        return rewrite_rows(
+            ctx,
+            &target,
+            &from,
+            Some("false"),
+            Action::Update(&[]),
+            Repeats::Refuse,
+            inserts.as_ref(),
+        )
+        .await;
+    };
+    let selection = format!("({on}){}", and(&clause.predicate));
+    let action = match &clause.action {
+        MergeAction::Update(update) => {
+            if update.update_predicate.is_some() || update.delete_predicate.is_some() {
+                return Err(plan_error(SUBSET));
             }
-            MergeAction::Delete { .. } => {
-                rewrite_rows(
-                    ctx,
-                    &target,
-                    &from,
-                    Some(&selection),
-                    Action::Delete,
-                    Repeats::Refuse,
-                )
-                .await?
-            }
-            MergeAction::Insert(_) => return Err(plan_error(SUBSET)),
-        };
-    }
-    if let Some((table, columns, rows)) = inserts {
-        let name = &target.name;
-        ctx.sql(&format!(
-            "INSERT INTO {name} ({}) SELECT * FROM {table}",
-            columns.join(", ")
-        ))
-        .await?
-        .collect()
-        .await?;
-        count += rows;
-    }
-    Ok(count)
+            Action::Update(&update.assignments)
+        }
+        MergeAction::Delete { .. } => Action::Delete,
+        MergeAction::Insert(_) => return Err(plan_error(SUBSET)),
+    };
+    rewrite_rows(
+        ctx,
+        &target,
+        &from,
+        Some(&selection),
+        action,
+        Repeats::Refuse,
+        inserts.as_ref(),
+    )
+    .await
 }
