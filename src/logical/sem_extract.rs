@@ -37,6 +37,8 @@ pub struct SemExtractNode {
     /// row whose field the model failed on: set when a `WHERE` tests the fields, where a failed
     /// row's NULL would read as "not stated" and pass `IS NULL`.
     pub flag_failed: bool,
+    /// The fields the `WHERE` reads, each judged against the error ratio.
+    pub judged: Vec<String>,
 }
 
 impl SemExtractNode {
@@ -69,6 +71,7 @@ impl SemExtractNode {
             id,
             output_schema,
             flag_failed: false,
+            judged: Vec::new(),
         })
     }
 
@@ -94,6 +97,12 @@ impl SemExtractNode {
         }
         self.flag_failed = flag;
         Ok(self)
+    }
+
+    /// The fields the `WHERE` reads, judged against the error ratio.
+    pub fn judging(mut self, judged: Vec<String>) -> Self {
+        self.judged = judged;
+        self
     }
 
     /// The column true for a row whose `field` the model failed on, when
@@ -131,6 +140,7 @@ impl PartialEq for SemExtractNode {
             && self.target == other.target
             && self.id == other.id
             && self.flag_failed == other.flag_failed
+            && self.judged == other.judged
     }
 }
 
@@ -144,6 +154,7 @@ impl PartialOrd for SemExtractNode {
             &self.target,
             self.id,
             self.flag_failed,
+            &self.judged,
         )
             .partial_cmp(&(
                 &other.input,
@@ -151,6 +162,7 @@ impl PartialOrd for SemExtractNode {
                 &other.target,
                 other.id,
                 other.flag_failed,
+                &other.judged,
             ))
     }
 }
@@ -162,6 +174,7 @@ impl Hash for SemExtractNode {
         self.target.hash(state);
         self.id.hash(state);
         self.flag_failed.hash(state);
+        self.judged.hash(state);
     }
 }
 
@@ -211,6 +224,7 @@ impl UserDefinedLogicalNodeCore for SemExtractNode {
             self.id,
         )
         .and_then(|node| node.flagging_failed(self.flag_failed))
+        .map(|node| node.judging(self.judged.clone()))
         .map_err(Into::into)
     }
 }

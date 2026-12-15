@@ -764,3 +764,45 @@ async fn an_answered_sibling_stands_and_a_failing_field_fails_loudly() {
     let error = result.expect_err(sql).to_string();
     assert!(error.contains("failed"), "{error}");
 }
+
+/// Only the fields a WHERE reads are judged against the error ratio: a
+/// TOGETHER sibling it never reads failing everywhere doesn't fail it.
+#[tokio::test]
+async fn an_unread_sibling_failing_everywhere_is_not_judged() {
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    rows(
+        &ctx,
+        "CREATE TABLE many AS SELECT value AS id, 'text ' || value AS transcript
+         FROM generate_series(1, 12)",
+    )
+    .await;
+    let batches = rows(
+        &ctx,
+        "SELECT id FROM many WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 12);
+}
+
+/// NOT of an unknown branch is unknown, and three-valued logic decides the
+/// rest: NOT (unknown AND false) holds.
+#[tokio::test]
+async fn not_over_a_failed_branch_follows_three_valued_logic() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["nothing notable"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE NOT (CAST(transcript AS MeetingFacts).launch_stage = 'shipped' AND meeting_id = 1)",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+}

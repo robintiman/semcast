@@ -63,6 +63,8 @@ pub struct SemExtractExec {
     errors: Arc<ErrorTally>,
     /// Add a column true for a row the model failed on (it feeds a `WHERE`).
     flag_failed: bool,
+    /// The fields the `WHERE` reads, each judged against the error ratio.
+    judged: Vec<String>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -93,6 +95,7 @@ impl SemExtractExec {
             output_schema,
             errors: Arc::new(ErrorTally::new("SemExtractExec", DEFAULT_MAX_ERROR_RATIO)),
             flag_failed: false,
+            judged: Vec::new(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -131,6 +134,12 @@ impl SemExtractExec {
         }
         self.flag_failed = flag;
         Ok(self)
+    }
+
+    /// The fields the `WHERE` reads, judged against the error ratio.
+    pub fn judging(mut self, judged: Vec<String>) -> Self {
+        self.judged = judged;
+        self
     }
 }
 
@@ -189,7 +198,8 @@ impl ExecutionPlan for SemExtractExec {
                 Arc::clone(&self.cache),
             )?
             .with_max_error_ratio(self.errors.max_ratio())
-            .flagging_failed(self.flag_failed)?,
+            .flagging_failed(self.flag_failed)?
+            .judging(self.judged.clone()),
         ))
     }
 
@@ -213,6 +223,7 @@ impl ExecutionPlan for SemExtractExec {
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
             fields_failed: MetricBuilder::new(&self.metrics).counter("fields_failed", partition),
             flag_failed: self.flag_failed,
+            judged: self.judged.clone(),
             errors: Arc::clone(&self.errors),
         });
         let stream = input.and_then(move |batch| {
@@ -252,6 +263,7 @@ struct Extractor {
     rows_failed: Count,
     fields_failed: Count,
     flag_failed: bool,
+    judged: Vec<String>,
     errors: Arc<ErrorTally>,
 }
 
@@ -401,7 +413,6 @@ impl Extractor {
                 }));
                 continue;
             };
-            let mut partial = false;
             for &unit_idx in &pending_row.pending_units {
                 // Only the fields that failed read NULL; under a WHERE they
                 // are unknown, and every field answered stands.
@@ -413,14 +424,23 @@ impl Extractor {
                     &mut values,
                 );
                 for name in invalid {
-                    partial = true;
                     failed.entry(name).or_default().push(pending_row.row);
                 }
             }
-            // Under a WHERE a field failing on more than the error ratio of
-            // the rows fails the statement, as an outage does, rather than
-            // quietly filtering everything out.
-            if partial && self.flag_failed {
+        }
+        // Under a WHERE, a field it reads failing on more than the error
+        // ratio of the rows fails the statement, as an outage does, rather
+        // than quietly filtering everything out: each such field is judged
+        // on its own, whole-row failures included.
+        if self.flag_failed {
+            let whole = failures.len();
+            let worst = self
+                .judged
+                .iter()
+                .map(|field| failed.get(field).map_or(0, Vec::len))
+                .max()
+                .unwrap_or(0);
+            for _ in whole..worst {
                 failures.push("an answer field failed to validate".to_owned());
             }
         }

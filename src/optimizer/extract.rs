@@ -463,8 +463,16 @@ impl<'a> NodeBuilder<'a> {
                 let fields: Vec<&str> = group.fields.iter().map(String::as_str).collect();
                 group.full.pruned(&fields)?
             };
+            // The fields the query reads, not the siblings a TOGETHER unit
+            // brings along.
+            let judged: Vec<String> = if group.whole {
+                target.fields.iter().map(|f| f.name.clone()).collect()
+            } else {
+                group.fields.iter().cloned().collect()
+            };
             let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
-                .flagging_failed(self.flag_failed)?;
+                .flagging_failed(self.flag_failed)?
+                .judging(if self.flag_failed { judged } else { Vec::new() });
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -491,7 +499,12 @@ impl<'a> NodeBuilder<'a> {
                 together: vec![],
             };
             let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
-                .flagging_failed(self.flag_failed)?;
+                .flagging_failed(self.flag_failed)?
+                .judging(if self.flag_failed {
+                    vec![group.field.clone()]
+                } else {
+                    Vec::new()
+                });
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -563,11 +576,13 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
 /// for a row that node failed on: a failed row is dropped, as a `MEANS`
 /// filter drops it, unless another branch of an `OR` holds, as `MEANS`
 /// keeps it. A branch is an `AND` conjunct or an `OR` disjunct, split
-/// recursively; anything else (`NOT`, `CASE`, `COALESCE`, `IS NULL`) is
-/// unknown whole.
+/// recursively, through `NOT`; anything else (`CASE`, `COALESCE`,
+/// `IS NULL`) is unknown whole.
 fn unknown_if_failed(predicate: Expr, lookup: &[BuiltNode]) -> Expr {
     use datafusion::logical_expr::{BinaryExpr, Operator, when};
     match predicate {
+        // NOT of unknown is unknown: the branches below it decide.
+        Expr::Not(inner) => Expr::Not(Box::new(unknown_if_failed(*inner, lookup))),
         Expr::BinaryExpr(BinaryExpr { left, op, right })
             if matches!(op, Operator::And | Operator::Or) =>
         {
