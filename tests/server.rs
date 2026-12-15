@@ -1164,11 +1164,11 @@ async fn a_dbt_table_materialization_round_trips() {
     );
 }
 
-/// dbt's `delete+insert` incremental strategy emits a subquery predicate that
-/// DataFusion plans without the predicate — every row goes. The server must
-/// refuse it rather than empty the model.
+/// dbt's `delete+insert` incremental strategy deletes by a subquery, which
+/// DataFusion alone would drop, emptying the model: it deletes exactly the
+/// staged keys.
 #[tokio::test]
-async fn a_delete_that_would_empty_the_table_is_refused_over_the_wire() {
+async fn dbt_delete_insert_deletes_only_the_staged_keys_over_the_wire() {
     let (client, _) = connect(Arc::new(MockModel::default())).await;
 
     for setup in [
@@ -1178,22 +1178,22 @@ async fn a_delete_that_would_empty_the_table_is_refused_over_the_wire() {
         client.simple_query(setup).await.unwrap();
     }
 
-    let error = client
+    let messages = client
         .simple_query("DELETE FROM model_rows WHERE (id) IN (SELECT DISTINCT id FROM staging)")
         .await
-        .expect_err("the delete is refused");
-    let db_error = error.as_db_error().expect("server-side error");
+        .unwrap();
     assert!(
-        db_error.message().contains("subquery"),
-        "the error names the cause, got: {}",
-        db_error.message(),
+        messages
+            .iter()
+            .any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))),
+        "DELETE 1"
     );
 
     let rows = client
         .simple_query("SELECT id FROM model_rows ORDER BY id")
         .await
         .unwrap();
-    assert_eq!(single_column(&rows), vec!["1", "2", "3"]);
+    assert_eq!(single_column(&rows), vec!["2", "3"]);
 }
 
 /// dbt's incremental staging table is `TEMPORARY`, which semcast holds as a
@@ -1272,4 +1272,73 @@ async fn discard_temp_drops_the_connections_temporary_tables() {
         client.simple_query(discard).await.unwrap();
         assert!(!ctx.table_exist("staging").unwrap(), "{discard}");
     }
+}
+
+/// `UPDATE ... FROM`, `MERGE` and a `DELETE` settled before the table sees
+/// it answer as writes, with their counts, over the extended protocol too.
+#[tokio::test]
+async fn compat_dml_answers_as_a_write() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    client
+        .batch_execute(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name);
+             CREATE TABLE s AS SELECT * FROM (VALUES (2, 'B'), (3, 'C')) AS v(id, name)",
+        )
+        .await
+        .unwrap();
+    let changed = |sql: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .execute(sql, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        }
+    };
+    assert_eq!(
+        changed("UPDATE t SET name = s.name FROM s WHERE s.id = t.id").await,
+        1
+    );
+    assert_eq!(
+        changed(
+            "MERGE INTO t USING s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET name = s.name \
+             WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)"
+        )
+        .await,
+        2
+    );
+    assert_eq!(changed("DELETE FROM t WHERE false").await, 0);
+    let messages = client
+        .simple_query("UPDATE t SET name = s.name FROM s WHERE s.id = t.id")
+        .await
+        .unwrap();
+    assert!(
+        messages
+            .iter()
+            .all(|m| matches!(m, SimpleQueryMessage::CommandComplete(2))),
+        "a command, not rows"
+    );
+}
+
+/// A parameter of UPDATE ... FROM is described by the column it meets, so a
+/// client can bind a typed value.
+#[tokio::test]
+async fn compat_dml_parameters_are_typed() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    client
+        .batch_execute(
+            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name);
+             CREATE TABLE s AS SELECT * FROM (VALUES (2, 'B')) AS v(id, name)",
+        )
+        .await
+        .unwrap();
+    let changed = client
+        .execute(
+            "UPDATE t SET name = s.name FROM s WHERE s.id = t.id AND t.id = $1",
+            &[&2i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
 }

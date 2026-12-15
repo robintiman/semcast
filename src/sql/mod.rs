@@ -26,6 +26,7 @@ pub mod ddl;
 pub mod dialect;
 pub mod distinct;
 pub mod distinct_udf;
+pub mod dml;
 pub mod extract_udf;
 pub(crate) mod head;
 pub mod match_udf;

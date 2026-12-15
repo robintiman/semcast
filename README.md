@@ -886,10 +886,17 @@ from {{ ref('meetings') }}
 where transcript MEANS 'discussed launching offline sync in Atlas'
 ```
 
-Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
-(`append`), `docs generate`. Not yet: `snapshot` (DataFusion has no
-`UPDATE … FROM`), the `delete+insert` and `merge` incremental strategies (semcast refuses
-`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral,
+incremental (`append`, `delete+insert`, `merge`), and `docs generate`.
+`UPDATE … FROM` and `MERGE`
+rewrite the whole target table, so they cost a full read and write, and
+are refused if another statement wrote the table meanwhile;
+`MERGE` takes one `WHEN MATCHED` (`UPDATE`/`DELETE`) and one `WHEN NOT
+MATCHED` (`INSERT … VALUES`), as dbt writes it, and refuses a target row
+matched twice, as Postgres does. A write is refused, changing nothing, if
+the model fails on any row it reads: that row would be touched or spared by
+mistake. A `DELETE`/`UPDATE`
+subquery must not read the target's row (correlated). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it
 already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,
