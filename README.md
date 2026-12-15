@@ -697,7 +697,7 @@ re-planned against the new definition; one it breaks refuses the replace. A quer
 running when the type is replaced may fail on a field the new definition drops, or briefly
 not find a view being re-planned; a prepared statement reading the type must be prepared again.
 A view is re-planned from its text, as on a restart: one over a view redefined since reads the
-new definition (one over a table made again keeps its old plan). Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+new definition (one over a table made again, external or not, keeps its old plan). Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 

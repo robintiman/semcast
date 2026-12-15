@@ -18,7 +18,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::{MemTable, ViewTable};
+use datafusion::datasource::ViewTable;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{DdlStatement, Expr, LogicalPlan};
@@ -117,7 +117,7 @@ pub(crate) async fn plannable_views_using(
         // again under its name is another table, which the view, as
         // created, doesn't read.
         if let Ok(new) = replan(ctx, view).await
-            && same_sources(view.logical_plan(), new.logical_plan())?
+            && same_sources(ctx, view.logical_plan(), new.logical_plan())?
         {
             plannable.push(name);
         }
@@ -128,8 +128,9 @@ pub(crate) async fn plannable_views_using(
 /// Whether two plans read the same tables, in the same order: a view is
 /// read through (one may be inlined in one plan and a scan in the other),
 /// and semantic columns added since wrap the same table.
-fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
-    fn sources(plan: &LogicalPlan, out: &mut Vec<Arc<dyn TableProvider>>) -> crate::Result<()> {
+fn same_sources(ctx: &SessionContext, a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
+    type Source = (TableReference, Arc<dyn TableProvider>);
+    fn sources(plan: &LogicalPlan, out: &mut Vec<Source>) -> crate::Result<()> {
         let mut views = Vec::new();
         plan.apply_with_subqueries(|node| {
             if let LogicalPlan::TableScan(scan) = node {
@@ -142,7 +143,7 @@ fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
                 }
                 match provider.downcast_ref::<ViewTable>() {
                     Some(view) => views.push((out.len(), view.logical_plan().clone())),
-                    None => out.push(provider),
+                    None => out.push((scan.table_name.clone(), provider)),
                 }
             }
             Ok(TreeNodeRecursion::Continue)
@@ -158,36 +159,16 @@ fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
     let (mut left, mut right) = (Vec::new(), Vec::new());
     sources(a, &mut left)?;
     sources(b, &mut right)?;
-    // A path read directly (`FROM 'data.parquet'`) is a fresh table each
-    // time it is looked up: the same path is the same table.
-    // A table a statement made (in memory) is the same only as itself: one
-    // made again under its name is another. Anything else built afresh on
-    // each lookup (a table function, information_schema) is the same if it
-    // looks the same.
-    let made = |p: &Arc<dyn TableProvider>| p.downcast_ref::<MemTable>().is_some();
-    let same = |a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>| {
+    // A table registered under its name is the same only as itself: one
+    // made again under the name is another. A source built afresh on each
+    // lookup (a path read directly, a table function) is the same if it is
+    // looked up the same way and looks the same.
+    let same = |(a_name, a): &Source, (b_name, b): &Source| {
         Arc::ptr_eq(a, b)
-            || (!made(a)
-                && !made(b)
-                && a.downcast_ref::<datafusion::datasource::listing::ListingTable>()
-                    .is_none()
+            || (a_name == b_name
+                && !ctx.table_exist(a_name.clone()).unwrap_or(true)
                 && a.table_type() == b.table_type()
                 && a.schema() == b.schema())
-            || match (
-                a.downcast_ref::<datafusion::datasource::listing::ListingTable>(),
-                b.downcast_ref::<datafusion::datasource::listing::ListingTable>(),
-            ) {
-                (Some(a), Some(b)) => {
-                    let paths = |t: &datafusion::datasource::listing::ListingTable| {
-                        t.table_paths()
-                            .iter()
-                            .map(|p| p.as_str().to_owned())
-                            .collect::<Vec<_>>()
-                    };
-                    paths(a) == paths(b)
-                }
-                _ => false,
-            }
     };
     Ok(left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| same(a, b)))
 }
@@ -358,6 +339,11 @@ fn still_fits(view: &ViewTable, old: &SemanticType, new: &SemanticType) -> crate
                 broken = match field {
                     Some(field) => match (find(old, &field), find(new, &field)) {
                         (_, None) => Some(format!("it reads field {field}, which is gone")),
+                        // Planned against a definition before `old`: its
+                        // field's type is not known to match.
+                        (None, Some(_)) => Some(format!(
+                            "it reads field {field}, which the type had no longer; plan it again"
+                        )),
                         (Some(was), Some(now)) if was != now => Some(format!(
                             "its field {field} would change from {was} to {now}"
                         )),

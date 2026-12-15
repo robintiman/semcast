@@ -749,3 +749,72 @@ async fn a_view_over_a_table_function_follows_a_replaced_type() {
         &datafusion::arrow::datatypes::DataType::Int64
     );
 }
+
+/// An external table made again over the same file is another table: a
+/// view over the first keeps its plan.
+#[tokio::test]
+async fn a_view_over_a_remade_external_table_keeps_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.csv");
+    std::fs::write(&path, "id,body\n1,we shipped it\n").unwrap();
+    let ctx = semcast_context(json_mock());
+    let create = |columns: &str| {
+        format!(
+            "CREATE EXTERNAL TABLE notes ({columns}) STORED AS CSV LOCATION '{}' \
+             OPTIONS ('format.has_header' 'true')",
+            path.display()
+        )
+    };
+    rows(&ctx, &create("id INT, body TEXT")).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT *, CAST(body AS Ticket).stage AS stage FROM notes",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE notes").await;
+    rows(&ctx, &create("body TEXT, id INT")).await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'how far the launch got')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).name(),
+        "id",
+        "kept the first table's plan"
+    );
+}
+
+/// A stale view planned against an earlier definition of the type (dropped
+/// and defined again since) is refused rather than trusted.
+#[tokio::test]
+async fn a_stale_view_from_an_earlier_definition_refuses_a_replace() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    rows(&ctx, "DROP SEMANTIC TYPE Ticket").await;
+    rows(&ctx, "CREATE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')").await;
+    let replace =
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days', quote TEXT 'a line')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(error.contains("staged"), "{error}");
+}
