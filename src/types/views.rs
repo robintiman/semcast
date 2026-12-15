@@ -4,9 +4,12 @@
 //! the type's fields as they were; the extraction markers inside it look the
 //! type up again by name. So `CREATE OR REPLACE SEMANTIC TYPE` re-plans
 //! every view that reads the type, directly or through another view, from
-//! its SQL text, innermost first: the views then read the new definition
-//! now, as they would after a restart. A view that no longer plans (its
-//! field is gone) refuses the replace, and every view is put back.
+//! its SQL text, until a pass changes nothing (a view over a view copies
+//! its plan in): the views then read the new definition now, as they would
+//! after a restart. A view that no longer plans (its field is gone) refuses
+//! the replace, and every view is put back. A view whose text didn't plan
+//! before the replace either (its table dropped) keeps its plan, if that
+//! plan still fits the new type.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -40,6 +43,20 @@ struct Swap {
 }
 
 impl ReplannedViews {
+    /// `name` now holds `new` in place of `old`. Re-planned again, it keeps
+    /// the provider it had first, to restore.
+    fn record(
+        &mut self,
+        name: TableReference,
+        old: Arc<dyn TableProvider>,
+        new: Arc<dyn TableProvider>,
+    ) {
+        match self.swapped.iter_mut().find(|swap| swap.name == name) {
+            Some(swap) => swap.new = new,
+            None => self.swapped.push(Swap { name, old, new }),
+        }
+    }
+
     /// The catalog names (`catalog.schema.view`) re-planned, innermost first.
     pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
         self.swapped.iter().map(|swap| swap.name.to_string())
@@ -146,27 +163,91 @@ pub(crate) async fn replan_views_using(
 ) -> crate::Result<ReplannedViews> {
     let _alters = crate::semantic_column::ALTERS.lock().await;
     let mut replanned = ReplannedViews::default();
-    for (_, name, old) in dependents(ctx, type_name).await? {
-        if !plannable.contains(&name) {
-            continue;
-        }
-        let view = view_of(&old).expect("collected as a view");
-        let new = match replan(ctx, view).await.and_then(|new| rewrap(&old, new)) {
-            Ok(new) => new,
-            Err(error) => {
-                replanned.restore(ctx).await;
-                return Err(DataFusionError::Plan(format!(
-                    "view {name} reads semantic type {type_name}, and its text no longer \
-                     plans after the replace: {error}"
-                ))
-                .into());
-            }
-        };
-        if swap_if_current(ctx, &name, &old, Arc::clone(&new)).await {
-            replanned.swapped.push(Swap { name, old, new });
+    match replan_to_fixpoint(ctx, type_name, plannable, &mut replanned).await {
+        Ok(()) => Ok(replanned),
+        Err(error) => {
+            replanned.restore(ctx).await;
+            Err(error)
         }
     }
-    Ok(replanned)
+}
+
+/// Re-plan the views until a pass changes none of them. A view over a plain
+/// view copies that view's plan in when it is planned, so it must be planned
+/// after it; passes until nothing changes find that order whatever it is.
+async fn replan_to_fixpoint(
+    ctx: &SessionContext,
+    type_name: &str,
+    plannable: &[TableReference],
+    replanned: &mut ReplannedViews,
+) -> crate::Result<()> {
+    let mut last: Vec<(TableReference, String)> = Vec::new();
+    let views = dependents(ctx, type_name).await?.len();
+    for _ in 0..=views {
+        let mut this: Vec<(TableReference, String)> = Vec::new();
+        for (_, name, old) in dependents(ctx, type_name).await? {
+            let view = view_of(&old).expect("collected as a view");
+            if !plannable.contains(&name) {
+                // Its text didn't plan before the replace either: it keeps
+                // its plan, which must still fit the type.
+                if let Err(error) = still_fits(view) {
+                    return Err(DataFusionError::Plan(format!(
+                        "view {name} reads semantic type {type_name}, and the replace would \
+                         break it: {error}"
+                    ))
+                    .into());
+                }
+                continue;
+            }
+            let new = match replan(ctx, view).await {
+                Ok(new) => new,
+                Err(error) => {
+                    return Err(DataFusionError::Plan(format!(
+                        "view {name} reads semantic type {type_name}, and its text no longer \
+                         plans after the replace: {error}"
+                    ))
+                    .into());
+                }
+            };
+            this.push((
+                name.clone(),
+                new.logical_plan().display_indent_schema().to_string(),
+            ));
+            let new = rewrap(&old, new)?;
+            if swap_if_current(ctx, &name, &old, Arc::clone(&new)).await {
+                replanned.record(name, old, new);
+            }
+        }
+        if this == last {
+            return Ok(());
+        }
+        last = this;
+    }
+    Ok(())
+}
+
+/// Whether `view`'s own plan still fits the types as they are: its schema
+/// computed again is the schema it has.
+fn still_fits(view: &ViewTable) -> crate::Result<()> {
+    use datafusion::common::tree_node::Transformed;
+    let stored = view.logical_plan();
+    let recomputed = stored
+        .clone()
+        .transform_up(|node| Ok(Transformed::yes(node.recompute_schema()?)))?
+        .data;
+    let (was, now) = (stored.schema().as_arrow(), recomputed.schema().as_arrow());
+    for (was, now) in was.fields().iter().zip(now.fields()) {
+        if was.data_type() != now.data_type() {
+            return Err(DataFusionError::Plan(format!(
+                "its column {} would change from {} to {}",
+                was.name(),
+                was.data_type(),
+                now.data_type()
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// The view's plan, planned again from its SQL text and checked as

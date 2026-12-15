@@ -489,3 +489,70 @@ async fn a_view_stale_for_another_reason_does_not_block_a_replace() {
     let after = ctx.table_provider("over_copy").await.unwrap();
     assert!(std::sync::Arc::ptr_eq(&before, &after), "left as it was");
 }
+
+/// A view over a plain view copies that view's plan in: after a replace it
+/// is planned again after the inner one, whichever the catalog lists first.
+#[tokio::test]
+async fn a_view_over_a_view_follows_a_replaced_type() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW inner_v AS SELECT CAST(transcript AS Ticket).stage AS stage FROM meetings",
+    )
+    .await;
+    // Several outer views, so some are listed before the inner one.
+    for i in 0..6 {
+        rows(
+            &ctx,
+            &format!("CREATE VIEW outer_{i} AS SELECT * FROM inner_v"),
+        )
+        .await;
+    }
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    for name in std::iter::once("inner_v".to_owned()).chain((0..6).map(|i| format!("outer_{i}"))) {
+        let provider = ctx.table_provider(name.as_str()).await.unwrap();
+        let ty = provider.schema().field(0).data_type().clone();
+        assert!(ty.is_integer(), "{name}: {ty}");
+    }
+}
+
+/// A view whose text no longer plans keeps its plan, so a replace that
+/// would break that plan is refused.
+#[tokio::test]
+async fn a_replace_that_breaks_a_stale_view_is_refused() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW over_copy AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    for replace in [
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')",
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days', quote TEXT 'a line')",
+    ] {
+        let error = semcast::sql(&ctx, replace)
+            .await
+            .expect_err(replace)
+            .to_string();
+        assert!(
+            error.contains("over_copy") && error.contains("break"),
+            "{replace}: {error}"
+        );
+    }
+}
