@@ -399,8 +399,10 @@ impl Extractor {
                 );
             }
             // A field that failed to validate reads NULL, as a failed row's
-            // do, and counts as one.
-            if !all_valid {
+            // do. Under a WHERE the row is failed (unknown, and counted);
+            // in a SELECT list the other fields stand.
+            if !all_valid && self.flag_failed {
+                self.rows_failed.add(1);
                 failed_rows.push(pending_row.row);
                 failures.push("an answer field failed to validate".to_owned());
             }
