@@ -45,7 +45,8 @@ impl ExtractRewriteRule {
 }
 
 const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list, WHERE, \
-     HAVING and GROUP BY; wrap it in a subquery to join or sort on an extracted field";
+     HAVING and GROUP BY; to join or sort on an extracted field, or compare it with a subquery \
+     (IN, EXISTS) or another table's column, extract it in a subquery first";
 
 impl OptimizerRule for ExtractRewriteRule {
     fn name(&self) -> &str {
