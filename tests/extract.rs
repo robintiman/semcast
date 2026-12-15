@@ -631,3 +631,59 @@ async fn a_stale_view_is_checked_through_the_views_it_scans() {
         "{error}"
     );
 }
+
+/// A view whose table was made again keeps reading the table it was created
+/// over: a replace doesn't rebind it to the new one.
+#[tokio::test]
+async fn a_replace_does_not_rebind_a_view_to_a_new_table() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT *, CAST(transcript AS Ticket).stage AS stage FROM meetings",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE TABLE meetings AS SELECT 9 AS meeting_id, 'other' AS transcript, 1 AS extra",
+    )
+    .await;
+    let columns = |batches: &[datafusion::arrow::array::RecordBatch]| batches[0].num_columns();
+    let before = columns(&rows(&ctx, "SELECT * FROM staged").await);
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'how far the launch got')",
+    )
+    .await;
+    let after = columns(&rows(&ctx, "SELECT * FROM staged").await);
+    assert_eq!(before, after, "the view kept its table");
+}
+
+/// A replace that only changes a field name's case breaks a stale view
+/// reading the field by its old spelling: refused.
+#[tokio::test]
+async fn a_case_only_rename_is_checked_against_a_stale_view() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace = "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (\"Stage\" TEXT 'the launch stage')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(error.contains("staged"), "{error}");
+}

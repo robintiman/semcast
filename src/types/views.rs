@@ -113,11 +113,52 @@ pub(crate) async fn plannable_views_using(
     let mut plannable = Vec::new();
     for (_, name, provider) in dependents(ctx, type_name).await? {
         let view = view_of(&provider).expect("collected as a view");
-        if replan(ctx, view).await.is_ok() {
+        // It must also read what it reads now: a table dropped and made
+        // again under its name is another table, which the view, as
+        // created, doesn't read.
+        if let Ok(new) = replan(ctx, view).await
+            && same_sources(view.logical_plan(), new.logical_plan())?
+        {
             plannable.push(name);
         }
     }
     Ok(plannable)
+}
+
+/// Whether two plans read the same tables, in the same order: a view is
+/// read through (one may be inlined in one plan and a scan in the other),
+/// and semantic columns added since wrap the same table.
+fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
+    fn sources(plan: &LogicalPlan, out: &mut Vec<Arc<dyn TableProvider>>) -> crate::Result<()> {
+        let mut views = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                let mut provider = datafusion::datasource::source_as_provider(&scan.source)?;
+                while let Some(inner) = provider
+                    .downcast_ref::<SemanticColumnsTable>()
+                    .map(|table| Arc::clone(table.inner()))
+                {
+                    provider = inner;
+                }
+                match provider.downcast_ref::<ViewTable>() {
+                    Some(view) => views.push((out.len(), view.logical_plan().clone())),
+                    None => out.push(provider),
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        // Each view's tables where the view stood.
+        for (at, plan) in views.into_iter().rev() {
+            let mut inner = Vec::new();
+            sources(&plan, &mut inner)?;
+            out.splice(at..at, inner);
+        }
+        Ok(())
+    }
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    sources(a, &mut left)?;
+    sources(b, &mut right)?;
+    Ok(left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| Arc::ptr_eq(a, b)))
 }
 
 /// Every view reading `type_name`, innermost first, with its depth.
@@ -252,7 +293,7 @@ fn still_fits(view: &ViewTable, old: &SemanticType, new: &SemanticType) -> crate
     let find = |ty: &SemanticType, field: &str| {
         ty.fields
             .iter()
-            .find(|f| f.name.eq_ignore_ascii_case(field))
+            .find(|f| f.name == field)
             .map(|f| f.ty.clone())
     };
     let mut broken: Option<String> = None;
@@ -297,7 +338,7 @@ fn still_fits(view: &ViewTable, old: &SemanticType, new: &SemanticType) -> crate
                         let shape = |ty: &SemanticType| {
                             ty.fields
                                 .iter()
-                                .map(|f| (f.name.to_lowercase(), f.ty.clone()))
+                                .map(|f| (f.name.clone(), f.ty.clone()))
                                 .collect::<Vec<_>>()
                         };
                         (shape(old) != shape(new))
