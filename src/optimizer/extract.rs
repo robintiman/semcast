@@ -140,22 +140,9 @@ impl ExtractRewriteRule {
         };
         let mut builder = NodeBuilder::new(&self.registry);
         // A row the model failed on would test as NULL ("not stated") and
-        // pass `IS NULL`: it is dropped, as a MEANS filter drops it. Under
-        // OR another branch may hold, and the row is kept to be tested, as
-        // MEANS keeps it.
-        builder.drop_failed = !extracting.iter().any(|conjunct| {
-            conjunct
-                .exists(|e| {
-                    Ok(matches!(
-                        e,
-                        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr {
-                            op: datafusion::logical_expr::Operator::Or,
-                            ..
-                        })
-                    ))
-                })
-                .unwrap_or(true)
-        });
+        // pass `IS NULL`: the nodes flag it, and the condition treats it as
+        // unknown (see `unknown_if_failed`).
+        builder.flag_failed = true;
         for marker in &markers {
             builder.observe(marker)?;
         }
@@ -164,6 +151,7 @@ impl ExtractRewriteRule {
             .expect("a marker is in some conjunct")
             .transform(|e| replace_marker(e, &lookup))
             .map(|t| t.data)?;
+        let predicate = unknown_if_failed(predicate, &lookup);
         let columns = filter
             .input
             .schema()
@@ -364,7 +352,7 @@ struct NodeBuilder<'a> {
     named: Vec<NamedGroup>,
     inline: Vec<InlineGroup>,
     /// The nodes feed a `WHERE`: a row the model failed on is dropped.
-    drop_failed: bool,
+    flag_failed: bool,
 }
 
 struct NamedGroup {
@@ -388,11 +376,22 @@ impl<'a> NodeBuilder<'a> {
             registry,
             named: Vec::new(),
             inline: Vec::new(),
-            drop_failed: false,
+            flag_failed: false,
         }
     }
 
     fn observe(&mut self, marker: &Marker) -> Result<()> {
+        let source = match marker {
+            Marker::Struct { source, .. }
+            | Marker::Field { source, .. }
+            | Marker::Inline { source, .. } => source,
+        };
+        if contains_marker(source)? {
+            return plan_err!(
+                "typed extraction cannot read another extraction's answer; \
+                 extract it in a subquery and extract from the subquery's column"
+            );
+        }
         match marker {
             Marker::Struct { source, type_name } => {
                 self.named_group(source, type_name)?.whole = true;
@@ -465,7 +464,7 @@ impl<'a> NodeBuilder<'a> {
                 group.full.pruned(&fields)?
             };
             let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
-                .dropping_failed(self.drop_failed);
+                .flagging_failed(self.flag_failed)?;
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -492,7 +491,7 @@ impl<'a> NodeBuilder<'a> {
                 together: vec![],
             };
             let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
-                .dropping_failed(self.drop_failed);
+                .flagging_failed(self.flag_failed)?;
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -558,6 +557,50 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
         }
     };
     Ok(Transformed::yes(replacement))
+}
+
+/// `predicate`, with each branch reading a field of a node unknown (NULL)
+/// for a row that node failed on: a failed row is dropped, as a `MEANS`
+/// filter drops it, unless another branch of an `OR` holds, as `MEANS`
+/// keeps it. A branch is an `AND` conjunct or an `OR` disjunct, split
+/// recursively; anything else (`NOT`, `CASE`, `COALESCE`, `IS NULL`) is
+/// unknown whole.
+fn unknown_if_failed(predicate: Expr, lookup: &[BuiltNode]) -> Expr {
+    use datafusion::logical_expr::{BinaryExpr, Operator, when};
+    match predicate {
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(op, Operator::And | Operator::Or) =>
+        {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(unknown_if_failed(*left, lookup)),
+                op,
+                Box::new(unknown_if_failed(*right, lookup)),
+            ))
+        }
+        branch => {
+            let read = branch.column_refs();
+            let failed = lookup
+                .iter()
+                .filter(|node| {
+                    node.target
+                        .fields
+                        .iter()
+                        .any(|spec| read.contains(&node_column(node, &spec.name)))
+                })
+                .map(|node| {
+                    Expr::Column(datafusion::common::Column::new_unqualified(
+                        crate::logical::sem_extract::failed_column_name(node.id),
+                    ))
+                })
+                .reduce(Expr::or);
+            match failed {
+                None => branch,
+                Some(failed) => when(failed, lit(datafusion::common::ScalarValue::Boolean(None)))
+                    .otherwise(branch)
+                    .expect("one WHEN"),
+            }
+        }
+    }
 }
 
 fn named_node<'a>(

@@ -61,8 +61,8 @@ pub struct SemExtractExec {
     output_schema: SchemaRef,
     /// Failed rows across partitions; fails the statement past its cap.
     errors: Arc<ErrorTally>,
-    /// Drop a row the model failed on (it feeds a `WHERE`).
-    drop_failed: bool,
+    /// Add a column true for a row the model failed on (it feeds a `WHERE`).
+    flag_failed: bool,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -92,7 +92,7 @@ impl SemExtractExec {
             cache,
             output_schema,
             errors: Arc::new(ErrorTally::new("SemExtractExec", DEFAULT_MAX_ERROR_RATIO)),
-            drop_failed: false,
+            flag_failed: false,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -104,10 +104,31 @@ impl SemExtractExec {
         self
     }
 
-    /// Drop rows the model failed on, counted in `rows_dropped`.
-    pub fn dropping_failed(mut self, drop_failed: bool) -> Self {
-        self.drop_failed = drop_failed;
-        self
+    /// Add the failed-row column
+    /// ([`failed_column_name`](crate::logical::sem_extract::failed_column_name)).
+    pub fn flagging_failed(mut self, flag: bool) -> Result<Self> {
+        if flag && !self.flag_failed {
+            let mut fields: Vec<Field> = self
+                .output_schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone())
+                .collect();
+            fields.push(Field::new(
+                crate::logical::sem_extract::failed_column_name(self.id),
+                DataType::Boolean,
+                false,
+            ));
+            self.output_schema = Arc::new(Schema::new(fields));
+            self.properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&self.output_schema)),
+                self.input.output_partitioning().clone(),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+        }
+        self.flag_failed = flag;
+        Ok(self)
     }
 }
 
@@ -166,7 +187,7 @@ impl ExecutionPlan for SemExtractExec {
                 Arc::clone(&self.cache),
             )?
             .with_max_error_ratio(self.errors.max_ratio())
-            .dropping_failed(self.drop_failed),
+            .flagging_failed(self.flag_failed)?,
         ))
     }
 
@@ -189,8 +210,7 @@ impl ExecutionPlan for SemExtractExec {
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
             fields_failed: MetricBuilder::new(&self.metrics).counter("fields_failed", partition),
-            rows_dropped: MetricBuilder::new(&self.metrics).counter("rows_dropped", partition),
-            drop_failed: self.drop_failed,
+            flag_failed: self.flag_failed,
             errors: Arc::clone(&self.errors),
         });
         let stream = input.and_then(move |batch| {
@@ -229,8 +249,7 @@ struct Extractor {
     cache_hits: Count,
     rows_failed: Count,
     fields_failed: Count,
-    rows_dropped: Count,
-    drop_failed: bool,
+    flag_failed: bool,
     errors: Arc<ErrorTally>,
 }
 
@@ -379,9 +398,11 @@ impl Extractor {
                     &mut values,
                 );
             }
-            // A field that failed to validate reads NULL, as a failed row's do.
+            // A field that failed to validate reads NULL, as a failed row's
+            // do, and counts as one.
             if !all_valid {
                 failed_rows.push(pending_row.row);
+                failures.push("an answer field failed to validate".to_owned());
             }
         }
         // A budget stop fails the statement; what was answered is stored.
@@ -397,16 +418,18 @@ impl Extractor {
                 .expect("field initialized");
             columns.push(ScalarValue::iter_to_array(column)?);
         }
-        let output = RecordBatch::try_new(Arc::clone(&self.output_schema), columns)?;
-        if !self.drop_failed || failed_rows.is_empty() {
-            return Ok(output);
+        if self.flag_failed {
+            let mut failed = vec![false; rows];
+            for row in failed_rows {
+                failed[row] = true;
+            }
+            columns.push(Arc::new(datafusion::arrow::array::BooleanArray::from(
+                failed,
+            )));
         }
-        self.rows_dropped.add(failed_rows.len());
-        let keep: datafusion::arrow::array::BooleanArray = (0..output.num_rows())
-            .map(|row| Some(!failed_rows.contains(&row)))
-            .collect();
-        Ok(datafusion::arrow::compute::filter_record_batch(
-            &output, &keep,
+        Ok(RecordBatch::try_new(
+            Arc::clone(&self.output_schema),
+            columns,
         )?)
     }
 

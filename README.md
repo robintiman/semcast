@@ -715,8 +715,9 @@ Both work in the `SELECT` list, `WHERE`, `HAVING` and `GROUP BY` (not as a `ROLL
 key); to join or sort on an extracted field, extract it in a subquery. Each clause extracts on
 its own, so filtering on one field and selecting another costs a call per row for each; extract
 both in a subquery and filter outside it for one. A row the model fails on reads NULL in the
-`SELECT` list and groups with NULL, but a `WHERE` on its fields drops it, as a `MEANS` filter does
-(under `OR` it is kept for the other branches to decide).
+`SELECT` list and groups with NULL, but in a `WHERE` a condition on its fields is unknown, as a
+failed `MEANS` is: the row passes only if another `OR` branch holds. A partial answer counts as a
+failure.
 
 ```sql
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;

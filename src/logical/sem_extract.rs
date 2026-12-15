@@ -33,10 +33,10 @@ pub struct SemExtractNode {
     pub id: usize,
     /// Input schema plus one column per extracted field.
     pub output_schema: DFSchemaRef,
-    /// Drop a row the model failed on instead of passing it on with NULL
-    /// fields: set when a `WHERE` tests the fields, where NULL would read as
-    /// "not stated" and pass `IS NULL`.
-    pub drop_failed: bool,
+    /// Add a boolean column ([`failed_column_name`]), true for a row the
+    /// model failed on: set when a `WHERE` tests the fields, where a failed
+    /// row's NULL would read as "not stated" and pass `IS NULL`.
+    pub flag_failed: bool,
 }
 
 impl SemExtractNode {
@@ -68,14 +68,35 @@ impl SemExtractNode {
             target,
             id,
             output_schema,
-            drop_failed: false,
+            flag_failed: false,
         })
     }
 
-    /// The node, dropping rows the model failed on.
-    pub fn dropping_failed(mut self, drop_failed: bool) -> Self {
-        self.drop_failed = drop_failed;
-        self
+    /// The node, with the failed-row column when `flag` is set.
+    pub fn flagging_failed(mut self, flag: bool) -> crate::Result<Self> {
+        if flag && !self.flag_failed {
+            let mut qualified: Vec<(Option<TableReference>, Arc<Field>)> = self
+                .output_schema
+                .iter()
+                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+                .collect();
+            qualified.push((
+                None,
+                Arc::new(Field::new(
+                    failed_column_name(self.id),
+                    datafusion::arrow::datatypes::DataType::Boolean,
+                    false,
+                )),
+            ));
+            self.output_schema = Arc::new(DFSchema::new_with_metadata(qualified, HashMap::new())?);
+        }
+        self.flag_failed = flag;
+        Ok(self)
+    }
+
+    /// The column true for a row the model failed on, when flagged.
+    pub fn failed_column(&self) -> Column {
+        Column::new_unqualified(failed_column_name(self.id))
     }
 
     /// The output column carrying `field`, as an (unqualified) column
@@ -91,6 +112,11 @@ pub fn output_column_name(id: usize, field: &str) -> String {
     format!("__sem_{id}_{field}")
 }
 
+/// The failed-row column's name: `#` is in no field name.
+pub fn failed_column_name(id: usize) -> String {
+    format!("__sem_{id}#failed")
+}
+
 // `output_schema` and `id` are derived from the other fields plus construction
 // order, so comparisons key on input/source/target — standard for
 // schema-carrying extension nodes.
@@ -100,7 +126,7 @@ impl PartialEq for SemExtractNode {
             && self.source == other.source
             && self.target == other.target
             && self.id == other.id
-            && self.drop_failed == other.drop_failed
+            && self.flag_failed == other.flag_failed
     }
 }
 
@@ -113,14 +139,14 @@ impl PartialOrd for SemExtractNode {
             &self.source,
             &self.target,
             self.id,
-            self.drop_failed,
+            self.flag_failed,
         )
             .partial_cmp(&(
                 &other.input,
                 &other.source,
                 &other.target,
                 other.id,
-                other.drop_failed,
+                other.flag_failed,
             ))
     }
 }
@@ -131,7 +157,7 @@ impl Hash for SemExtractNode {
         self.source.hash(state);
         self.target.hash(state);
         self.id.hash(state);
-        self.drop_failed.hash(state);
+        self.flag_failed.hash(state);
     }
 }
 
@@ -180,7 +206,7 @@ impl UserDefinedLogicalNodeCore for SemExtractNode {
             self.target.clone(),
             self.id,
         )
-        .map(|node| node.dropping_failed(self.drop_failed))
+        .and_then(|node| node.flagging_failed(self.flag_failed))
         .map_err(Into::into)
     }
 }

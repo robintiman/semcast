@@ -541,7 +541,7 @@ impl ExtensionPlanner for SemcastExtensionPlanner {
                     Arc::clone(&self.cache),
                 )?
                 .with_max_error_ratio(self.max_error_ratio)
-                .dropping_failed(extract.drop_failed),
+                .flagging_failed(extract.flag_failed)?,
             )));
         }
         Ok(None)

@@ -647,3 +647,57 @@ async fn a_failed_row_is_kept_under_or_and_a_partial_answer_drops() {
     .await;
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
 }
+
+/// Under OR a failed row's branch is unknown, not "not stated": it passes
+/// only when another branch holds.
+#[tokio::test]
+async fn a_failed_row_is_unknown_under_or() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    for sql in [
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL OR meeting_id = 2
+         ORDER BY meeting_id",
+        "SELECT meeting_id FROM meetings
+         WHERE COALESCE(CAST(transcript AS MeetingFacts).stage_quote, '?') = '?' OR meeting_id = 2
+         ORDER BY meeting_id",
+    ] {
+        let batches = rows(&ctx, sql).await;
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [2, 3], "{sql}");
+    }
+}
+
+/// Extracting from an extraction's answer is refused, not a planner panic.
+#[tokio::test]
+async fn nested_extraction_is_refused() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    for sql in [
+        "SELECT EXTRACT(tone TEXT 'the tone' FROM CAST(transcript AS MeetingFacts).stage_quote) FROM meetings",
+        "SELECT count(*) FROM meetings
+         GROUP BY MEANING OF CAST(transcript AS MeetingFacts).stage_quote FOR 'the tone'",
+    ] {
+        let result = async {
+            let df = semcast::sql(&ctx, sql).await?;
+            df.collect().await.map_err(semcast::SemcastError::from)
+        }
+        .await;
+        let error = result.expect_err(sql).to_string();
+        assert!(error.contains("another extraction"), "{sql}: {error}");
+    }
+}
