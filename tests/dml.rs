@@ -1,0 +1,189 @@
+//! The DML dbt sends that DataFusion can't run on its own: `DELETE` with an
+//! `IN (SELECT ...)` (the `delete+insert` incremental), `UPDATE ... FROM`
+//! (snapshots) and `MERGE` (the `merge` incremental).
+
+use std::sync::Arc;
+
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::execution::context::SessionContext;
+use semcast::model::MockModel;
+use semcast::semcast_context;
+
+async fn run(ctx: &SessionContext, sql: &str) -> String {
+    let batches = semcast::sql(ctx, sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    pretty_format_batches(&batches).unwrap().to_string()
+}
+
+async fn tables() -> SessionContext {
+    let ctx = semcast_context(Arc::new(MockModel::default()));
+    run(
+        &ctx,
+        "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS v(id, name)",
+    )
+    .await;
+    run(
+        &ctx,
+        "CREATE TABLE s AS SELECT * FROM (VALUES (2, 'B'), (4, 'D')) AS v(id, name)",
+    )
+    .await;
+    ctx
+}
+
+async fn rows(ctx: &SessionContext) -> String {
+    run(ctx, "SELECT id, name FROM t ORDER BY id").await
+}
+
+#[tokio::test]
+async fn delete_with_an_uncorrelated_subquery() {
+    let ctx = tables().await;
+    // dbt's delete+insert, as it writes it.
+    run(
+        &ctx,
+        "delete from t as DBT_INTERNAL_DEST where (id) in (select distinct id from s as DBT_INTERNAL_SOURCE)",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(!out.contains("| 2  |") && out.contains("| 3  |"), "{out}");
+    // Nothing to delete is no error, and NOT IN keeps the rest.
+    run(
+        &ctx,
+        "DELETE FROM t WHERE id IN (SELECT id FROM s WHERE id > 100)",
+    )
+    .await;
+    run(&ctx, "DELETE FROM t WHERE id NOT IN (SELECT id - 1 FROM s)").await;
+    let out = rows(&ctx).await;
+    assert!(out.contains("| 1  |") && out.contains("| 3  |"), "{out}");
+}
+
+#[tokio::test]
+async fn a_correlated_subquery_is_still_refused() {
+    let ctx = tables().await;
+    let err = semcast::sql(
+        &ctx,
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.id)",
+    )
+    .await
+    .expect_err("correlated")
+    .to_string();
+    assert!(err.contains("correlated subquery"), "{err}");
+}
+
+#[tokio::test]
+async fn update_from_sets_matched_rows() {
+    let ctx = tables().await;
+    // dbt's snapshot update, with the target fully qualified.
+    let out = run(
+        &ctx,
+        "update \"datafusion\".\"public\".\"t\" set name = SRC.name from s as SRC \
+         where SRC.id::text = \"datafusion\".\"public\".\"t\".id::text \
+         and \"datafusion\".\"public\".\"t\".name is not null",
+    )
+    .await;
+    assert!(out.contains("| 1     |"), "one row updated: {out}");
+    let out = rows(&ctx).await;
+    assert!(out.contains("| 2  | B    |"), "{out}");
+    assert!(
+        out.contains("| 1  | a    |") && out.contains("| 3  | c    |"),
+        "{out}"
+    );
+    // An alias works too, and so does a computed value cast to the column.
+    run(
+        &ctx,
+        "UPDATE t AS x SET id = s.id * 10 FROM s WHERE s.name = upper(x.name)",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(out.contains("| 20 | B    |"), "{out}");
+}
+
+#[tokio::test]
+async fn merge_updates_matches_and_inserts_the_rest() {
+    let ctx = tables().await;
+    // dbt's merge incremental, as it writes it.
+    let out = run(
+        &ctx,
+        "merge into t as DBT_INTERNAL_DEST using s as DBT_INTERNAL_SOURCE \
+         on (DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id) \
+         when matched then update set \"name\" = DBT_INTERNAL_SOURCE.\"name\" \
+         when not matched then insert (\"id\", \"name\") \
+         values (DBT_INTERNAL_SOURCE.\"id\", DBT_INTERNAL_SOURCE.\"name\")",
+    )
+    .await;
+    assert!(out.contains("| 2     |"), "one update, one insert: {out}");
+    let out = rows(&ctx).await;
+    for row in [
+        "| 1  | a    |",
+        "| 2  | B    |",
+        "| 3  | c    |",
+        "| 4  | D    |",
+    ] {
+        assert!(out.contains(row), "{row}: {out}");
+    }
+    run(
+        &ctx,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.name = 'D' THEN DELETE",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(
+        !out.contains("| 4  |") && out.contains("| 2  | B    |"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn a_view_over_an_updated_table_sees_the_update() {
+    let ctx = tables().await;
+    run(&ctx, "CREATE VIEW v AS SELECT name FROM t WHERE id = 2").await;
+    run(&ctx, "UPDATE t SET name = s.name FROM s WHERE s.id = t.id").await;
+    let out = run(&ctx, "SELECT name FROM v").await;
+    assert!(
+        out.contains("| B    |"),
+        "the table is written in place: {out}"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_merge_clauses_are_refused() {
+    let ctx = tables().await;
+    let err = semcast::sql(
+        &ctx,
+        "MERGE INTO t USING s ON t.id = s.id \
+         WHEN MATCHED AND s.id = 2 THEN UPDATE SET name = 'x' \
+         WHEN MATCHED THEN DELETE",
+    )
+    .await
+    .expect_err("two WHEN MATCHED")
+    .to_string();
+    assert!(err.contains("MERGE supports"), "{err}");
+}
+
+/// A condition that names no column is settled before the table sees the
+/// statement: DataFusion hands a table only conditions on its columns, so
+/// a constant one would otherwise vanish and the statement touch every row.
+#[tokio::test]
+async fn a_constant_condition_is_honored() {
+    let ctx = tables().await;
+    for sql in [
+        "DELETE FROM t WHERE false",
+        "DELETE FROM t WHERE 1 = 0",
+        "DELETE FROM t WHERE id = 1 AND false",
+        "DELETE FROM t WHERE NULL",
+        "UPDATE t SET name = 'z' WHERE false",
+        "UPDATE t SET name = 'z' WHERE id = 1 AND 1 = 2",
+    ] {
+        run(&ctx, sql).await;
+        let out = rows(&ctx).await;
+        for row in ["| 1  | a    |", "| 2  | b    |", "| 3  | c    |"] {
+            assert!(out.contains(row), "{sql}: {out}");
+        }
+    }
+    run(&ctx, "DELETE FROM t WHERE id = 1 AND true").await;
+    let out = rows(&ctx).await;
+    assert!(!out.contains("| 1  |") && out.contains("| 2  |"), "{out}");
+}

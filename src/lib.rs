@@ -120,6 +120,9 @@ pub(crate) async fn run_sql(
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
     match plan(ctx, text).await? {
+        // Boxed, as everything run_sql awaits that plans or runs a query:
+        // nested in its future, the type makes rustc's checks crawl.
+        Planned::CompatDml(dml) => Box::pin(sql::dml::execute(ctx, dml)).await,
         Planned::Rename(rename) => {
             catalog::rename_relation(ctx, &rename).await?;
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
@@ -167,6 +170,13 @@ pub(crate) async fn run_sql(
                 }
                 return catalog::execute_ddl(ctx, plan, text, record).await;
             }
+            // An uncorrelated subquery has one answer: ask it first, so the
+            // table gets the predicate as literals it can apply.
+            let plan = Box::pin(sql::dml::resolve_subqueries(ctx, plan)).await?;
+            let Some(plan) = Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+            else {
+                return sql::dml::count_frame(ctx, 0);
+            };
             reject_semantic_dml(&plan)?;
             let frame = ctx.execute_logical_plan(plan).await?;
             // The statement's own cap rides its own copy of the session
@@ -192,6 +202,9 @@ pub(crate) enum Planned {
     /// `CREATE SEMANTIC ...` and friends: semcast syntax that is executed,
     /// never planned.
     SemanticDdl(sql::ddl::SemanticDdl, sql::recall::TrailingClauses),
+    /// `UPDATE ... FROM` and `MERGE`, which DataFusion can't plan: run by
+    /// [`sql::dml`] in steps.
+    CompatDml(sql::dml::CompatDml),
     /// `ALTER TABLE .. RENAME TO ..`, which DataFusion has no plan for:
     /// semcast rebinds the provider ([`catalog::rename_relation`]).
     Rename(sql::rename::RenameTable),
@@ -236,6 +249,15 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
+    if let Some(dml) = sql::dml::take(&statement) {
+        if clauses != sql::recall::TrailingClauses::default() {
+            return Err(DataFusionError::Plan(
+                "UPDATE ... FROM and MERGE take no WITH clauses".to_owned(),
+            )
+            .into());
+        }
+        return Ok(Planned::CompatDml(dml));
+    }
     // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
     // the plan for `run_sql` to build the table (`sql::compat`).
     let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
@@ -569,9 +591,9 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                 })?;
                 if subquery {
                     refusal = Some(format!(
-                        "{op} cannot use a subquery: DataFusion drops subquery \
-                         predicates from {op}, so it would affect every row. Keep the \
-                         other rows instead: CREATE TABLE <new> AS SELECT * FROM \
+                        "{op} cannot use a correlated subquery: DataFusion drops \
+                         subquery predicates from {op}, so it would affect every row. Keep \
+                         the other rows instead: CREATE TABLE <new> AS SELECT * FROM \
                          <table> WHERE <key> NOT IN (SELECT ...)"
                     ));
                     return Ok(TreeNodeRecursion::Stop);

@@ -1,0 +1,780 @@
+//! The DML dbt sends that DataFusion can't run: `DELETE`/`UPDATE` whose
+//! predicate holds a subquery (dbt's `delete+insert` incremental),
+//! `UPDATE ... FROM` (snapshots) and `MERGE` (the `merge` incremental).
+//!
+//! DataFusion hands a table's `delete_from`/`update` only plain filters, so
+//! a subquery predicate would reach the table as nothing and touch every
+//! row. An uncorrelated subquery has one answer for the whole statement:
+//! it is run first and its answer written into the plan as literals
+//! ([`resolve_subqueries`]), and the statement is then an ordinary one.
+//!
+//! `UPDATE ... FROM` and `MERGE` join the target to other tables, which no
+//! table provider can do in place. So the target's rows are numbered, the
+//! join finds the rows each statement touches and what they become, and
+//! the table is written back whole, through the same provider (`DELETE`
+//! then `INSERT`), so whatever holds it (views, a connection that owns it
+//! as a temporary table) still does. Like any semcast run, it is not a
+//! transaction: a statement that fails midway leaves what it did.
+
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt64Array};
+use datafusion::arrow::compute::filter_record_batch;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{ScalarValue, TableReference};
+use datafusion::dataframe::DataFrame;
+use datafusion::datasource::MemTable;
+use datafusion::error::DataFusionError;
+use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::expr::{Exists, InList, InSubquery};
+use datafusion::logical_expr::{Expr, LogicalPlan, Subquery, lit};
+use datafusion::sql::sqlparser::ast::{
+    self, Assignment, AssignmentTarget, Ident, MergeAction, MergeClauseKind, MergeInsertKind,
+    ObjectName, TableFactor, TableWithJoins, UpdateTableFromKind, VisitMut, VisitorMut,
+};
+
+use crate::Result;
+
+/// A statement this module runs itself, in place of planning it.
+#[derive(Debug, Clone)]
+pub enum CompatDml {
+    /// `UPDATE target SET ... FROM ... [WHERE ...]`
+    UpdateFrom(Box<ast::Update>),
+    /// `MERGE INTO target USING source ON ... WHEN ...`
+    Merge(Box<ast::Merge>),
+}
+
+/// The statement, if it is one DataFusion can't run and this module can.
+pub fn take(statement: &datafusion::sql::parser::Statement) -> Option<CompatDml> {
+    let datafusion::sql::parser::Statement::Statement(inner) = statement else {
+        return None;
+    };
+    match inner.as_ref() {
+        ast::Statement::Update(update) if update.from.is_some() => {
+            Some(CompatDml::UpdateFrom(Box::new(update.clone())))
+        }
+        ast::Statement::Merge(merge) => Some(CompatDml::Merge(Box::new(merge.clone()))),
+        _ => None,
+    }
+}
+
+fn plan_error(message: impl Into<String>) -> crate::SemcastError {
+    DataFusionError::Plan(message.into()).into()
+}
+
+/// Run `dml`; one row, the count of rows it wrote, as DataFusion's DML
+/// reports it.
+pub async fn execute(ctx: &SessionContext, dml: CompatDml) -> Result<DataFrame> {
+    let count = match dml {
+        CompatDml::UpdateFrom(update) => update_from(ctx, *update).await?,
+        CompatDml::Merge(merge) => merge_into(ctx, *merge).await?,
+    };
+    count_frame(ctx, count)
+}
+
+/// One row, `count`: what a DML statement reports.
+pub fn count_frame(ctx: &SessionContext, count: u64) -> Result<DataFrame> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "count",
+        DataType::UInt64,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(UInt64Array::from(vec![count])) as ArrayRef],
+    )
+    .map_err(DataFusionError::from)?;
+    Ok(ctx.read_batch(batch)?)
+}
+
+// ---------------------------------------------------------------- subqueries
+
+/// Write every uncorrelated subquery in a `DELETE`/`UPDATE` predicate into
+/// `plan` as its answer: `x IN (SELECT ...)` as a literal list, `EXISTS`
+/// as a boolean, a scalar subquery as its value. Correlated ones stay, and
+/// are refused as before. Other plans are returned unchanged.
+pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::WriteOp;
+    if !matches!(&plan, LogicalPlan::Dml(dml) if matches!(dml.op, WriteOp::Delete | WriteOp::Update))
+    {
+        return Ok(plan);
+    }
+    // Async can't run inside a tree rewrite: collect, answer, then rewrite.
+    let mut subqueries: Vec<Subquery> = Vec::new();
+    plan.apply(|node| {
+        for expr in node.expressions() {
+            expr.apply(|e| {
+                let subquery = match e {
+                    Expr::InSubquery(InSubquery { subquery, .. })
+                    | Expr::Exists(Exists { subquery, .. })
+                    | Expr::ScalarSubquery(subquery) => subquery,
+                    _ => return Ok(TreeNodeRecursion::Continue),
+                };
+                if subquery.outer_ref_columns.is_empty() && !subqueries.contains(subquery) {
+                    subqueries.push(subquery.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if subqueries.is_empty() {
+        return Ok(plan);
+    }
+    let mut answers: Vec<(Subquery, Vec<ScalarValue>)> = Vec::with_capacity(subqueries.len());
+    for subquery in subqueries {
+        let batches = ctx
+            .execute_logical_plan(subquery.subquery.as_ref().clone())
+            .await?
+            .collect()
+            .await?;
+        let mut values = Vec::new();
+        for batch in &batches {
+            if batch.num_columns() != 1 {
+                return Err(plan_error(
+                    "a subquery in DELETE or UPDATE must return one column",
+                ));
+            }
+            for row in 0..batch.num_rows() {
+                values.push(ScalarValue::try_from_array(batch.column(0), row)?);
+            }
+        }
+        answers.push((subquery, values));
+    }
+    let answer = |subquery: &Subquery| {
+        answers
+            .iter()
+            .find(|(asked, _)| asked == subquery)
+            .map(|(_, values)| values.clone())
+    };
+    let rewritten = plan.transform_up(|node| {
+        node.map_expressions(|expr| {
+            expr.transform_up(|e| {
+                let replacement = match &e {
+                    Expr::InSubquery(InSubquery {
+                        expr,
+                        subquery,
+                        negated,
+                    }) => answer(subquery).map(|values| {
+                        if values.is_empty() {
+                            // `x IN ()` is false and `x NOT IN ()` true,
+                            // even for a NULL `x`.
+                            lit(*negated)
+                        } else {
+                            Expr::InList(InList::new(
+                                expr.clone(),
+                                values.into_iter().map(lit).collect(),
+                                *negated,
+                            ))
+                        }
+                    }),
+                    Expr::Exists(Exists { subquery, negated }) => {
+                        answer(subquery).map(|values| lit(values.is_empty() == *negated))
+                    }
+                    Expr::ScalarSubquery(subquery) => match answer(subquery) {
+                        Some(values) if values.len() > 1 => {
+                            return Err(DataFusionError::Plan(
+                                "a scalar subquery in DELETE or UPDATE returned more than \
+                                 one row"
+                                    .to_owned(),
+                            ));
+                        }
+                        Some(values) => Some(match values.into_iter().next() {
+                            Some(value) => lit(value),
+                            None => {
+                                let ty = subquery.subquery.schema().field(0).data_type().clone();
+                                lit(ScalarValue::try_from(&ty)?)
+                            }
+                        }),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                Ok(match replacement {
+                    Some(replacement) => Transformed::yes(replacement),
+                    None => Transformed::no(e),
+                })
+            })
+        })
+    })?;
+    Ok(rewritten.data)
+}
+
+// ------------------------------------------------------- constant conditions
+
+/// Settle the conditions of a `DELETE`/`UPDATE` that name no column. A
+/// table gets only conditions on its own columns (DataFusion's
+/// `extract_dml_filters`), so a constant one would be dropped and the
+/// statement would touch every row: `DELETE FROM t WHERE false` empties
+/// `t`. A true one is dropped here; a false or NULL one means the
+/// statement touches nothing, and `None` is returned. Other plans are
+/// returned unchanged.
+pub async fn settle_constant_conditions(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+) -> Result<Option<LogicalPlan>> {
+    use datafusion::logical_expr::utils::{conjunction, split_conjunction};
+    use datafusion::logical_expr::{Filter, LogicalPlanBuilder, WriteOp};
+    let LogicalPlan::Dml(dml) = &plan else {
+        return Ok(Some(plan));
+    };
+    if !matches!(dml.op, WriteOp::Delete | WriteOp::Update) {
+        return Ok(Some(plan));
+    }
+    // The statement's one condition: a Filter, under UPDATE's assignments.
+    let mut filter = None;
+    plan.apply(|node| {
+        if let LogicalPlan::Filter(found) = node {
+            filter = Some(found.clone());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let Some(filter) = filter else {
+        return Ok(Some(plan));
+    };
+    let mut kept = Vec::new();
+    let mut settled = false;
+    for condition in split_conjunction(&filter.predicate) {
+        let subquery = condition.exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
+            ))
+        })?;
+        if subquery || !condition.column_refs().is_empty() {
+            kept.push(condition.clone());
+            continue;
+        }
+        settled = true;
+        let batches = DataFrame::new(
+            ctx.state(),
+            LogicalPlanBuilder::empty(true)
+                .project(vec![condition.clone().alias("holds")])?
+                .build()?,
+        )
+        .collect()
+        .await?;
+        let holds = batches
+            .first()
+            .filter(|batch| batch.num_rows() == 1)
+            .and_then(|batch| batch.column(0).as_any().downcast_ref::<BooleanArray>())
+            .is_some_and(|holds| holds.is_valid(0) && holds.value(0));
+        if !holds {
+            return Ok(None);
+        }
+    }
+    if !settled {
+        return Ok(Some(plan));
+    }
+    let rewritten = plan.transform_down(|node| match node {
+        LogicalPlan::Filter(found) if found == filter => Ok(Transformed::new(
+            match conjunction(kept.clone()) {
+                Some(predicate) => LogicalPlan::Filter(Filter::try_new(predicate, found.input)?),
+                None => Arc::unwrap_or_clone(found.input),
+            },
+            true,
+            TreeNodeRecursion::Stop,
+        )),
+        other => Ok(Transformed::no(other)),
+    })?;
+    Ok(Some(rewritten.data))
+}
+
+// ------------------------------------------------------------- the target
+
+/// Where a statement writes, and the name its other clauses call it by.
+struct Target {
+    /// As written, for SQL text.
+    name: ObjectName,
+    reference: TableReference,
+    /// The alias, or else the last part of the name.
+    alias: Ident,
+    schema: SchemaRef,
+}
+
+impl Target {
+    async fn resolve(ctx: &SessionContext, factor: &TableFactor) -> Result<Self> {
+        let TableFactor::Table { name, alias, .. } = factor else {
+            return Err(plan_error("the target of UPDATE or MERGE must be a table"));
+        };
+        let reference = object_reference(name)?;
+        let provider = ctx.table_provider(reference.clone()).await?;
+        if provider
+            .downcast_ref::<crate::semantic_column::SemanticColumnsTable>()
+            .is_some()
+        {
+            return Err(plan_error(format!(
+                "{name} has semantic columns, which are computed, not stored: \
+                 UPDATE ... FROM and MERGE can't write it"
+            )));
+        }
+        let alias = match alias {
+            Some(alias) => alias.name.clone(),
+            None => name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .cloned()
+                .ok_or_else(|| plan_error(format!("{name} is not a table name")))?,
+        };
+        Ok(Self {
+            name: name.clone(),
+            reference,
+            alias,
+            schema: provider.schema(),
+        })
+    }
+
+    /// The parts a qualified column can name this table by: the alias, or
+    /// any suffix of its name (`t`, `public.t`, `datafusion.public.t`).
+    fn names_it(&self, qualifier: &[Ident]) -> bool {
+        let same = |a: &Ident, b: &Ident| a.value.eq_ignore_ascii_case(&b.value);
+        if let [only] = qualifier
+            && same(only, &self.alias)
+        {
+            return true;
+        }
+        let parts: Vec<&Ident> = self.name.0.iter().filter_map(|p| p.as_ident()).collect();
+        qualifier.len() <= parts.len()
+            && qualifier
+                .iter()
+                .zip(&parts[parts.len() - qualifier.len()..])
+                .all(|(a, b)| same(a, b))
+    }
+}
+
+fn object_reference(name: &ObjectName) -> Result<TableReference> {
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .map(|part| {
+            part.as_ident()
+                .map(|ident| ident.value.clone())
+                .ok_or_else(|| plan_error(format!("{name} is not a table name")))
+        })
+        .collect::<Result<_>>()?;
+    Ok(match parts.as_slice() {
+        [table] => TableReference::bare(table.as_str()),
+        [schema, table] => TableReference::partial(schema.as_str(), table.as_str()),
+        [catalog, schema, table] => {
+            TableReference::full(catalog.as_str(), schema.as_str(), table.as_str())
+        }
+        _ => return Err(plan_error(format!("{name} is not a table name"))),
+    })
+}
+
+/// Rewrite every column qualified by the target's full or partial name to
+/// one qualified by its alias: the statements below read a numbered copy
+/// of the target under that alias.
+struct QualifyByAlias<'a>(&'a Target);
+
+impl VisitorMut for QualifyByAlias<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+        if let ast::Expr::CompoundIdentifier(parts) = expr
+            && parts.len() >= 2
+            && self.0.names_it(&parts[..parts.len() - 1])
+        {
+            let column = parts.last().expect("two parts or more").clone();
+            *parts = vec![self.0.alias.clone(), column];
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn qualify<T: VisitMut>(target: &Target, mut node: T) -> T {
+    let _ = node.visit(&mut QualifyByAlias(target));
+    node
+}
+
+/// Temporary tables a statement registers, gone when it is.
+struct Scratch<'a> {
+    ctx: &'a SessionContext,
+    prefix: String,
+    names: Vec<String>,
+}
+
+impl<'a> Scratch<'a> {
+    fn new(ctx: &'a SessionContext) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            ctx,
+            prefix: format!("__semcast_dml_{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            names: Vec::new(),
+        }
+    }
+
+    /// Register `batches` (of `schema`) under a fresh name; that name,
+    /// quoted for SQL.
+    fn register(
+        &mut self,
+        what: &str,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<String> {
+        let name = format!("{}_{what}", self.prefix);
+        let table = MemTable::try_new(schema, vec![batches])?;
+        self.ctx.register_table(name.as_str(), Arc::new(table))?;
+        self.names.push(name.clone());
+        Ok(quote(&name))
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let _ = self.ctx.deregister_table(name.as_str());
+        }
+    }
+}
+
+fn quote(name: &str) -> String {
+    Ident::with_quote('"', name).to_string()
+}
+
+const ROW: &str = "__semcast_row";
+
+/// The target's rows, in order, each with its number in [`ROW`]; the name
+/// of the table holding them.
+async fn number_rows(
+    ctx: &SessionContext,
+    target: &Target,
+    scratch: &mut Scratch<'_>,
+) -> Result<String> {
+    let batches = ctx.table(target.reference.clone()).await?.collect().await?;
+    let mut fields: Vec<Arc<Field>> = target.schema.fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new(ROW, DataType::UInt64, false)));
+    let schema = Arc::new(Schema::new(fields));
+    let mut numbered = Vec::with_capacity(batches.len());
+    let mut next = 0u64;
+    for batch in batches {
+        let rows = batch.num_rows() as u64;
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(UInt64Array::from_iter_values(next..next + rows)));
+        next += rows;
+        numbered.push(
+            RecordBatch::try_new(Arc::clone(&schema), columns).map_err(DataFusionError::from)?,
+        );
+    }
+    scratch.register("rows", schema, numbered)
+}
+
+/// Run query `sql` with semcast's syntax (a `MEANS` in a condition, say).
+/// Planned and run here, not through [`crate::sql`]: that runs this.
+async fn collect(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
+    // Boxed to erase the future's type: nested inside a statement's own
+    // future, it makes the compiler's auto-trait checks crawl.
+    let planned: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::Planned>> + Send + '_>,
+    > = Box::pin(crate::plan(ctx, sql));
+    let crate::Planned::Plan(plan, _) = planned.await? else {
+        return Err(plan_error(format!("not a query: {sql}")));
+    };
+    Ok(ctx.execute_logical_plan(*plan).await?.collect().await?)
+}
+
+/// What becomes of a target row a statement matched.
+enum Action<'a> {
+    Update(&'a [Assignment]),
+    Delete,
+}
+
+/// Apply `action` to the target rows that `FROM <from> WHERE <selection>`
+/// matches, the target read under its alias; how many rows it changed. A
+/// row matched more than once takes its first match, as Postgres does.
+async fn rewrite_rows(
+    ctx: &SessionContext,
+    target: &Target,
+    from: &str,
+    selection: Option<&str>,
+    action: Action<'_>,
+) -> Result<u64> {
+    let mut scratch = Scratch::new(ctx);
+    let rows = number_rows(ctx, target, &mut scratch).await?;
+    let alias = target.alias.to_string();
+    let row = quote(ROW);
+
+    // Which column each assignment sets, and the value it computes.
+    let mut assigned: Vec<(usize, String)> = Vec::new();
+    if let Action::Update(assignments) = &action {
+        for assignment in *assignments {
+            let AssignmentTarget::ColumnName(column) = &assignment.target else {
+                return Err(plan_error("a tuple assignment in UPDATE is not supported"));
+            };
+            let column = column
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.clone())
+                .ok_or_else(|| plan_error(format!("{column} is not a column")))?;
+            let index = target
+                .schema
+                .index_of(&column)
+                .map_err(|_| plan_error(format!("{} has no column {column}", target.name)))?;
+            if assigned.iter().any(|(i, _)| *i == index) {
+                return Err(plan_error(format!("column {column} is assigned twice")));
+            }
+            assigned.push((index, qualify(target, assignment.value.clone()).to_string()));
+        }
+    }
+    let values: Vec<String> = assigned
+        .iter()
+        .enumerate()
+        .map(|(i, (_, value))| format!(", {value} AS \"__semcast_value_{i}\""))
+        .collect();
+    let mut matching = format!(
+        "SELECT {alias}.{row} AS {row}{} FROM {rows} AS {alias}{from}",
+        values.concat()
+    );
+    if let Some(selection) = selection {
+        matching.push_str(" WHERE ");
+        matching.push_str(selection);
+    }
+    let matched = first_per_row(collect(ctx, &matching).await?)?;
+    let count = matched.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+    if count == 0 {
+        return Ok(0);
+    }
+    let matched_schema = matched[0].schema();
+    let matches = scratch.register("matches", matched_schema, matched)?;
+
+    let columns: Vec<String> = target
+        .schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column = quote(field.name());
+            match assigned.iter().position(|(i, _)| *i == index) {
+                Some(value) => format!(
+                    "CASE WHEN m.{row} IS NULL THEN n.{column} \
+                     ELSE arrow_cast(m.\"__semcast_value_{value}\", '{}') END AS {column}",
+                    field.data_type()
+                ),
+                None => format!("n.{column}"),
+            }
+        })
+        .collect();
+    let mut rebuilt = format!(
+        "SELECT {} FROM {rows} AS n LEFT JOIN {matches} AS m ON n.{row} = m.{row}",
+        columns.join(", ")
+    );
+    if let Action::Delete = action {
+        rebuilt.push_str(&format!(" WHERE m.{row} IS NULL"));
+    }
+    rebuilt.push_str(&format!(" ORDER BY n.{row}"));
+    let rebuilt = collect(ctx, &rebuilt).await?;
+    write_back(ctx, target, &mut scratch, rebuilt).await?;
+    Ok(count)
+}
+
+/// Keep each row number's first match only.
+fn first_per_row(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    let mut seen = HashSet::new();
+    let mut kept = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let rows = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| plan_error("row numbers are not UInt64"))?;
+        let keep: BooleanArray = rows
+            .iter()
+            .map(|row| Some(row.is_some_and(|r| seen.insert(r))))
+            .collect();
+        kept.push(filter_record_batch(&batch, &keep).map_err(DataFusionError::from)?);
+    }
+    Ok(kept)
+}
+
+/// Replace the target's rows with `rows`, through its own provider.
+async fn write_back(
+    ctx: &SessionContext,
+    target: &Target,
+    scratch: &mut Scratch<'_>,
+    rows: Vec<RecordBatch>,
+) -> Result<()> {
+    let schema = rows
+        .first()
+        .map(|batch| batch.schema())
+        .unwrap_or_else(|| Arc::clone(&target.schema));
+    let rebuilt = scratch.register("rebuilt", schema, rows)?;
+    let name = &target.name;
+    ctx.sql(&format!("DELETE FROM {name}"))
+        .await?
+        .collect()
+        .await?;
+    ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {rebuilt}"))
+        .await?
+        .collect()
+        .await?;
+    Ok(())
+}
+
+/// `, <table>[, <table>...]`: the FROM list, read after the target.
+fn from_list(target: &Target, tables: &[TableWithJoins]) -> String {
+    tables
+        .iter()
+        .map(|table| format!(", {}", qualify(target, table.clone())))
+        .collect()
+}
+
+// ------------------------------------------------------------ UPDATE ... FROM
+
+async fn update_from(ctx: &SessionContext, update: ast::Update) -> Result<u64> {
+    if !update.table.joins.is_empty() {
+        return Err(plan_error(
+            "UPDATE ... FROM takes one target table, without joins",
+        ));
+    }
+    if update.returning.is_some() || update.limit.is_some() || !update.order_by.is_empty() {
+        return Err(plan_error(
+            "UPDATE ... FROM with RETURNING, ORDER BY or LIMIT is not supported",
+        ));
+    }
+    let target = Target::resolve(ctx, &update.table.relation).await?;
+    let tables = match update.from.expect("taken for its FROM") {
+        UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables) => tables,
+    };
+    let from = from_list(&target, &tables);
+    let selection = update
+        .selection
+        .map(|selection| qualify(&target, selection).to_string());
+    rewrite_rows(
+        ctx,
+        &target,
+        &from,
+        selection.as_deref(),
+        Action::Update(&update.assignments),
+    )
+    .await
+}
+
+// ------------------------------------------------------------------- MERGE
+
+async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
+    const SUBSET: &str = "MERGE supports one WHEN MATCHED (UPDATE or DELETE) and one WHEN NOT \
+                          MATCHED (INSERT ... VALUES) clause, each with an optional AND condition";
+    if merge.output.is_some() {
+        return Err(plan_error("MERGE ... OUTPUT is not supported"));
+    }
+    let target = Target::resolve(ctx, &merge.table).await?;
+    let mut matched = None;
+    let mut not_matched = None;
+    for clause in &merge.clauses {
+        let slot = match clause.clause_kind {
+            MergeClauseKind::Matched => &mut matched,
+            MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget => &mut not_matched,
+            MergeClauseKind::NotMatchedBySource => return Err(plan_error(SUBSET)),
+        };
+        if slot.replace(clause).is_some() {
+            return Err(plan_error(SUBSET));
+        }
+    }
+    let on = qualify(&target, (*merge.on).clone()).to_string();
+    let source = qualify(&target, merge.source.clone()).to_string();
+    let and = |predicate: &Option<ast::Expr>| {
+        predicate
+            .as_ref()
+            .map(|p| format!(" AND ({})", qualify(&target, p.clone())))
+            .unwrap_or_default()
+    };
+
+    // Which source rows insert, decided before any row changes: an update
+    // may change what the ON condition reads.
+    let mut scratch = Scratch::new(ctx);
+    let mut inserts = None;
+    if let Some(clause) = not_matched {
+        let MergeAction::Insert(insert) = &clause.action else {
+            return Err(plan_error(SUBSET));
+        };
+        let MergeInsertKind::Values(values) = &insert.kind else {
+            return Err(plan_error(SUBSET));
+        };
+        let [row] = values.rows.as_slice() else {
+            return Err(plan_error(SUBSET));
+        };
+        let row: Vec<String> = row
+            .iter()
+            .map(|value| qualify(&target, value.clone()).to_string())
+            .collect();
+        let columns: Vec<String> = if insert.columns.is_empty() {
+            target
+                .schema
+                .fields()
+                .iter()
+                .map(|f| quote(f.name()))
+                .collect()
+        } else {
+            insert.columns.iter().map(|c| c.to_string()).collect()
+        };
+        if columns.len() != row.len() {
+            return Err(plan_error(
+                "MERGE INSERT names a different number of columns and values",
+            ));
+        }
+        let selected: Vec<String> = row
+            .iter()
+            .zip(&columns)
+            .map(|(value, column)| format!("{value} AS {column}"))
+            .collect();
+        let alias = &target.alias;
+        let name = &target.name;
+        let sql = format!(
+            "SELECT {} FROM {source} WHERE NOT EXISTS \
+             (SELECT 1 FROM {name} AS {alias} WHERE {on}){}",
+            selected.join(", "),
+            and(&clause.predicate),
+        );
+        let batches = collect(ctx, &sql).await?;
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+        if rows > 0 {
+            let schema = batches[0].schema();
+            let table = scratch.register("inserts", schema, batches)?;
+            inserts = Some((table, columns, rows));
+        }
+    }
+
+    let mut count = 0;
+    if let Some(clause) = matched {
+        let selection = format!("({on}){}", and(&clause.predicate));
+        let from = format!(", {source}");
+        count += match &clause.action {
+            MergeAction::Update(update) => {
+                if update.update_predicate.is_some() || update.delete_predicate.is_some() {
+                    return Err(plan_error(SUBSET));
+                }
+                rewrite_rows(
+                    ctx,
+                    &target,
+                    &from,
+                    Some(&selection),
+                    Action::Update(&update.assignments),
+                )
+                .await?
+            }
+            MergeAction::Delete { .. } => {
+                rewrite_rows(ctx, &target, &from, Some(&selection), Action::Delete).await?
+            }
+            MergeAction::Insert(_) => return Err(plan_error(SUBSET)),
+        };
+    }
+    if let Some((table, columns, rows)) = inserts {
+        let name = &target.name;
+        ctx.sql(&format!(
+            "INSERT INTO {name} ({}) SELECT * FROM {table}",
+            columns.join(", ")
+        ))
+        .await?
+        .collect()
+        .await?;
+        count += rows;
+    }
+    Ok(count)
+}
