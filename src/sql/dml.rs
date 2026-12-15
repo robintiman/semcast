@@ -923,6 +923,10 @@ async fn write_back(
             )));
         }
     }
+    let provider = ctx.table_provider(target.reference.clone()).await?;
+    if let Some(memory) = memory_table(&provider) {
+        return replace_rows(memory, &name, &read, rows).await;
+    }
     let now = ctx.table(target.reference.clone()).await?.collect().await?;
     if !same_rows(&read, &now)? {
         return Err(plan_error(format!(
@@ -965,6 +969,80 @@ async fn write_back(
             target.name
         ))
     })?
+}
+
+/// The in-memory table `provider` is, or wraps (semantic columns).
+fn memory_table(
+    provider: &Arc<dyn datafusion::catalog::TableProvider>,
+) -> Option<&datafusion::datasource::MemTable> {
+    provider
+        .downcast_ref::<datafusion::datasource::MemTable>()
+        .or_else(|| {
+            provider
+                .downcast_ref::<crate::semantic_column::SemanticColumnsTable>()
+                .and_then(|table| {
+                    table
+                        .inner()
+                        .downcast_ref::<datafusion::datasource::MemTable>()
+                })
+        })
+}
+
+/// Put `rows` in place of `memory`'s rows in one step, under every
+/// partition's lock: no reader sees it empty, no other write lands in
+/// between, and it is refused if the rows aren't still `read`.
+async fn replace_rows(
+    memory: &datafusion::datasource::MemTable,
+    name: &str,
+    read: &[RecordBatch],
+    rows: Vec<RecordBatch>,
+) -> Result<()> {
+    let schema = datafusion::catalog::TableProvider::schema(memory);
+    let options = datafusion::arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let mut fitted = Vec::with_capacity(rows.len());
+    for batch in rows {
+        if batch.num_columns() != schema.fields().len() {
+            return Err(plan_error(format!(
+                "{name} has {} columns; the statement made rows of {}",
+                schema.fields().len(),
+                batch.num_columns()
+            )));
+        }
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(column, field)| {
+                datafusion::arrow::compute::cast_with_options(column, field.data_type(), &options)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DataFusionError::from)?;
+        fitted.push(
+            RecordBatch::try_new(Arc::clone(&schema), columns).map_err(DataFusionError::from)?,
+        );
+    }
+    let mut partitions = Vec::with_capacity(memory.batches.len());
+    for partition in &memory.batches {
+        partitions.push(partition.write().await);
+    }
+    let now: Vec<RecordBatch> = partitions.iter().flat_map(|p| p.iter().cloned()).collect();
+    if !same_rows(read, &now)? {
+        return Err(plan_error(format!(
+            "{name} changed while the statement ran; nothing was written, run it again"
+        )));
+    }
+    for (index, partition) in partitions.iter_mut().enumerate() {
+        **partition = if index == 0 {
+            std::mem::take(&mut fitted)
+        } else {
+            Vec::new()
+        };
+    }
+    memory.sort_order.lock().clear();
+    Ok(())
 }
 
 /// Whether two reads of a table hold the same rows, in any order: a table

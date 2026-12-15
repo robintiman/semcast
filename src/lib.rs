@@ -674,6 +674,16 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
+                // `= ANY (SELECT ...)` / `> ALL (...)` becomes a join whose
+                // condition the table never gets: the statement would touch
+                // every row. Refused, MEANS inside or not.
+                if expr.exists(|e| Ok(matches!(e, Expr::SetComparison(_))))? {
+                    refusal = Some(format!(
+                        "{op} cannot compare with ANY or ALL of a subquery: it would \
+                         affect every row. Write <column> IN (SELECT ...) instead"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
                 let subquery = expr.exists(|e| {
                     Ok(match e {
                         Expr::InSubquery(datafusion::logical_expr::expr::InSubquery {

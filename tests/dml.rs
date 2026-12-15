@@ -513,3 +513,21 @@ async fn a_merge_insert_with_a_bad_column_changes_nothing() {
         assert!(rows(&ctx).await.contains("| 2  | b    |"), "{sql}");
     }
 }
+
+/// ANY/ALL over a subquery would reach the table as no condition at all.
+#[tokio::test]
+async fn any_or_all_of_a_subquery_is_refused() {
+    let ctx = tables().await;
+    for sql in [
+        "DELETE FROM t WHERE id = ANY (SELECT id FROM s)",
+        "UPDATE t SET name = 'z' WHERE id > ALL (SELECT id FROM s)",
+    ] {
+        let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+        assert!(err.contains("ANY or ALL"), "{sql}: {err}");
+    }
+    let out = rows(&ctx).await;
+    assert!(
+        out.contains("| 1  | a    |") && out.contains("| 3  | c    |"),
+        "{out}"
+    );
+}
