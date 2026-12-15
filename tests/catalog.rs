@@ -1046,7 +1046,7 @@ async fn an_unchanged_view_replays_after_its_replaced_type() {
         order
             .iter()
             .position(|n| n.ends_with(name))
-            .expect(&format!("{name} in {order:?}"))
+            .unwrap_or_else(|| panic!("{name} in {order:?}"))
     };
     assert!(at("ticket") < at("moods"), "{order:?}");
 }
