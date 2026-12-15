@@ -158,7 +158,27 @@ fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
     let (mut left, mut right) = (Vec::new(), Vec::new());
     sources(a, &mut left)?;
     sources(b, &mut right)?;
-    Ok(left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| Arc::ptr_eq(a, b)))
+    // A path read directly (`FROM 'data.parquet'`) is a fresh table each
+    // time it is looked up: the same path is the same table.
+    let same = |a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>| {
+        Arc::ptr_eq(a, b)
+            || match (
+                a.downcast_ref::<datafusion::datasource::listing::ListingTable>(),
+                b.downcast_ref::<datafusion::datasource::listing::ListingTable>(),
+            ) {
+                (Some(a), Some(b)) => {
+                    let paths = |t: &datafusion::datasource::listing::ListingTable| {
+                        t.table_paths()
+                            .iter()
+                            .map(|p| p.as_str().to_owned())
+                            .collect::<Vec<_>>()
+                    };
+                    paths(a) == paths(b)
+                }
+                _ => false,
+            }
+    };
+    Ok(left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| same(a, b)))
 }
 
 /// Every view reading `type_name`, innermost first, with its depth.

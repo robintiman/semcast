@@ -476,9 +476,14 @@ async fn execute_semantic_ddl(
                             }
                         }
                         replanned.restore(ctx).await;
+                        // Views restored after the type: plan again.
+                        registry.touch();
                         return Err(error);
                     }
                 }
+                // The views were swapped after the type changed: a CREATE VIEW planned
+                // in between plans again.
+                registry.touch();
                 let no_rows = LogicalPlanBuilder::empty(false).build()?;
                 Ok(DataFrame::new(ctx.state(), no_rows))
             });

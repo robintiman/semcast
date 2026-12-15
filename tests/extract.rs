@@ -687,3 +687,37 @@ async fn a_case_only_rename_is_checked_against_a_stale_view() {
         .to_string();
     assert!(error.contains("staged"), "{error}");
 }
+
+/// A view reading a file path directly is the same table each time the path
+/// is looked up: a replace re-plans it.
+#[tokio::test]
+async fn a_view_over_a_path_follows_a_replaced_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.csv");
+    std::fs::write(&path, "id,body\n1,we shipped it\n").unwrap();
+    let ctx = semcast_context(json_mock());
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        &format!(
+            "CREATE VIEW staged AS SELECT CAST(body AS Ticket).stage AS stage FROM '{}'",
+            path.display()
+        ),
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64,
+        "re-planned to the new type"
+    );
+}

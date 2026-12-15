@@ -48,6 +48,12 @@ impl TypeRegistry {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Count a change the types' readers must plan again for: the views
+    /// over a replaced type, swapped after the type itself changed.
+    pub fn touch(&self) {
+        self.changed();
+    }
+
     fn changed(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
