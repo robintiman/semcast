@@ -257,6 +257,7 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     sql::rank::default_relevance_desc(&mut statement);
     // `GROUP BY MEANING OF t AS topic` names a column the optimizer has not
     // created yet; bind it before the planner tries to resolve it.
+    sql::cluster::reject_bad_aspects(&statement)?;
     sql::cluster::bind_meaning_labels(&mut statement);
     let mut plan = match ctx.state().statement_to_plan(statement).await {
         Ok(plan) => plan,

@@ -486,14 +486,15 @@ fn strip_code_fence(text: &str) -> &str {
 ///
 /// `null` fits every type: the model's answer that the document lacks the
 /// fact, stored like any answer so it isn't asked again. So does a text
-/// `"null"`, which a model that can't write `null` writes instead.
+/// `"null"`, which a model that can't write `null` writes instead, and a
+/// blank text, which says nothing.
 fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
     if value.is_null() {
         return Some(Value::Null);
     }
     match ty {
         FieldType::Text => value.as_str().map(|s| {
-            if s.trim().eq_ignore_ascii_case("null") {
+            if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null") {
                 Value::Null
             } else {
                 Value::from(s.to_owned())

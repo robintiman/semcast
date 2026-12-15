@@ -497,3 +497,34 @@ async fn rollup_over_an_extracted_field_is_a_clear_error() {
     .unwrap_err();
     assert!(err.to_string().contains("ROLLUP"), "got: {err}");
 }
+
+/// Conditions that read no extraction run first: the row they drop is
+/// never asked about.
+#[tokio::test]
+async fn a_cheap_condition_filters_before_extraction() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE meeting_id = 2 AND CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    assert_eq!(mock.completion_calls(), 1, "only meeting 2 is asked about");
+}
+
+/// A blank text answer says nothing: NULL.
+#[tokio::test]
+async fn a_blank_text_answer_is_null() {
+    let mock = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none", "stage_quote": "  "}),
+    ));
+    let ctx = facts_context_with(semcast_context(mock)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT CAST(transcript AS MeetingFacts).stage_quote FROM meetings WHERE meeting_id = 1",
+    )
+    .await;
+    assert_eq!(batches[0].column(0).null_count(), 1);
+}

@@ -592,14 +592,26 @@ async fn meaning_of_for_groups_by_the_aspect() {
 #[tokio::test]
 async fn meaning_of_for_needs_a_quoted_aspect() {
     let (ctx, _dir) = notes_context(clustering_model()).await;
-    let error = semcast::sql(
-        &ctx,
+    for sql in [
         "SELECT count(*) FROM notes GROUP BY MEANING OF body FOR topic",
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body FOR ''",
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body INTO 2 FOR topic",
+    ] {
+        let error = semcast::sql(&ctx, sql)
+            .await
+            .expect_err("an unquoted aspect is an error")
+            .to_string();
+        assert!(error.contains("single-quoted aspect"), "{sql}: {error}");
+    }
+    // FOR goes before or after INTO.
+    semcast::sql(
+        &ctx,
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body INTO 2 FOR 'the tone'",
     )
     .await
-    .expect_err("an unquoted aspect is an error")
-    .to_string();
-    assert!(!error.is_empty());
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap();
 }
 
 /// Two aspects of one column are two questions, not one asked twice.

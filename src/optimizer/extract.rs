@@ -19,6 +19,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{Aggregate, Expr, Extension, Filter, LogicalPlan, Projection, lit};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -118,20 +119,30 @@ impl OptimizerRule for ExtractRewriteRule {
 
 impl ExtractRewriteRule {
     /// Extract below the filter, which then tests a plain column; the
-    /// columns it added are projected away again.
+    /// columns it added are projected away again. Conditions that read no
+    /// extraction are checked first, below it, so rows they drop are never
+    /// asked about.
     fn rewrite_filter(&self, filter: Filter) -> Result<Transformed<LogicalPlan>> {
         let mut markers = Vec::new();
         collect_markers(&filter.predicate, &mut markers)?;
         if markers.is_empty() {
             return Ok(Transformed::no(LogicalPlan::Filter(filter)));
         }
+        let (extracting, plain): (Vec<Expr>, Vec<Expr>) = split_conjunction(&filter.predicate)
+            .into_iter()
+            .cloned()
+            .partition(|e| contains_marker(e).unwrap_or(true));
+        let below = match conjunction(plain) {
+            Some(plain) => LogicalPlan::Filter(Filter::try_new(plain, Arc::clone(&filter.input))?),
+            None => (*filter.input).clone(),
+        };
         let mut builder = NodeBuilder::new(&self.registry);
         for marker in &markers {
             builder.observe(marker)?;
         }
-        let (input, lookup) = builder.build((*filter.input).clone())?;
-        let predicate = filter
-            .predicate
+        let (input, lookup) = builder.build(below)?;
+        let predicate = conjunction(extracting)
+            .expect("a marker is in some conjunct")
             .transform(|e| replace_marker(e, &lookup))
             .map(|t| t.data)?;
         let columns = filter
