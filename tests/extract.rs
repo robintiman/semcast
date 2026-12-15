@@ -528,3 +528,18 @@ async fn a_blank_text_answer_is_null() {
     .await;
     assert_eq!(batches[0].column(0).null_count(), 1);
 }
+
+/// DELETE/UPDATE can't filter on an extraction: the table would get a
+/// condition on a column it doesn't have.
+#[tokio::test]
+async fn dml_on_an_extracted_field_is_refused() {
+    let ctx = facts_context().await;
+    for sql in [
+        "DELETE FROM meetings WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+        "UPDATE meetings SET meeting_id = 0
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    ] {
+        let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+        assert!(err.contains("extracted field"), "{sql}: {err}");
+    }
+}

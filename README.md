@@ -712,7 +712,9 @@ field without declaring a type first. Allowed in the `SELECT` list only.
 Standard `EXTRACT(YEAR FROM ts)` is untouched.
 
 Both work in the `SELECT` list, `WHERE`, `HAVING` and `GROUP BY` (not as a `ROLLUP`/`CUBE`
-key); to join or sort on an extracted field, extract it in a subquery.
+key); to join or sort on an extracted field, extract it in a subquery. Each clause extracts on
+its own, so filtering on one field and selecting another costs a call per row for each; extract
+both in a subquery and filter outside it for one.
 
 ```sql
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;

@@ -562,6 +562,23 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
+                let extracts = expr.exists(|e| {
+                    Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+                        f.func.name(),
+                        sql::extract_udf::SEM_EXTRACT_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_FIELD_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_INLINE_UDF_NAME
+                    )))
+                })?;
+                if extracts {
+                    refusal = Some(format!(
+                        "{op} cannot filter on an extracted field: the table would get \
+                         a condition on a column it doesn't have. Keep the other rows \
+                         instead: CREATE TABLE <new> AS SELECT * FROM <table> WHERE NOT \
+                         (<condition on the field>)"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
                 let subquery = expr.exists(|e| {
                     Ok(matches!(
                         e,
