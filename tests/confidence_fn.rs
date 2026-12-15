@@ -272,11 +272,10 @@ async fn delete_and_update_refuse_semantic_predicates() {
     for sql in [
         "DELETE FROM tickets WHERE body MEANS 'is angry'",
         "DELETE FROM tickets WHERE CONFIDENCE(body MEANS 'is angry') > 0.5",
-        "DELETE FROM tickets WHERE id IN (SELECT id FROM tickets WHERE body MEANS 'x')",
         "UPDATE tickets SET body = 'x' WHERE body MEANS 'is angry'",
         "EXPLAIN ANALYZE DELETE FROM tickets WHERE body MEANS 'is angry'",
-        // DataFusion drops a subquery predicate from DELETE, semantic or not.
-        "DELETE FROM tickets WHERE id IN (SELECT id FROM tickets WHERE id = 1)",
+        // A correlated subquery has no one answer to run first.
+        "DELETE FROM tickets WHERE EXISTS (SELECT 1 FROM tickets AS o WHERE o.id = tickets.id)",
     ] {
         let error = match semcast::sql(&ctx, sql).await {
             Err(e) => e.to_string(),
@@ -287,6 +286,22 @@ async fn delete_and_update_refuse_semantic_predicates() {
     let batches = run(&ctx, "SELECT id FROM tickets ORDER BY id").await;
     assert_eq!(ids(&batches), [1, 2, 3], "nothing was deleted");
     assert_eq!(model.completion_calls(), 0);
+}
+
+/// `MEANS` in an uncorrelated subquery is a query of its own: it runs
+/// first, asks the model, and the DELETE removes exactly what it matched.
+#[tokio::test]
+async fn delete_by_a_semantic_subquery_removes_its_matches() {
+    let model = Arc::new(furious_model());
+    let ctx = tickets(Arc::clone(&model) as _, Arc::new(InMemoryCache::default())).await;
+    run(
+        &ctx,
+        "DELETE FROM tickets WHERE id IN (SELECT id FROM tickets WHERE body MEANS 'is angry')",
+    )
+    .await;
+    let batches = run(&ctx, "SELECT id FROM tickets ORDER BY id").await;
+    assert_eq!(ids(&batches), [2, 3]);
+    assert_eq!(model.completion_calls(), 2, "one per non-NULL body");
 }
 
 #[tokio::test]
@@ -545,4 +560,41 @@ impl SemanticCache for FirstWins {
             inner.put(key, value);
         }
     }
+}
+
+/// A statement refused for its own MEANS asks nothing, not even its
+/// subquery.
+#[tokio::test]
+async fn a_refused_delete_runs_no_subquery() {
+    let model = Arc::new(furious_model());
+    let ctx = tickets(Arc::clone(&model) as _, Arc::new(InMemoryCache::default())).await;
+    let sql = "DELETE FROM tickets WHERE body MEANS 'is angry' \
+               AND id IN (SELECT id FROM tickets WHERE body MEANS 'x')";
+    let error = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(error.contains("affect every row"), "{error}");
+    assert_eq!(model.completion_calls(), 0);
+}
+
+/// What needs no model is settled before a subquery asks; WITH RECALL is
+/// refused, since a pruned match would change the wrong rows.
+#[tokio::test]
+async fn a_delete_settles_before_asking_and_refuses_recall() {
+    let model = Arc::new(furious_model());
+    let ctx = tickets(Arc::clone(&model) as _, Arc::new(InMemoryCache::default())).await;
+    run(
+        &ctx,
+        "DELETE FROM tickets WHERE false AND id IN (SELECT id FROM tickets WHERE body MEANS 'is angry')",
+    )
+    .await;
+    let sql = "DELETE FROM tickets WHERE random() < 0.5 AND id IN \
+               (SELECT id FROM tickets WHERE body MEANS 'is angry')";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("volatile"), "{err}");
+    let sql = "DELETE FROM tickets WHERE id NOT IN \
+               (SELECT id FROM tickets WHERE body MEANS 'is angry') WITH RECALL 0.9";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("WITH RECALL"), "{err}");
+    assert_eq!(model.completion_calls(), 0, "nothing asked");
+    let batches = run(&ctx, "SELECT id FROM tickets ORDER BY id").await;
+    assert_eq!(ids(&batches), [1, 2, 3]);
 }

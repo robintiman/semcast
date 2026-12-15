@@ -223,9 +223,13 @@ plan's row estimate and the store's history for that filter; it decides nothing.
   query (`physical/doc_vectors.rs`), and if that fails, leave them ungrouped
   or dedupe them by exact match. Never silently discard rows the index
   hasn't seen.
-- `UPDATE`/`DELETE` with a `MEANS`, `CONFIDENCE()` or subquery predicate is
-  refused (`lib.rs::reject_semantic_dml`): DataFusion would hand the table
-  no predicate and the statement would touch every row.
+- `UPDATE`/`DELETE` with a `MEANS`, `CONFIDENCE()` or correlated subquery
+  predicate is refused (`lib.rs::reject_semantic_dml`): DataFusion hands a
+  table only conditions on its columns, so the statement would touch every
+  row. An uncorrelated subquery is run first and its answer written in as
+  literals, and a condition naming no column is settled before the table
+  sees it (`sql/dml.rs`). `UPDATE … FROM` and `MERGE` are run there too,
+  rewriting the target through its own provider.
 - A new statement that defines or drops something durable must also save
   or forget it in the catalog (`catalog::execute_ddl` for planned DDL, a
   `Change` in the semantic-DDL branch of `run_sql`), or it silently vanishes
