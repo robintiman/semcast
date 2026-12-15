@@ -1018,3 +1018,35 @@ async fn a_rename_if_exists_in_a_missing_schema_is_a_no_op() {
         .expect_err("a missing table is an error without IF EXISTS");
     assert!(error.to_string().contains("does not exist"), "{error}");
 }
+
+/// A replace that leaves a view's plan as it was still moves the view after
+/// the type in the replay order: it reads the type, and replays after it.
+#[tokio::test]
+async fn an_unchanged_view_replays_after_its_replaced_type() {
+    let disk = Disk::new();
+    let first = disk.session(Arc::new(MockModel::default())).await;
+    run(&first, &disk.create_tickets()).await;
+    run(
+        &first,
+        "CREATE SEMANTIC TYPE Ticket AS (mood TEXT 'how they feel')",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE VIEW moods AS SELECT CAST(body AS Ticket).mood AS mood FROM tickets",
+    )
+    .await;
+    run(
+        &first,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (mood TEXT 'how the customer feels')",
+    )
+    .await;
+    let order: Vec<String> = disk.entries().into_iter().map(|(_, name)| name).collect();
+    let at = |name: &str| {
+        order
+            .iter()
+            .position(|n| n.ends_with(name))
+            .expect(&format!("{name} in {order:?}"))
+    };
+    assert!(at("ticket") < at("moods"), "{order:?}");
+}

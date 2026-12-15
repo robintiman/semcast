@@ -58,11 +58,6 @@ impl ReplannedViews {
         }
     }
 
-    /// The catalog names (`catalog.schema.view`) re-planned, innermost first.
-    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
-        self.swapped.iter().map(|swap| swap.name.to_string())
-    }
-
     /// Put every view back as it was, unless something else has replaced
     /// it since.
     pub(crate) async fn restore(self, ctx: &SessionContext) {

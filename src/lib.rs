@@ -370,104 +370,120 @@ async fn execute_semantic_ddl(
             Ok(DataFrame::new(ctx.state(), no_rows))
         }
         sql::ddl::SemanticDdl::CreateType { ty, on_exists } => {
-            let runtime = index::runtime(ctx)?;
-            let _types = runtime.type_registry().lock_ddl().await;
-            let catalog = runtime.catalog().filter(|_| record);
-            let _guard = match catalog {
-                Some(catalog) => Some(catalog.lock().await),
-                None => None,
-            };
-            let name = ty.name.to_lowercase();
-            let registry = runtime.type_registry();
-            let previous = registry.get(&name);
-            // Stored answers are keyed by the name as spelled: a respelled
-            // replace would ask every row again.
-            if on_exists == types::registry::OnExists::Replace
-                && let Some(previous) = &previous
-                && previous.name != ty.name
-            {
-                return Err(DataFusionError::Plan(format!(
-                    "semantic type {} is spelled {}; replace it under that spelling, \
-                     which its stored answers are keyed by",
-                    ty.name, previous.name
-                ))
-                .into());
-            }
-            // Save what the statement did: `IF NOT EXISTS` over a defined
-            // name changes nothing.
-            // Which views over the type plan from their text now: one
-            // that doesn't is stale for another reason, and the replace
-            // leaves it be.
-            let plannable = match (&previous, on_exists) {
-                (Some(_), types::registry::OnExists::Replace) => {
-                    types::views::plannable_views_using(ctx, &name).await?
+            // Its own task: a cancelled caller (a job cancelled, a timeout)
+            // can't stop it between defining the type, re-planning its views
+            // and saving, which would leave the session half-replaced.
+            let ctx = ctx.clone();
+            let text = text.to_owned();
+            let task = tokio::spawn(async move {
+                let ctx = &ctx;
+                let text = text.as_str();
+                let runtime = index::runtime(ctx)?;
+                let _types = runtime.type_registry().lock_ddl().await;
+                let catalog = runtime.catalog().filter(|_| record);
+                let _guard = match catalog {
+                    Some(catalog) => Some(catalog.lock().await),
+                    None => None,
+                };
+                let name = ty.name.to_lowercase();
+                let registry = runtime.type_registry();
+                let previous = registry.get(&name);
+                // Stored answers are keyed by the name as spelled: a respelled
+                // replace would ask every row again.
+                if on_exists == types::registry::OnExists::Replace
+                    && let Some(previous) = &previous
+                    && previous.name != ty.name
+                {
+                    return Err(DataFusionError::Plan(format!(
+                        "semantic type {} is spelled {}; replace it under that spelling, \
+                         which its stored answers are keyed by",
+                        ty.name, previous.name
+                    ))
+                    .into());
                 }
-                _ => Vec::new(),
-            };
-            // Read before anything changes: a failed read changes nothing.
-            // Only views re-planned are re-saved, and only plannable ones
-            // are; the read waits on the file, so off the async workers.
-            let saved = match catalog.filter(|_| !plannable.is_empty()) {
-                Some(catalog) => {
-                    let catalog = catalog.clone();
-                    tokio::task::spawn_blocking(move || catalog.entries())
-                        .await
-                        .map_err(|error| DataFusionError::External(Box::new(error)))??
+                // Save what the statement did: `IF NOT EXISTS` over a defined
+                // name changes nothing.
+                // Which views over the type plan from their text now: one
+                // that doesn't is stale for another reason, and the replace
+                // leaves it be.
+                let plannable = match (&previous, on_exists) {
+                    (Some(_), types::registry::OnExists::Replace) => {
+                        types::views::plannable_views_using(ctx, &name).await?
+                    }
+                    _ => Vec::new(),
+                };
+                // Read before anything changes: a failed read changes nothing.
+                // Only views re-planned are re-saved, and only plannable ones
+                // are; the read waits on the file, so off the async workers.
+                let saved = match catalog.filter(|_| !plannable.is_empty()) {
+                    Some(catalog) => {
+                        let catalog = catalog.clone();
+                        tokio::task::spawn_blocking(move || catalog.entries())
+                            .await
+                            .map_err(|error| DataFusionError::External(Box::new(error)))??
+                    }
+                    None => Vec::new(),
+                };
+                let defined = registry.define(ty, on_exists)?;
+                let mut replanned = types::views::ReplannedViews::default();
+                if defined && let Some(previous) = &previous {
+                    let new = registry.get(&name).expect("just defined");
+                    match types::views::replan_views_using(ctx, previous, &new, &plannable).await {
+                        Ok(views) => replanned = views,
+                        Err(error) => {
+                            registry
+                                .define((**previous).clone(), types::registry::OnExists::Replace)?;
+                            return Err(error);
+                        }
+                    }
                 }
-                None => Vec::new(),
-            };
-            let defined = registry.define(ty, on_exists)?;
-            let mut replanned = types::views::ReplannedViews::default();
-            if defined && let Some(previous) = &previous {
-                let new = registry.get(&name).expect("just defined");
-                match types::views::replan_views_using(ctx, previous, &new, &plannable).await {
-                    Ok(views) => replanned = views,
-                    Err(error) => {
-                        registry
-                            .define((**previous).clone(), types::registry::OnExists::Replace)?;
+                if let Some(catalog) = catalog.filter(|_| defined) {
+                    let entry = catalog::Entry {
+                        kind: catalog::EntryKind::SemanticType,
+                        name: name.clone(),
+                        definition: text.to_owned(),
+                    };
+                    let mut changes = vec![catalog::Change::Put(entry)];
+                    // Saving the type moves it to the end of the replay order:
+                    // the saved views that read it move after it, in order.
+                    // A view's semantic columns follow it, as they did before.
+                    // Every view that plans over the type moves, swapped or not:
+                    // one whose plan came out the same still reads the type.
+                    let names: Vec<String> = plannable.iter().map(ToString::to_string).collect();
+                    for view in &names {
+                        let columns = format!("{view}(");
+                        for entry in saved.iter().filter(|e| {
+                            (e.kind == catalog::EntryKind::Relation && &e.name == view)
+                                || (e.kind == catalog::EntryKind::SemanticColumn
+                                    && e.name.starts_with(&columns))
+                        }) {
+                            changes.push(catalog::Change::Put(entry.clone()));
+                        }
+                    }
+                    // Unsaved, it is undone: the session matches the store.
+                    let failure =
+                        format!("semantic type {name} could not be saved; nothing changed");
+                    if let Err(error) = catalog::save(catalog, changes, &failure).await {
+                        match previous {
+                            Some(previous) => {
+                                registry.define(
+                                    (*previous).clone(),
+                                    types::registry::OnExists::Replace,
+                                )?;
+                            }
+                            None => {
+                                registry.unregister(&name);
+                            }
+                        }
+                        replanned.restore(ctx).await;
                         return Err(error);
                     }
                 }
-            }
-            if let Some(catalog) = catalog.filter(|_| defined) {
-                let entry = catalog::Entry {
-                    kind: catalog::EntryKind::SemanticType,
-                    name: name.clone(),
-                    definition: text.to_owned(),
-                };
-                let mut changes = vec![catalog::Change::Put(entry)];
-                // Saving the type moves it to the end of the replay order:
-                // the saved views that read it move after it, in order.
-                // A view's semantic columns follow it, as they did before.
-                let names: Vec<String> = replanned.names().collect();
-                for view in &names {
-                    let columns = format!("{view}(");
-                    for entry in saved.iter().filter(|e| {
-                        (e.kind == catalog::EntryKind::Relation && &e.name == view)
-                            || (e.kind == catalog::EntryKind::SemanticColumn
-                                && e.name.starts_with(&columns))
-                    }) {
-                        changes.push(catalog::Change::Put(entry.clone()));
-                    }
-                }
-                // Unsaved, it is undone: the session matches the store.
-                let failure = format!("semantic type {name} could not be saved; nothing changed");
-                if let Err(error) = catalog::save(catalog, changes, &failure).await {
-                    match previous {
-                        Some(previous) => {
-                            registry
-                                .define((*previous).clone(), types::registry::OnExists::Replace)?;
-                        }
-                        None => {
-                            registry.unregister(&name);
-                        }
-                    }
-                    replanned.restore(ctx).await;
-                    return Err(error);
-                }
-            }
-            let no_rows = LogicalPlanBuilder::empty(false).build()?;
-            Ok(DataFrame::new(ctx.state(), no_rows))
+                let no_rows = LogicalPlanBuilder::empty(false).build()?;
+                Ok(DataFrame::new(ctx.state(), no_rows))
+            });
+            task.await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?
         }
         sql::ddl::SemanticDdl::DropType { name, if_exists } => {
             let runtime = index::runtime(ctx)?;
