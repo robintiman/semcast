@@ -187,3 +187,88 @@ async fn a_constant_condition_is_honored() {
     let out = rows(&ctx).await;
     assert!(!out.contains("| 1  |") && out.contains("| 2  |"), "{out}");
 }
+
+#[tokio::test]
+async fn exists_needs_a_row_not_a_column() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "DELETE FROM t WHERE EXISTS (SELECT * FROM s WHERE s.id > 100)",
+    )
+    .await;
+    assert!(rows(&ctx).await.contains("| 1  | a    |"));
+    run(
+        &ctx,
+        "DELETE FROM t WHERE id = 1 AND EXISTS (SELECT * FROM s)",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(!out.contains("| 1  |") && out.contains("| 2  |"), "{out}");
+}
+
+#[tokio::test]
+async fn merge_refuses_a_row_matched_twice() {
+    let ctx = tables().await;
+    run(&ctx, "INSERT INTO s VALUES (2, 'B2')").await;
+    let err = semcast::sql(
+        &ctx,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name",
+    )
+    .await
+    .expect_err("two source rows for id 2")
+    .to_string();
+    assert!(err.contains("more than once"), "{err}");
+    assert!(rows(&ctx).await.contains("| 2  | b    |"), "unchanged");
+}
+
+/// With an alias, the bare name is free for another table, as in Postgres.
+#[tokio::test]
+async fn an_alias_frees_the_bare_name() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "UPDATE t AS d SET name = t.name FROM s AS t WHERE d.id = t.id",
+    )
+    .await;
+    let out = rows(&ctx).await;
+    assert!(
+        out.contains("| 2  | B    |") && out.contains("| 1  | a    |"),
+        "{out}"
+    );
+    // A nested query's own `t` is left alone.
+    run(
+        &ctx,
+        "UPDATE t SET name = 'n' FROM s \
+         WHERE s.id = t.id AND t.id IN (SELECT t.id FROM t WHERE t.name = 'B')",
+    )
+    .await;
+    assert!(rows(&ctx).await.contains("| 2  | n    |"));
+}
+
+#[tokio::test]
+async fn unquoted_names_fold_to_lowercase() {
+    let ctx = tables().await;
+    run(&ctx, "UPDATE T SET Name = S.name FROM S WHERE S.id = T.id").await;
+    assert!(rows(&ctx).await.contains("| 2  | B    |"));
+}
+
+/// A write-back that can't insert leaves the table as it was.
+#[tokio::test]
+async fn a_failed_write_back_keeps_the_rows() {
+    let ctx = tables().await;
+    run(&ctx, "CREATE TABLE n (id INT NOT NULL, name TEXT)").await;
+    run(&ctx, "INSERT INTO n VALUES (1, 'a'), (2, 'b')").await;
+    let err = semcast::sql(
+        &ctx,
+        "UPDATE n SET id = s.x FROM (SELECT 2 AS id, CAST(NULL AS INT) AS x) AS s WHERE s.id = n.id",
+    )
+    .await
+    .expect_err("NULL into NOT NULL")
+    .to_string();
+    assert!(err.contains("NULL"), "{err}");
+    let out = run(&ctx, "SELECT id, name FROM n ORDER BY id").await;
+    assert!(
+        out.contains("| 1  | a    |") && out.contains("| 2  | b    |"),
+        "{out}"
+    );
+}

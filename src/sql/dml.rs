@@ -69,15 +69,20 @@ fn plan_error(message: impl Into<String>) -> crate::SemcastError {
 /// Run `dml`; one row, the count of rows it wrote, as DataFusion's DML
 /// reports it.
 pub async fn execute(ctx: &SessionContext, dml: CompatDml) -> Result<DataFrame> {
-    let count = match dml {
-        CompatDml::UpdateFrom(update) => update_from(ctx, *update).await?,
-        CompatDml::Merge(merge) => merge_into(ctx, *merge).await?,
+    let (count, verb) = match dml {
+        CompatDml::UpdateFrom(update) => (update_from(ctx, *update).await?, "UPDATE"),
+        CompatDml::Merge(merge) => (merge_into(ctx, *merge).await?, "MERGE"),
     };
-    count_frame(ctx, count)
+    count_frame(ctx, count, verb)
 }
 
-/// One row, `count`: what a DML statement reports.
-pub fn count_frame(ctx: &SessionContext, count: u64) -> Result<DataFrame> {
+/// Marks a result as a write that already happened, so the server tags it
+/// `<verb> <count>` as Postgres does, not as rows: its state carries this.
+#[derive(Debug)]
+pub struct CompletedWrite(pub &'static str);
+
+/// One row, `count`: what a DML statement reports, tagged as `verb`.
+pub fn count_frame(ctx: &SessionContext, count: u64, verb: &'static str) -> Result<DataFrame> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "count",
         DataType::UInt64,
@@ -88,7 +93,11 @@ pub fn count_frame(ctx: &SessionContext, count: u64) -> Result<DataFrame> {
         vec![Arc::new(UInt64Array::from(vec![count])) as ArrayRef],
     )
     .map_err(DataFusionError::from)?;
-    Ok(ctx.read_batch(batch)?)
+    let (mut state, plan) = ctx.read_batch(batch)?.into_parts();
+    state
+        .config_mut()
+        .set_extension(Arc::new(CompletedWrite(verb)));
+    Ok(DataFrame::new(state, plan))
 }
 
 // ---------------------------------------------------------------- subqueries
@@ -104,18 +113,19 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
         return Ok(plan);
     }
     // Async can't run inside a tree rewrite: collect, answer, then rewrite.
-    let mut subqueries: Vec<Subquery> = Vec::new();
+    // Each with whether it is an EXISTS, which asks only for a row.
+    let mut subqueries: Vec<(Subquery, bool)> = Vec::new();
     plan.apply(|node| {
         for expr in node.expressions() {
             expr.apply(|e| {
-                let subquery = match e {
+                let asked = match e {
                     Expr::InSubquery(InSubquery { subquery, .. })
-                    | Expr::Exists(Exists { subquery, .. })
-                    | Expr::ScalarSubquery(subquery) => subquery,
+                    | Expr::ScalarSubquery(subquery) => (subquery.clone(), false),
+                    Expr::Exists(Exists { subquery, .. }) => (subquery.clone(), true),
                     _ => return Ok(TreeNodeRecursion::Continue),
                 };
-                if subquery.outer_ref_columns.is_empty() && !subqueries.contains(subquery) {
-                    subqueries.push(subquery.clone());
+                if asked.0.outer_ref_columns.is_empty() && !subqueries.contains(&asked) {
+                    subqueries.push(asked);
                 }
                 Ok(TreeNodeRecursion::Continue)
             })?;
@@ -125,15 +135,23 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
     if subqueries.is_empty() {
         return Ok(plan);
     }
-    let mut answers: Vec<(Subquery, Vec<ScalarValue>)> = Vec::with_capacity(subqueries.len());
-    for subquery in subqueries {
-        let batches = ctx
-            .execute_logical_plan(subquery.subquery.as_ref().clone())
-            .await?
-            .collect()
-            .await?;
+    let mut answers: Vec<((Subquery, bool), Vec<ScalarValue>)> =
+        Vec::with_capacity(subqueries.len());
+    for (subquery, exists) in subqueries {
+        let mut query = subquery.subquery.as_ref().clone();
+        if exists {
+            query = datafusion::logical_expr::LogicalPlanBuilder::from(query)
+                .limit(0, Some(1))?
+                .build()?;
+        }
+        let batches = ctx.execute_logical_plan(query).await?.collect().await?;
         let mut values = Vec::new();
         for batch in &batches {
+            if exists {
+                // Any row will do; what it holds doesn't matter.
+                values.extend((0..batch.num_rows()).map(|_| ScalarValue::Null));
+                continue;
+            }
             if batch.num_columns() != 1 {
                 return Err(plan_error(
                     "a subquery in DELETE or UPDATE must return one column",
@@ -143,12 +161,12 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
                 values.push(ScalarValue::try_from_array(batch.column(0), row)?);
             }
         }
-        answers.push((subquery, values));
+        answers.push(((subquery, exists), values));
     }
-    let answer = |subquery: &Subquery| {
+    let answer = |subquery: &Subquery, exists: bool| {
         answers
             .iter()
-            .find(|(asked, _)| asked == subquery)
+            .find(|((asked, was_exists), _)| asked == subquery && *was_exists == exists)
             .map(|(_, values)| values.clone())
     };
     let rewritten = plan.transform_up(|node| {
@@ -159,7 +177,7 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
                         expr,
                         subquery,
                         negated,
-                    }) => answer(subquery).map(|values| {
+                    }) => answer(subquery, false).map(|values| {
                         if values.is_empty() {
                             // `x IN ()` is false and `x NOT IN ()` true,
                             // even for a NULL `x`.
@@ -173,9 +191,9 @@ pub async fn resolve_subqueries(ctx: &SessionContext, plan: LogicalPlan) -> Resu
                         }
                     }),
                     Expr::Exists(Exists { subquery, negated }) => {
-                        answer(subquery).map(|values| lit(values.is_empty() == *negated))
+                        answer(subquery, true).map(|values| lit(values.is_empty() == *negated))
                     }
-                    Expr::ScalarSubquery(subquery) => match answer(subquery) {
+                    Expr::ScalarSubquery(subquery) => match answer(subquery, false) {
                         Some(values) if values.len() > 1 => {
                             return Err(DataFusionError::Plan(
                                 "a scalar subquery in DELETE or UPDATE returned more than \
@@ -294,6 +312,9 @@ struct Target {
     reference: TableReference,
     /// The alias, or else the last part of the name.
     alias: Ident,
+    /// Whether the statement gave an alias: then only it names the table,
+    /// as in Postgres, and the bare name may be another table's.
+    aliased: bool,
     schema: SchemaRef,
 }
 
@@ -313,6 +334,7 @@ impl Target {
                  UPDATE ... FROM and MERGE can't write it"
             )));
         }
+        let aliased = alias.is_some();
         let alias = match alias {
             Some(alias) => alias.name.clone(),
             None => name
@@ -326,6 +348,7 @@ impl Target {
             name: name.clone(),
             reference,
             alias,
+            aliased,
             schema: provider.schema(),
         })
     }
@@ -339,6 +362,9 @@ impl Target {
         {
             return true;
         }
+        if self.aliased {
+            return false;
+        }
         let parts: Vec<&Ident> = self.name.0.iter().filter_map(|p| p.as_ident()).collect();
         qualifier.len() <= parts.len()
             && qualifier
@@ -348,13 +374,21 @@ impl Target {
     }
 }
 
+/// An identifier as DataFusion resolves it: lowercased unless quoted.
+fn normalized(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    }
+}
+
 fn object_reference(name: &ObjectName) -> Result<TableReference> {
     let parts: Vec<String> = name
         .0
         .iter()
         .map(|part| {
             part.as_ident()
-                .map(|ident| ident.value.clone())
+                .map(normalized)
                 .ok_or_else(|| plan_error(format!("{name} is not a table name")))
         })
         .collect::<Result<_>>()?;
@@ -370,26 +404,44 @@ fn object_reference(name: &ObjectName) -> Result<TableReference> {
 
 /// Rewrite every column qualified by the target's full or partial name to
 /// one qualified by its alias: the statements below read a numbered copy
-/// of the target under that alias.
-struct QualifyByAlias<'a>(&'a Target);
+/// of the target under that alias. Only at the statement's own level: a
+/// nested query's `t.col` may be its own `FROM t`.
+struct QualifyByAlias<'a> {
+    target: &'a Target,
+    /// How many queries deep the visit is.
+    depth: usize,
+}
 
 impl VisitorMut for QualifyByAlias<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+        if self.depth > 0 {
+            return ControlFlow::Continue(());
+        }
         if let ast::Expr::CompoundIdentifier(parts) = expr
             && parts.len() >= 2
-            && self.0.names_it(&parts[..parts.len() - 1])
+            && self.target.names_it(&parts[..parts.len() - 1])
         {
             let column = parts.last().expect("two parts or more").clone();
-            *parts = vec![self.0.alias.clone(), column];
+            *parts = vec![self.target.alias.clone(), column];
         }
         ControlFlow::Continue(())
     }
 }
 
 fn qualify<T: VisitMut>(target: &Target, mut node: T) -> T {
-    let _ = node.visit(&mut QualifyByAlias(target));
+    let _ = node.visit(&mut QualifyByAlias { target, depth: 0 });
     node
 }
 
@@ -440,14 +492,15 @@ fn quote(name: &str) -> String {
 
 const ROW: &str = "__semcast_row";
 
-/// The target's rows, in order, each with its number in [`ROW`]; the name
-/// of the table holding them.
+/// The target's rows, in order, each with its number in [`ROW`]: the name
+/// of the table holding them, and the rows as read.
 async fn number_rows(
     ctx: &SessionContext,
     target: &Target,
     scratch: &mut Scratch<'_>,
-) -> Result<String> {
+) -> Result<(String, Vec<RecordBatch>)> {
     let batches = ctx.table(target.reference.clone()).await?.collect().await?;
+    let read = batches.clone();
     let mut fields: Vec<Arc<Field>> = target.schema.fields().iter().cloned().collect();
     fields.push(Arc::new(Field::new(ROW, DataType::UInt64, false)));
     let schema = Arc::new(Schema::new(fields));
@@ -462,7 +515,7 @@ async fn number_rows(
             RecordBatch::try_new(Arc::clone(&schema), columns).map_err(DataFusionError::from)?,
         );
     }
-    scratch.register("rows", schema, numbered)
+    Ok((scratch.register("rows", schema, numbered)?, read))
 }
 
 /// Run query `sql` with semcast's syntax (a `MEANS` in a condition, say).
@@ -485,18 +538,27 @@ enum Action<'a> {
     Delete,
 }
 
+/// How a statement takes a target row that matches more than once.
+#[derive(Clone, Copy, PartialEq)]
+enum Repeats {
+    /// `UPDATE ... FROM`: its first match, as Postgres does.
+    FirstMatch,
+    /// `MERGE`: an error, as Postgres raises.
+    Refuse,
+}
+
 /// Apply `action` to the target rows that `FROM <from> WHERE <selection>`
-/// matches, the target read under its alias; how many rows it changed. A
-/// row matched more than once takes its first match, as Postgres does.
+/// matches, the target read under its alias; how many rows it changed.
 async fn rewrite_rows(
     ctx: &SessionContext,
     target: &Target,
     from: &str,
     selection: Option<&str>,
     action: Action<'_>,
+    repeats: Repeats,
 ) -> Result<u64> {
     let mut scratch = Scratch::new(ctx);
-    let rows = number_rows(ctx, target, &mut scratch).await?;
+    let (rows, read) = number_rows(ctx, target, &mut scratch).await?;
     let alias = target.alias.to_string();
     let row = quote(ROW);
 
@@ -511,7 +573,7 @@ async fn rewrite_rows(
                 .0
                 .last()
                 .and_then(|part| part.as_ident())
-                .map(|ident| ident.value.clone())
+                .map(normalized)
                 .ok_or_else(|| plan_error(format!("{column} is not a column")))?;
             let index = target
                 .schema
@@ -536,7 +598,7 @@ async fn rewrite_rows(
         matching.push_str(" WHERE ");
         matching.push_str(selection);
     }
-    let matched = first_per_row(collect(ctx, &matching).await?)?;
+    let matched = first_per_row(collect(ctx, &matching).await?, repeats)?;
     let count = matched.iter().map(|b| b.num_rows() as u64).sum::<u64>();
     if count == 0 {
         return Ok(0);
@@ -555,7 +617,7 @@ async fn rewrite_rows(
                 Some(value) => format!(
                     "CASE WHEN m.{row} IS NULL THEN n.{column} \
                      ELSE arrow_cast(m.\"__semcast_value_{value}\", '{}') END AS {column}",
-                    field.data_type()
+                    field.data_type().to_string().replace('\'', "''")
                 ),
                 None => format!("n.{column}"),
             }
@@ -570,12 +632,12 @@ async fn rewrite_rows(
     }
     rebuilt.push_str(&format!(" ORDER BY n.{row}"));
     let rebuilt = collect(ctx, &rebuilt).await?;
-    write_back(ctx, target, &mut scratch, rebuilt).await?;
+    write_back(ctx, target, &mut scratch, read, rebuilt).await?;
     Ok(count)
 }
 
-/// Keep each row number's first match only.
-fn first_per_row(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+/// Keep each row number's first match only, or refuse a repeat.
+fn first_per_row(batches: Vec<RecordBatch>, repeats: Repeats) -> Result<Vec<RecordBatch>> {
     let mut seen = HashSet::new();
     let mut kept = Vec::with_capacity(batches.len());
     for batch in batches {
@@ -588,33 +650,78 @@ fn first_per_row(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
             .iter()
             .map(|row| Some(row.is_some_and(|r| seen.insert(r))))
             .collect();
+        if repeats == Repeats::Refuse && keep.false_count() > 0 {
+            return Err(plan_error(
+                "MERGE matched a target row more than once: its ON condition must match \
+                 each target row to at most one source row",
+            ));
+        }
         kept.push(filter_record_batch(&batch, &keep).map_err(DataFusionError::from)?);
     }
     Ok(kept)
 }
 
-/// Replace the target's rows with `rows`, through its own provider.
+/// Replace the target's rows, `read` before the statement ran, with
+/// `rows`, through its own provider.
+///
+/// Refused if the table no longer holds `read`: another statement wrote it
+/// meanwhile, and writing back would lose that. If the new rows fail to
+/// insert, the old ones are put back.
 async fn write_back(
     ctx: &SessionContext,
     target: &Target,
     scratch: &mut Scratch<'_>,
+    read: Vec<RecordBatch>,
     rows: Vec<RecordBatch>,
 ) -> Result<()> {
+    let name = &target.name;
+    for (index, field) in target.schema.fields().iter().enumerate() {
+        if !field.is_nullable() && rows.iter().any(|b| b.column(index).null_count() > 0) {
+            return Err(plan_error(format!(
+                "column {} of {name} can't be NULL",
+                field.name()
+            )));
+        }
+    }
+    let now = ctx.table(target.reference.clone()).await?.collect().await?;
+    if !same_rows(&target.schema, &read, &now)? {
+        return Err(plan_error(format!(
+            "{name} changed while the statement ran; nothing was written, run it again"
+        )));
+    }
     let schema = rows
         .first()
         .map(|batch| batch.schema())
         .unwrap_or_else(|| Arc::clone(&target.schema));
     let rebuilt = scratch.register("rebuilt", schema, rows)?;
-    let name = &target.name;
     ctx.sql(&format!("DELETE FROM {name}"))
         .await?
         .collect()
         .await?;
-    ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {rebuilt}"))
-        .await?
-        .collect()
-        .await?;
+    let inserted = async {
+        ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {rebuilt}"))
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    if let Err(error) = inserted {
+        let before = scratch.register("before", Arc::clone(&target.schema), read)?;
+        ctx.sql(&format!("INSERT INTO {name} SELECT * FROM {before}"))
+            .await?
+            .collect()
+            .await?;
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Whether two reads of a table hold the same rows in the same order.
+fn same_rows(schema: &SchemaRef, a: &[RecordBatch], b: &[RecordBatch]) -> Result<bool> {
+    use datafusion::arrow::compute::concat_batches;
+    let a = concat_batches(schema, a).map_err(DataFusionError::from)?;
+    let b = concat_batches(schema, b).map_err(DataFusionError::from)?;
+    Ok(a.columns() == b.columns())
 }
 
 /// `, <table>[, <table>...]`: the FROM list, read after the target.
@@ -652,6 +759,7 @@ async fn update_from(ctx: &SessionContext, update: ast::Update) -> Result<u64> {
         &from,
         selection.as_deref(),
         Action::Update(&update.assignments),
+        Repeats::FirstMatch,
     )
     .await
 }
@@ -756,11 +864,20 @@ async fn merge_into(ctx: &SessionContext, merge: ast::Merge) -> Result<u64> {
                     &from,
                     Some(&selection),
                     Action::Update(&update.assignments),
+                    Repeats::Refuse,
                 )
                 .await?
             }
             MergeAction::Delete { .. } => {
-                rewrite_rows(ctx, &target, &from, Some(&selection), Action::Delete).await?
+                rewrite_rows(
+                    ctx,
+                    &target,
+                    &from,
+                    Some(&selection),
+                    Action::Delete,
+                    Repeats::Refuse,
+                )
+                .await?
             }
             MergeAction::Insert(_) => return Err(plan_error(SUBSET)),
         };

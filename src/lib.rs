@@ -122,7 +122,11 @@ pub(crate) async fn run_sql(
     match plan(ctx, text).await? {
         // Boxed, as everything run_sql awaits that plans or runs a query:
         // nested in its future, the type makes rustc's checks crawl.
-        Planned::CompatDml(dml) => Box::pin(sql::dml::execute(ctx, dml)).await,
+        Planned::CompatDml(dml) => {
+            // Under the server's default caps: it takes no WITH clauses.
+            let capped = capped_context(ctx, defaults);
+            Box::pin(sql::dml::execute(capped.as_ref().unwrap_or(ctx), dml)).await
+        }
         Planned::Rename(rename) => {
             catalog::rename_relation(ctx, &rename).await?;
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
@@ -170,14 +174,34 @@ pub(crate) async fn run_sql(
                 }
                 return catalog::execute_ddl(ctx, plan, text, record).await;
             }
-            // An uncorrelated subquery has one answer: ask it first, so the
-            // table gets the predicate as literals it can apply.
-            let plan = Box::pin(sql::dml::resolve_subqueries(ctx, plan)).await?;
+            // Refused before anything is asked, then: an uncorrelated
+            // subquery has one answer, so ask it first, under the
+            // statement's error ratio, and the table gets the predicate as
+            // literals it can apply.
+            reject_semantic_dml(&plan)?;
+            let resolving = match clauses.max_error_ratio {
+                Some(ratio) => {
+                    let mut state = ctx.state();
+                    state
+                        .config_mut()
+                        .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+                    std::borrow::Cow::Owned(SessionContext::new_with_state(state))
+                }
+                None => std::borrow::Cow::Borrowed(ctx),
+            };
+            let plan = Box::pin(sql::dml::resolve_subqueries(&resolving, plan)).await?;
+            let verb = match &plan {
+                datafusion::logical_expr::LogicalPlan::Dml(dml)
+                    if dml.op == datafusion::logical_expr::WriteOp::Delete =>
+                {
+                    "DELETE"
+                }
+                _ => "UPDATE",
+            };
             let Some(plan) = Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
             else {
-                return sql::dml::count_frame(ctx, 0);
+                return sql::dml::count_frame(ctx, 0, verb);
             };
-            reject_semantic_dml(&plan)?;
             let frame = ctx.execute_logical_plan(plan).await?;
             // The statement's own cap rides its own copy of the session
             // state: the context is shared across connections, so it must
@@ -560,7 +584,10 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                 }
             }
         }
-        dml.input.apply_with_subqueries(|node| {
+        // The statement's own plan: an uncorrelated subquery is a query of
+        // its own, run first (`sql::dml::resolve_subqueries`), where MEANS
+        // asks as anywhere; a correlated one is refused below.
+        dml.input.apply(|node| {
             if let LogicalPlan::Filter(filter) = node
                 && filter.predicate.exists(|e| {
                     Ok(matches!(e, Expr::Column(column) if semantic.contains(&column.name)))
@@ -584,10 +611,17 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     return Ok(TreeNodeRecursion::Stop);
                 }
                 let subquery = expr.exists(|e| {
-                    Ok(matches!(
-                        e,
-                        Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
-                    ))
+                    Ok(match e {
+                        Expr::InSubquery(datafusion::logical_expr::expr::InSubquery {
+                            subquery,
+                            ..
+                        })
+                        | Expr::Exists(datafusion::logical_expr::expr::Exists {
+                            subquery, ..
+                        })
+                        | Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+                        _ => false,
+                    })
                 })?;
                 if subquery {
                     refusal = Some(format!(

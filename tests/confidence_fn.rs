@@ -561,3 +561,16 @@ impl SemanticCache for FirstWins {
         }
     }
 }
+
+/// A statement refused for its own MEANS asks nothing, not even its
+/// subquery.
+#[tokio::test]
+async fn a_refused_delete_runs_no_subquery() {
+    let model = Arc::new(furious_model());
+    let ctx = tickets(Arc::clone(&model) as _, Arc::new(InMemoryCache::default())).await;
+    let sql = "DELETE FROM tickets WHERE body MEANS 'is angry' \
+               AND id IN (SELECT id FROM tickets WHERE body MEANS 'x')";
+    let error = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(error.contains("affect every row"), "{error}");
+    assert_eq!(model.completion_calls(), 0);
+}
