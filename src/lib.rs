@@ -405,8 +405,15 @@ async fn execute_semantic_ddl(
                 _ => Vec::new(),
             };
             // Read before anything changes: a failed read changes nothing.
-            let saved = match catalog {
-                Some(catalog) => catalog.entries()?,
+            // Only views re-planned are re-saved, and only plannable ones
+            // are; the read waits on the file, so off the async workers.
+            let saved = match catalog.filter(|_| !plannable.is_empty()) {
+                Some(catalog) => {
+                    let catalog = catalog.clone();
+                    tokio::task::spawn_blocking(move || catalog.entries())
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))??
+                }
                 None => Vec::new(),
             };
             let defined = registry.define(ty, on_exists)?;
