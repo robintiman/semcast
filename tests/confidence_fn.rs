@@ -574,3 +574,27 @@ async fn a_refused_delete_runs_no_subquery() {
     assert!(error.contains("affect every row"), "{error}");
     assert_eq!(model.completion_calls(), 0);
 }
+
+/// What needs no model is settled before a subquery asks; WITH RECALL is
+/// refused, since a pruned match would change the wrong rows.
+#[tokio::test]
+async fn a_delete_settles_before_asking_and_refuses_recall() {
+    let model = Arc::new(furious_model());
+    let ctx = tickets(Arc::clone(&model) as _, Arc::new(InMemoryCache::default())).await;
+    run(
+        &ctx,
+        "DELETE FROM tickets WHERE false AND id IN (SELECT id FROM tickets WHERE body MEANS 'is angry')",
+    )
+    .await;
+    let sql = "DELETE FROM tickets WHERE random() < 0.5 AND id IN \
+               (SELECT id FROM tickets WHERE body MEANS 'is angry')";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("volatile"), "{err}");
+    let sql = "DELETE FROM tickets WHERE id NOT IN \
+               (SELECT id FROM tickets WHERE body MEANS 'is angry') WITH RECALL 0.9";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("WITH RECALL"), "{err}");
+    assert_eq!(model.completion_calls(), 0, "nothing asked");
+    let batches = run(&ctx, "SELECT id FROM tickets ORDER BY id").await;
+    assert_eq!(ids(&batches), [1, 2, 3]);
+}

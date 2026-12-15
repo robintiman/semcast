@@ -182,6 +182,33 @@ pub(crate) async fn run_sql(
                 return Ok(explained);
             }
             reject_semantic_dml(&plan)?;
+            let verb = match &plan {
+                datafusion::logical_expr::LogicalPlan::Dml(dml)
+                    if dml.op == datafusion::logical_expr::WriteOp::Delete =>
+                {
+                    "DELETE"
+                }
+                _ => "UPDATE",
+            };
+            if matches!(plan, datafusion::logical_expr::LogicalPlan::Dml(_)) {
+                // A subquery's answer decides which rows change: a match an
+                // index or scorer pruned would be touched or spared wrongly.
+                if clauses.recall.is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "a {verb} is decided by its subqueries' whole answers: WITH \
+                         RECALL would let a pruned match change the wrong rows"
+                    ))
+                    .into());
+                }
+                // What needs no model is settled first: a volatile or false
+                // condition is decided before any subquery asks.
+                let Some(settled) =
+                    Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+                else {
+                    return sql::dml::count_frame(ctx, 0, verb);
+                };
+                plan = settled;
+            }
             let resolving = match clauses.max_error_ratio {
                 Some(ratio) => {
                     let mut state = ctx.state();
@@ -193,14 +220,6 @@ pub(crate) async fn run_sql(
                 None => std::borrow::Cow::Borrowed(ctx),
             };
             let plan = Box::pin(sql::dml::resolve_subqueries(&resolving, plan)).await?;
-            let verb = match &plan {
-                datafusion::logical_expr::LogicalPlan::Dml(dml)
-                    if dml.op == datafusion::logical_expr::WriteOp::Delete =>
-                {
-                    "DELETE"
-                }
-                _ => "UPDATE",
-            };
             let Some(plan) = Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
             else {
                 return sql::dml::count_frame(ctx, 0, verb);
