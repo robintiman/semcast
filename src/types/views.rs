@@ -83,11 +83,29 @@ async fn swap_if_current(
 /// SEMANTIC COLUMN` between reading a view's columns and swapping it would
 /// be lost. A view another statement replaced or dropped meanwhile is left
 /// to that statement.
-pub(crate) async fn replan_views_using(
+/// The views reading `type_name` whose text plans now, before the type
+/// changes. One that doesn't (its table was dropped or replaced since; it
+/// still reads the provider it was planned over) is no business of the
+/// replace: [`replan_views_using`] leaves it as it is.
+pub(crate) async fn plannable_views_using(
     ctx: &SessionContext,
     type_name: &str,
-) -> crate::Result<ReplannedViews> {
-    let _alters = crate::semantic_column::ALTERS.lock().await;
+) -> crate::Result<Vec<TableReference>> {
+    let mut plannable = Vec::new();
+    for (_, name, provider) in dependents(ctx, type_name).await? {
+        let view = view_of(&provider).expect("collected as a view");
+        if replan(ctx, view).await.is_ok() {
+            plannable.push(name);
+        }
+    }
+    Ok(plannable)
+}
+
+/// Every view reading `type_name`, innermost first, with its depth.
+async fn dependents(
+    ctx: &SessionContext,
+    type_name: &str,
+) -> crate::Result<Vec<(usize, TableReference, Arc<dyn TableProvider>)>> {
     let mut dependents = Vec::new();
     for catalog_name in ctx.catalog_names() {
         let Some(catalog) = ctx.catalog(&catalog_name) else {
@@ -114,9 +132,24 @@ pub(crate) async fn replan_views_using(
     }
     // Innermost first, so a view over a view plans against the new one.
     dependents.sort_by_key(|(depth, _, _)| *depth);
+    Ok(dependents)
+}
 
+/// Plan every view reading `type_name` again from its text, against the
+/// type as it is now; `plannable` names the views whose text planned
+/// before the change (from [`plannable_views_using`]); the others are left
+/// alone.
+pub(crate) async fn replan_views_using(
+    ctx: &SessionContext,
+    type_name: &str,
+    plannable: &[TableReference],
+) -> crate::Result<ReplannedViews> {
+    let _alters = crate::semantic_column::ALTERS.lock().await;
     let mut replanned = ReplannedViews::default();
-    for (_, name, old) in dependents {
+    for (_, name, old) in dependents(ctx, type_name).await? {
+        if !plannable.contains(&name) {
+            continue;
+        }
         let view = view_of(&old).expect("collected as a view");
         let new = match replan(ctx, view).await.and_then(|new| rewrap(&old, new)) {
             Ok(new) => new,

@@ -31,6 +31,9 @@ pub struct TypeRegistry {
     /// Held across a type statement: a replace defines, re-plans the views
     /// over the type and may roll back, and none of it may interleave.
     ddl: tokio::sync::Mutex<()>,
+    /// Bumped by every change, so a statement planned against the types can
+    /// tell whether they changed before it took effect.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl TypeRegistry {
@@ -38,6 +41,16 @@ impl TypeRegistry {
     /// drops a type.
     pub async fn lock_ddl(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.ddl.lock().await
+    }
+
+    /// How many times the types have changed.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn changed(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Register a type. Re-registering an existing name is an error.
@@ -66,17 +79,23 @@ impl TypeRegistry {
             }
         }
         types.insert(key, Arc::new(ty));
+        self.changed();
         Ok(true)
     }
 
     /// Remove the type registered under `name` (case-insensitive); whether
     /// there was one.
     pub fn unregister(&self, name: &str) -> bool {
-        self.types
+        let removed = self
+            .types
             .lock()
             .expect("type registry poisoned")
             .remove(&name.to_lowercase())
-            .is_some()
+            .is_some();
+        if removed {
+            self.changed();
+        }
+        removed
     }
 
     /// The type registered under `name` (case-insensitive), if any.

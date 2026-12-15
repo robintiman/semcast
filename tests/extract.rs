@@ -461,3 +461,31 @@ async fn a_replace_re_plans_views_from_their_text() {
     let definition = view.definition().unwrap();
     assert!(definition.contains("WITH SIMILARITY 0.95"), "{definition}");
 }
+
+/// A view whose text no longer plans for another reason (its table was
+/// dropped; it still reads the table it was planned over) doesn't block a
+/// replace: it is left as it is.
+#[tokio::test]
+async fn a_view_stale_for_another_reason_does_not_block_a_replace() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW over_copy AS SELECT CAST(transcript AS Ticket).stage AS stage FROM copy",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let before = ctx.table_provider("over_copy").await.unwrap();
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+    let after = ctx.table_provider("over_copy").await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &after), "left as it was");
+}

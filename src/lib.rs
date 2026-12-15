@@ -119,7 +119,39 @@ pub(crate) async fn run_sql(
     record: bool,
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
-    match plan(ctx, text).await? {
+    // A view keeps the plan its CASTs resolved against the semantic types,
+    // so it is created holding the type lock, and planned again if a type
+    // changed between planning it and taking the lock (a replace re-plans
+    // only the views it finds registered).
+    let runtime = index::runtime(ctx).ok();
+    let mut types_held = None;
+    let planned = loop {
+        let generation = runtime.as_ref().map(|r| r.type_registry().generation());
+        let planned = plan(ctx, text).await?;
+        let creates_view = matches!(
+            &planned,
+            Planned::Plan(plan, _) if matches!(
+                plan.as_ref(),
+                datafusion::logical_expr::LogicalPlan::Ddl(
+                    datafusion::logical_expr::DdlStatement::CreateView(_)
+                )
+            )
+        );
+        let Some(registry) = runtime
+            .as_ref()
+            .map(|r| r.type_registry())
+            .filter(|_| creates_view)
+        else {
+            break planned;
+        };
+        let held = registry.lock_ddl().await;
+        if Some(registry.generation()) == generation {
+            types_held = Some(held);
+            break planned;
+        }
+    };
+    let _types_held = types_held;
+    match planned {
         Planned::Rename(rename) => {
             catalog::rename_relation(ctx, &rename).await?;
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
@@ -363,10 +395,19 @@ async fn execute_semantic_ddl(
             }
             // Save what the statement did: `IF NOT EXISTS` over a defined
             // name changes nothing.
+            // Which views over the type plan from their text now: one
+            // that doesn't is stale for another reason, and the replace
+            // leaves it be.
+            let plannable = match (&previous, on_exists) {
+                (Some(_), types::registry::OnExists::Replace) => {
+                    types::views::plannable_views_using(ctx, &name).await?
+                }
+                _ => Vec::new(),
+            };
             let defined = registry.define(ty, on_exists)?;
             let mut replanned = types::views::ReplannedViews::default();
             if defined && let Some(previous) = previous {
-                match types::views::replan_views_using(ctx, &name).await {
+                match types::views::replan_views_using(ctx, &name, &plannable).await {
                     Ok(views) => replanned = views,
                     Err(error) => {
                         registry.define((*previous).clone(), types::registry::OnExists::Replace)?;
