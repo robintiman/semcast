@@ -1,7 +1,7 @@
 //! `SystemOneProvider` against a canned `/v1/systemone` server on a local
 //! port: the questions it sends for each kind of decision, how it reads the
-//! answers back into each request's own contract, and how it reads a long
-//! text in windows. Offline.
+//! answers back into each request's own contract, and how it refuses a long
+//! text. Offline.
 
 use std::sync::{Arc, Mutex};
 
@@ -229,35 +229,32 @@ async fn a_scale_is_scored_by_its_expected_level() {
 }
 
 #[tokio::test]
-async fn a_long_text_is_read_in_windows_and_any_window_decides() {
-    // Only the window holding the needle says yes.
-    let (url, seen) = serve(|seen: &Seen| {
-        let p = if seen.body["state"].as_str().unwrap().contains("NEEDLE") {
-            0.95
-        } else {
-            0.05
-        };
-        answering(p)(seen)
-    })
-    .await;
+async fn a_text_over_the_limit_fails_its_row_without_a_call() {
+    let (url, seen) = serve(answering(0.9)).await;
     let provider = SystemOneProvider::new(&url, "d3")
         .unwrap()
         .with_max_state_bytes(4096);
-    let text = "filler words here. ".repeat(1000) + "NEEDLE";
-    let answer = provider
-        .complete(vec![request(&text, yes_no("needle?"))])
-        .await
-        .remove(0)
-        .unwrap();
-    assert_eq!(answer.text, "yes");
-    assert_eq!(answer.yes_probability, Some(0.95));
-    let seen = seen.lock().unwrap();
-    assert!(seen.len() > 1, "one call per window");
+    // Never answered from part of the text: a window without the evidence
+    // would say yes to "has no termination clause", and a split join pair
+    // loses one side.
+    let long = "a contract clause. ".repeat(1000);
+    let answers = provider
+        .complete(vec![
+            request(&long, yes_no("has no termination clause?")),
+            request("short", yes_no("q?")),
+        ])
+        .await;
+    let error = answers[0].as_ref().unwrap_err();
     assert!(
-        seen.iter()
-            .all(|s| s.body["state"].as_str().unwrap().len() <= 4096)
+        error.to_string().contains("--decision-max-bytes"),
+        "{error}"
     );
-    assert_eq!(answer.input_tokens, 50 * seen.len());
+    assert_eq!(answers[1].as_ref().unwrap().text, "yes");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "only the short text is asked"
+    );
 }
 
 #[tokio::test]

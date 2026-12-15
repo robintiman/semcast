@@ -14,11 +14,13 @@
 //! parse it as they parse a chat model's. A request's questions go in one
 //! call, over one reading of the state.
 //!
-//! A state longer than [`DEFAULT_MAX_STATE_BYTES`] (servers cap a request:
-//! Ollama refuses past 64 KiB) is read in overlapping windows, one call
-//! each, and the windows' answers combine by maximum: a document shows a
-//! condition when any part of it does, and is as relevant as its most
-//! relevant part. Every byte is read; none is cut.
+//! A state longer than the provider's limit ([`DEFAULT_MAX_STATE_BYTES`]
+//! unless set: servers cap a request, and Ollama refuses past 64 KiB) fails
+//! its row without a call. It is never cut or read in parts: a verdict on
+//! part of a document is wrong for any condition about the whole of it
+//! ("has no termination clause"), and a join pair split in two loses one
+//! side. Raise the limit to what the server and model take, or give the
+//! role to a chat model with a longer context.
 //!
 //! The wording of the questions ([`means_question`], [`match_question`],
 //! [`relevance_question`]) is part of every answer this provider gives, so
@@ -39,10 +41,6 @@ pub const DECISION_PROMPT_VERSION: &str = "decide-v1";
 /// The longest state sent in one request, in bytes. Below Ollama's 64 KiB
 /// cap on a request's text, with room for the questions.
 pub const DEFAULT_MAX_STATE_BYTES: usize = 48 * 1024;
-
-/// Bytes each window repeats of the one before, so a sentence cut at a
-/// window's edge is read whole in the next.
-const WINDOW_OVERLAP_BYTES: usize = 1024;
 
 /// The yes/no question a `MEANS` condition asks. `chunked`: the state is a
 /// document's best excerpts, separated by `---`, not its whole text.
@@ -124,10 +122,10 @@ impl SystemOneProvider {
         })
     }
 
-    /// Read states longer than `bytes` in windows of that size (at least
-    /// 4 KiB).
+    /// Refuse states longer than `bytes` (their rows fail), rather than
+    /// [`DEFAULT_MAX_STATE_BYTES`].
     pub fn with_max_state_bytes(mut self, bytes: usize) -> Self {
-        self.max_state_bytes = bytes.max(4 * 1024);
+        self.max_state_bytes = bytes;
         self
     }
 
@@ -138,17 +136,17 @@ impl SystemOneProvider {
                 self.id()
             ))
         })?;
-        let questions = questions_of(decision);
-        let mut best: Vec<f64> = vec![f64::NEG_INFINITY; questions.len()];
-        let mut input_tokens = 0;
-        for state in windows(&request.input, self.max_state_bytes) {
-            let (answers, tokens) = self.ask(state, &questions).await?;
-            input_tokens += tokens;
-            for (best, answer) in best.iter_mut().zip(answers) {
-                *best = best.max(answer);
-            }
+        if request.input.len() > self.max_state_bytes {
+            return Err(SemcastError::Model(format!(
+                "{} reads at most {} bytes per text (--decision-max-bytes); this one has {}",
+                self.id(),
+                self.max_state_bytes,
+                request.input.len()
+            )));
         }
-        Ok(answer_of(decision, &best, input_tokens))
+        let questions = questions_of(decision);
+        let (answers, input_tokens) = self.ask(&request.input, &questions).await?;
+        Ok(answer_of(decision, &answers, input_tokens))
     }
 
     /// One call: every question over one state, each answer as a number
@@ -267,40 +265,6 @@ fn answer_of(decision: &Decision, numbers: &[f64], input_tokens: usize) -> Compl
     }
 }
 
-/// `text` in windows of at most `max_bytes`, each repeating the last
-/// [`WINDOW_OVERLAP_BYTES`] of the one before and ending at whitespace
-/// where it can. One window when it fits.
-fn windows(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
-        return vec![text];
-    }
-    let overlap = WINDOW_OVERLAP_BYTES.min(max_bytes / 4);
-    let mut windows = Vec::new();
-    let mut start = 0;
-    loop {
-        let mut end = floor_char_boundary(text, (start + max_bytes).min(text.len()));
-        if end < text.len() {
-            // Break at whitespace in the window's last eighth, if any.
-            let floor = floor_char_boundary(text, end - max_bytes / 8);
-            if let Some(at) = text[floor..end].rfind(char::is_whitespace) {
-                end = floor + at + 1;
-            }
-        }
-        windows.push(&text[start..end]);
-        if end == text.len() {
-            return windows;
-        }
-        start = floor_char_boundary(text, end - overlap);
-    }
-}
-
-fn floor_char_boundary(text: &str, mut at: usize) -> usize {
-    while !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
-
 #[async_trait]
 impl ModelProvider for SystemOneProvider {
     /// Names the endpoint, the model and the question wording.
@@ -330,33 +294,6 @@ impl ModelProvider for SystemOneProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_short_text_is_one_window() {
-        assert_eq!(windows("abc def", 4096), vec!["abc def"]);
-    }
-
-    #[test]
-    fn windows_cover_every_byte_and_overlap() {
-        let text = "word ".repeat(10_000) + "ünïcödé ".repeat(2_000).as_str();
-        let parts = windows(&text, 4096);
-        assert!(parts.len() > 1);
-        assert!(parts.iter().all(|w| w.len() <= 4096));
-        // Each window starts inside the one before (they overlap) and the
-        // last reaches the end: every byte is read.
-        let offset = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
-        assert_eq!(offset(parts[0]), 0);
-        let mut covered = 0;
-        for part in &parts {
-            assert!(
-                offset(part) < covered || covered == 0,
-                "gap before {}",
-                offset(part)
-            );
-            covered = offset(part) + part.len();
-        }
-        assert_eq!(covered, text.len());
-    }
 
     #[test]
     fn answers_in_the_requests_own_contract() {

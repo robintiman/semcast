@@ -106,7 +106,7 @@ Flags of `semcast serve`:
 | `--decision-model` | off | model for closed questions; see [Decision models](#decision-models) |
 | `--decision-provider` | `systemone` | serves `--decision-model`: `systemone` (a decision model behind `/v1/systemone`), or a chat model via `ollama`, `openai` or `anthropic` |
 | `--decision-url` | `--ollama-url` | root URL of the `/v1/systemone` server (Ollama, llama.cpp's `llama-server`) |
-| `--decision-max-bytes` | `49152` | longest text a decision model reads per request; longer texts are read in overlapping windows, and any window that shows the condition decides |
+| `--decision-max-bytes` | `49152` | longest text a `systemone` decision model is asked about; a longer one fails its row (see [Failed rows](#failed-rows)), never cut |
 | `--embed-provider` | `ollama` | embeddings: `ollama`, `voyage`, or `openai` |
 | `--embed-model` | `nomic-embed-text` | Ollama embedding model |
 | `--voyage-model` | `voyage-4-large` | Voyage embedding model; documents and queries are embedded with their `input_type`. Indexes saved by v0.5 or earlier are rebuilt once on restore |

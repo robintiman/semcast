@@ -82,10 +82,10 @@ struct ServeArgs {
     /// Root URL of the `/v1/systemone` server. Default: `--ollama-url`.
     #[arg(long)]
     decision_url: Option<String>,
-    /// Longest text a decision model reads in one request, in bytes;
-    /// longer texts are read in overlapping windows, and a window that
-    /// shows the condition decides. Fit it to the server's request limit
-    /// (Ollama's is 64 KiB) and the model's context.
+    /// Longest text a `systemone` decision model is asked about, in bytes;
+    /// a longer one fails its row (it is never cut or read in parts). Fit
+    /// it to the server's request limit (Ollama's is 64 KiB) and the
+    /// model's context.
     #[arg(long, default_value_t = semcast::model::DEFAULT_MAX_STATE_BYTES)]
     decision_max_bytes: usize,
     /// Ollama embedding model used by semantic indexes
