@@ -367,6 +367,7 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     sql::rank::default_relevance_desc(&mut statement);
     // `GROUP BY MEANING OF t AS topic` names a column the optimizer has not
     // created yet; bind it before the planner tries to resolve it.
+    sql::cluster::reject_bad_aspects(&statement)?;
     sql::cluster::bind_meaning_labels(&mut statement);
     let mut plan = match ctx.state().statement_to_plan(statement).await {
         Ok(plan) => plan,
@@ -830,6 +831,23 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                          affect every row without asking the model. Keep the other \
                          rows instead: CREATE TABLE <new> AS SELECT * FROM <table> \
                          WHERE <key> NOT IN (SELECT <key> FROM <table> WHERE ... MEANS ...)"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                let extracts = expr.exists(|e| {
+                    Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+                        f.func.name(),
+                        sql::extract_udf::SEM_EXTRACT_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_FIELD_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_INLINE_UDF_NAME
+                    )))
+                })?;
+                if extracts {
+                    refusal = Some(format!(
+                        "{op} cannot filter on an extracted field: the table would get \
+                         a condition on a column it doesn't have. Keep the other rows \
+                         instead: CREATE TABLE <new> AS SELECT * FROM <table> WHERE <key> \
+                         NOT IN (SELECT <key> FROM <table> WHERE <condition on the field>)"
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
