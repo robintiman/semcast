@@ -369,14 +369,19 @@ impl Extractor {
                 }));
                 continue;
             };
+            let mut all_valid = true;
             for &unit_idx in &pending_row.pending_units {
-                self.apply_unit(
+                all_valid &= self.apply_unit(
                     &units[unit_idx],
                     &unit_ids[unit_idx],
                     &object,
                     pending_row,
                     &mut values,
                 );
+            }
+            // A field that failed to validate reads NULL, as a failed row's do.
+            if !all_valid {
+                failed_rows.push(pending_row.row);
             }
         }
         // A budget stop fails the statement; what was answered is stored.
@@ -406,7 +411,8 @@ impl Extractor {
     }
 
     /// Decode and validate one unit's fields from the model's JSON object,
-    /// writing the values and caching the unit only if every member validated.
+    /// writing the values and caching the unit only if every member validated;
+    /// whether every member did.
     fn apply_unit(
         &self,
         unit: &[&FieldSpec],
@@ -414,7 +420,7 @@ impl Extractor {
         object: &serde_json::Map<String, Value>,
         pending_row: &PendingRow,
         values: &mut HashMap<&str, Vec<ScalarValue>>,
-    ) {
+    ) -> bool {
         let mut decoded: Vec<(&FieldSpec, Value)> = Vec::with_capacity(unit.len());
         let mut all_valid = true;
         for spec in unit {
@@ -451,6 +457,7 @@ impl Extractor {
                     .collect(),
             );
         }
+        all_valid
     }
 
     /// One field of the typed `ASK` for `unit_id` ([`typed_unit`]) about `text`.

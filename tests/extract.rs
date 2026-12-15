@@ -610,3 +610,40 @@ async fn a_failed_row_does_not_pass_a_where_on_its_fields() {
     .await;
     assert_eq!(all.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
 }
+
+/// Under OR another branch may hold: a failed row is kept to be tested, as
+/// MEANS keeps it. A field that fails to validate drops its row too.
+#[tokio::test]
+async fn a_failed_row_is_kept_under_or_and_a_partial_answer_drops() {
+    let failing = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&failing) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped' OR meeting_id = 1",
+    )
+    .await;
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        1,
+        "meeting 1"
+    );
+
+    // `stage_quote` missing from every answer: no row passes as "not stated".
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL AND meeting_id < 3",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}

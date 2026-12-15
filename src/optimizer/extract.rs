@@ -140,8 +140,22 @@ impl ExtractRewriteRule {
         };
         let mut builder = NodeBuilder::new(&self.registry);
         // A row the model failed on would test as NULL ("not stated") and
-        // pass `IS NULL`: it is dropped, as a MEANS filter drops it.
-        builder.drop_failed = true;
+        // pass `IS NULL`: it is dropped, as a MEANS filter drops it. Under
+        // OR another branch may hold, and the row is kept to be tested, as
+        // MEANS keeps it.
+        builder.drop_failed = !extracting.iter().any(|conjunct| {
+            conjunct
+                .exists(|e| {
+                    Ok(matches!(
+                        e,
+                        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr {
+                            op: datafusion::logical_expr::Operator::Or,
+                            ..
+                        })
+                    ))
+                })
+                .unwrap_or(true)
+        });
         for marker in &markers {
             builder.observe(marker)?;
         }
