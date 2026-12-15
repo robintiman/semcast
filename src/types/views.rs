@@ -8,47 +8,86 @@
 //! now, as they would after a restart. A view that no longer plans (its
 //! field is gone) refuses the replace, and every view is put back.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::ViewTable;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{DdlStatement, Expr, LogicalPlan};
+use datafusion::optimizer::Analyzer;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::scalar::ScalarValue;
 
 use crate::semantic_column::SemanticColumnsTable;
 use crate::sql::extract_udf::{SEM_EXTRACT_FIELD_UDF_NAME, SEM_EXTRACT_UDF_NAME};
 
-/// The views a replace re-planned, with what they were, innermost first.
+/// The views a replace re-planned, innermost first: each name with the
+/// provider it had and the one it has now.
 #[derive(Default)]
 pub(crate) struct ReplannedViews {
-    old: Vec<(TableReference, Arc<dyn TableProvider>)>,
+    swapped: Vec<Swap>,
+}
+
+struct Swap {
+    name: TableReference,
+    old: Arc<dyn TableProvider>,
+    new: Arc<dyn TableProvider>,
 }
 
 impl ReplannedViews {
     /// The catalog names (`catalog.schema.view`) re-planned, innermost first.
     pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
-        self.old.iter().map(|(name, _)| name.to_string())
+        self.swapped.iter().map(|swap| swap.name.to_string())
     }
 
-    /// Put every view back as it was.
-    pub(crate) fn restore(self, ctx: &SessionContext) {
-        for (name, provider) in self.old.into_iter().rev() {
-            let _ = ctx.deregister_table(name.clone());
-            let _ = ctx.register_table(name, provider);
+    /// Put every view back as it was, unless something else has replaced
+    /// it since.
+    pub(crate) async fn restore(self, ctx: &SessionContext) {
+        for swap in self.swapped.into_iter().rev() {
+            swap_if_current(ctx, &swap.name, &swap.new, swap.old).await;
         }
     }
 }
 
+/// Register `new` under `name` if `name` is still `current`; whether it was.
+async fn swap_if_current(
+    ctx: &SessionContext,
+    name: &TableReference,
+    current: &Arc<dyn TableProvider>,
+    new: Arc<dyn TableProvider>,
+) -> bool {
+    match ctx.table_provider(name.clone()).await {
+        Ok(registered) if Arc::ptr_eq(&registered, current) => {}
+        _ => return false,
+    }
+    // No await between the check and the swap.
+    if ctx.deregister_table(name.clone()).is_err() {
+        return false;
+    }
+    if ctx.register_table(name.clone(), Arc::clone(&new)).is_err() {
+        let _ = ctx.register_table(name.clone(), Arc::clone(current));
+        return false;
+    }
+    true
+}
+
 /// Re-plan every view reading semantic type `type_name` from its text. On
 /// error, the views are as they were.
+///
+/// Holds the semantic-column lock throughout: an `ALTER TABLE v ADD
+/// SEMANTIC COLUMN` between reading a view's columns and swapping it would
+/// be lost. A view another statement replaced or dropped meanwhile is left
+/// to that statement.
 pub(crate) async fn replan_views_using(
     ctx: &SessionContext,
     type_name: &str,
 ) -> crate::Result<ReplannedViews> {
+    let _alters = crate::semantic_column::ALTERS.lock().await;
     let mut dependents = Vec::new();
     for catalog_name in ctx.catalog_names() {
         let Some(catalog) = ctx.catalog(&catalog_name) else {
@@ -77,30 +116,28 @@ pub(crate) async fn replan_views_using(
     dependents.sort_by_key(|(depth, _, _)| *depth);
 
     let mut replanned = ReplannedViews::default();
-    for (_, name, provider) in dependents {
-        let view = view_of(&provider).expect("collected as a view");
-        let swapped = match replan(ctx, view).await {
-            Ok(new) => rewrap(&provider, new).and_then(|new| {
-                ctx.deregister_table(name.clone())
-                    .and_then(|_| ctx.register_table(name.clone(), new))
-                    .map_err(crate::SemcastError::from)
-            }),
-            Err(error) => Err(error),
+    for (_, name, old) in dependents {
+        let view = view_of(&old).expect("collected as a view");
+        let new = match replan(ctx, view).await.and_then(|new| rewrap(&old, new)) {
+            Ok(new) => new,
+            Err(error) => {
+                replanned.restore(ctx).await;
+                return Err(DataFusionError::Plan(format!(
+                    "view {name} reads semantic type {type_name}, and its text no longer \
+                     plans after the replace: {error}"
+                ))
+                .into());
+            }
         };
-        if let Err(error) = swapped {
-            replanned.restore(ctx);
-            return Err(DataFusionError::Plan(format!(
-                "view {name} reads semantic type {type_name} and does not plan under the \
-                 new definition ({error}); drop or change the view first"
-            ))
-            .into());
+        if swap_if_current(ctx, &name, &old, Arc::clone(&new)).await {
+            replanned.swapped.push(Swap { name, old, new });
         }
-        replanned.old.push((name, provider));
     }
     Ok(replanned)
 }
 
-/// The view's plan, planned again from its SQL text.
+/// The view's plan, planned again from its SQL text and checked as
+/// DataFusion checks a view it creates (`SessionContext::create_view`).
 async fn replan(ctx: &SessionContext, view: &ViewTable) -> crate::Result<ViewTable> {
     let Some(definition) = view.definition() else {
         return Err(DataFusionError::Plan("it has no SQL text to plan again".to_owned()).into());
@@ -116,6 +153,21 @@ async fn replan(ctx: &SessionContext, view: &ViewTable) -> crate::Result<ViewTab
         }
         query => query,
     };
+    let input = Analyzer::with_rules(vec![Arc::new(TypeCoercion::new())]).execute_and_check(
+        input,
+        &ConfigOptions::default(),
+        |_, _| {},
+    )?;
+    let mut seen = HashSet::new();
+    for field in input.schema().fields() {
+        if !seen.insert(field.name()) {
+            return Err(DataFusionError::Plan(format!(
+                "it has two columns named {}",
+                field.name()
+            ))
+            .into());
+        }
+    }
     Ok(ViewTable::new(input, Some(definition.clone())))
 }
 

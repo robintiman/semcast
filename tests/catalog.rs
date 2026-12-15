@@ -532,6 +532,7 @@ async fn views_follow_a_replaced_semantic_type() {
         "ALTER TABLE moods ADD SEMANTIC COLUMN upset AS (mood MEANS 'the customer is upset')",
     )
     .await;
+    run(&first, "CREATE VIEW all_moods AS SELECT * FROM moods").await;
 
     // The field `moods` reads is gone: refused, and nothing changed.
     let err = semcast::sql(
@@ -579,6 +580,18 @@ async fn views_follow_a_replaced_semantic_type() {
     assert!(out.contains("| 3  |"), "{out}");
     let ty = runtime(&second).type_registry().get("ticket").unwrap();
     assert_eq!(ty.fields.len(), 2);
+    let moods = second.table_provider("moods").await.unwrap();
+    assert!(
+        moods
+            .downcast_ref::<semcast::semantic_column::SemanticColumnsTable>()
+            .is_some(),
+        "the view's semantic column replays after the view"
+    );
+    let all = second.table_provider("all_moods").await.unwrap();
+    assert!(
+        all.schema().field_with_name("upset").is_ok(),
+        "a view over the view sees its semantic column"
+    );
 }
 
 #[tokio::test]

@@ -383,13 +383,16 @@ async fn execute_semantic_ddl(
                 let mut changes = vec![catalog::Change::Put(entry)];
                 // Saving the type moves it to the end of the replay order:
                 // the saved views that read it move after it, in order.
+                // A view's semantic columns follow it, as they did before.
                 let names: Vec<String> = replanned.names().collect();
                 let saved = catalog.entries()?;
                 for view in &names {
-                    if let Some(entry) = saved
-                        .iter()
-                        .find(|e| e.kind == catalog::EntryKind::Relation && &e.name == view)
-                    {
+                    let columns = format!("{view}(");
+                    for entry in saved.iter().filter(|e| {
+                        (e.kind == catalog::EntryKind::Relation && &e.name == view)
+                            || (e.kind == catalog::EntryKind::SemanticColumn
+                                && e.name.starts_with(&columns))
+                    }) {
                         changes.push(catalog::Change::Put(entry.clone()));
                     }
                 }
