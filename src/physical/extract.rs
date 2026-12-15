@@ -61,6 +61,8 @@ pub struct SemExtractExec {
     output_schema: SchemaRef,
     /// Failed rows across partitions; fails the statement past its cap.
     errors: Arc<ErrorTally>,
+    /// Drop a row the model failed on (it feeds a `WHERE`).
+    drop_failed: bool,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -90,6 +92,7 @@ impl SemExtractExec {
             cache,
             output_schema,
             errors: Arc::new(ErrorTally::new("SemExtractExec", DEFAULT_MAX_ERROR_RATIO)),
+            drop_failed: false,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -98,6 +101,12 @@ impl SemExtractExec {
     /// Fail the statement once more than `ratio` of the rows asked fail.
     pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
         self.errors = Arc::new(ErrorTally::new("SemExtractExec", ratio));
+        self
+    }
+
+    /// Drop rows the model failed on, counted in `rows_dropped`.
+    pub fn dropping_failed(mut self, drop_failed: bool) -> Self {
+        self.drop_failed = drop_failed;
         self
     }
 }
@@ -156,7 +165,8 @@ impl ExecutionPlan for SemExtractExec {
                 Arc::clone(&self.model),
                 Arc::clone(&self.cache),
             )?
-            .with_max_error_ratio(self.errors.max_ratio()),
+            .with_max_error_ratio(self.errors.max_ratio())
+            .dropping_failed(self.drop_failed),
         ))
     }
 
@@ -179,6 +189,8 @@ impl ExecutionPlan for SemExtractExec {
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
             fields_failed: MetricBuilder::new(&self.metrics).counter("fields_failed", partition),
+            rows_dropped: MetricBuilder::new(&self.metrics).counter("rows_dropped", partition),
+            drop_failed: self.drop_failed,
             errors: Arc::clone(&self.errors),
         });
         let stream = input.and_then(move |batch| {
@@ -217,6 +229,8 @@ struct Extractor {
     cache_hits: Count,
     rows_failed: Count,
     fields_failed: Count,
+    rows_dropped: Count,
+    drop_failed: bool,
     errors: Arc<ErrorTally>,
 }
 
@@ -339,6 +353,7 @@ impl Extractor {
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
         let mut failures = Vec::new();
+        let mut failed_rows = Vec::new();
         for (pending_row, completion) in pending.iter().zip(&completions) {
             let object = completion
                 .as_ref()
@@ -348,6 +363,7 @@ impl Extractor {
                 // Model error or unparseable response: all pending fields stay
                 // NULL for this row.
                 self.rows_failed.add(1);
+                failed_rows.push(pending_row.row);
                 failures.push(describe(completion, |c| {
                     format!("unparseable answer {:?}", c.text)
                 }));
@@ -376,9 +392,16 @@ impl Extractor {
                 .expect("field initialized");
             columns.push(ScalarValue::iter_to_array(column)?);
         }
-        Ok(RecordBatch::try_new(
-            Arc::clone(&self.output_schema),
-            columns,
+        let output = RecordBatch::try_new(Arc::clone(&self.output_schema), columns)?;
+        if !self.drop_failed || failed_rows.is_empty() {
+            return Ok(output);
+        }
+        self.rows_dropped.add(failed_rows.len());
+        let keep: datafusion::arrow::array::BooleanArray = (0..output.num_rows())
+            .map(|row| Some(!failed_rows.contains(&row)))
+            .collect();
+        Ok(datafusion::arrow::compute::filter_record_batch(
+            &output, &keep,
         )?)
     }
 
@@ -529,16 +552,21 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
 }
 
 /// Convert an already-normalized JSON value into the field's Arrow scalar.
+/// A blank or `"null"` text: no answer, as [`validate_field`] reads it.
+fn says_nothing(ty: &FieldType, value: &Value) -> bool {
+    matches!(ty, FieldType::Text)
+        && value
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"))
+}
+
 fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
     // A blank or `"null"` text says nothing, as `validate_field` reads it;
     // an answer stored before it did is read the same way.
-    let says_nothing = matches!(ty, FieldType::Text)
-        && value
-            .as_str()
-            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"));
+    let blank = says_nothing(ty, value);
     // A null of the column's own type: an untyped one can't share an array
     // with a list.
-    if value.is_null() || says_nothing {
+    if value.is_null() || blank {
         return ty
             .arrow_type()
             .ok()
@@ -555,8 +583,11 @@ fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
         FieldType::List(inner) => match value.as_array() {
             Some(items) => {
                 let inner_arrow = inner.arrow_type().unwrap_or(DataType::Utf8);
+                // Items that say nothing are dropped, as `validate_field`
+                // drops them from a fresh answer.
                 let scalars: Vec<ScalarValue> = items
                     .iter()
+                    .filter(|v| !v.is_null() && !says_nothing(inner, v))
                     .map(|v| scalar_from_normalized(inner, v))
                     .collect();
                 ScalarValue::List(ScalarValue::new_list(&scalars, &inner_arrow, true))
@@ -580,5 +611,12 @@ mod tests {
         }
         let scalar = scalar_from_normalized(&FieldType::Text, &Value::from("shipped"));
         assert_eq!(scalar, ScalarValue::Utf8(Some("shipped".to_owned())));
+        // In a list, such an item is dropped, as from a fresh answer.
+        let list = FieldType::List(Box::new(FieldType::Text));
+        let scalar = scalar_from_normalized(&list, &serde_json::json!(["", "x", null]));
+        let ScalarValue::List(array) = scalar else {
+            panic!("a list: {scalar:?}");
+        };
+        assert_eq!(array.value(0).len(), 1);
     }
 }

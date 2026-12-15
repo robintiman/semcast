@@ -572,3 +572,41 @@ async fn means_filters_before_extraction() {
     // MEANS asks both non-NULL rows; only the one it keeps is extracted.
     assert_eq!(mock.completion_calls(), 3);
 }
+
+/// A row the model fails on is dropped by a WHERE on its fields, as a
+/// MEANS filter drops it, not passed as "not stated"; in the SELECT list it
+/// reads NULL.
+#[tokio::test]
+async fn a_failed_row_does_not_pass_a_where_on_its_fields() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL ORDER BY meeting_id",
+    )
+    .await;
+    let ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, [3], "meeting 1 failed, meeting 3 has no text");
+    let all = rows(
+        &ctx,
+        "SELECT meeting_id, CAST(transcript AS MeetingFacts).stage_quote FROM meetings",
+    )
+    .await;
+    assert_eq!(all.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+}

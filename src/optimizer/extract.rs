@@ -139,6 +139,9 @@ impl ExtractRewriteRule {
             None => (*filter.input).clone(),
         };
         let mut builder = NodeBuilder::new(&self.registry);
+        // A row the model failed on would test as NULL ("not stated") and
+        // pass `IS NULL`: it is dropped, as a MEANS filter drops it.
+        builder.drop_failed = true;
         for marker in &markers {
             builder.observe(marker)?;
         }
@@ -346,6 +349,8 @@ struct NodeBuilder<'a> {
     registry: &'a TypeRegistry,
     named: Vec<NamedGroup>,
     inline: Vec<InlineGroup>,
+    /// The nodes feed a `WHERE`: a row the model failed on is dropped.
+    drop_failed: bool,
 }
 
 struct NamedGroup {
@@ -369,6 +374,7 @@ impl<'a> NodeBuilder<'a> {
             registry,
             named: Vec::new(),
             inline: Vec::new(),
+            drop_failed: false,
         }
     }
 
@@ -444,7 +450,8 @@ impl<'a> NodeBuilder<'a> {
                 let fields: Vec<&str> = group.fields.iter().map(String::as_str).collect();
                 group.full.pruned(&fields)?
             };
-            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?;
+            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
+                .dropping_failed(self.drop_failed);
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -470,7 +477,8 @@ impl<'a> NodeBuilder<'a> {
                 fields: vec![spec],
                 together: vec![],
             };
-            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?;
+            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
+                .dropping_failed(self.drop_failed);
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });

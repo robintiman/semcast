@@ -33,6 +33,10 @@ pub struct SemExtractNode {
     pub id: usize,
     /// Input schema plus one column per extracted field.
     pub output_schema: DFSchemaRef,
+    /// Drop a row the model failed on instead of passing it on with NULL
+    /// fields: set when a `WHERE` tests the fields, where NULL would read as
+    /// "not stated" and pass `IS NULL`.
+    pub drop_failed: bool,
 }
 
 impl SemExtractNode {
@@ -64,7 +68,14 @@ impl SemExtractNode {
             target,
             id,
             output_schema,
+            drop_failed: false,
         })
+    }
+
+    /// The node, dropping rows the model failed on.
+    pub fn dropping_failed(mut self, drop_failed: bool) -> Self {
+        self.drop_failed = drop_failed;
+        self
     }
 
     /// The output column carrying `field`, as an (unqualified) column
@@ -89,6 +100,7 @@ impl PartialEq for SemExtractNode {
             && self.source == other.source
             && self.target == other.target
             && self.id == other.id
+            && self.drop_failed == other.drop_failed
     }
 }
 
@@ -96,12 +108,20 @@ impl Eq for SemExtractNode {}
 
 impl PartialOrd for SemExtractNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.input, &self.source, &self.target, self.id).partial_cmp(&(
-            &other.input,
-            &other.source,
-            &other.target,
-            other.id,
-        ))
+        (
+            &self.input,
+            &self.source,
+            &self.target,
+            self.id,
+            self.drop_failed,
+        )
+            .partial_cmp(&(
+                &other.input,
+                &other.source,
+                &other.target,
+                other.id,
+                other.drop_failed,
+            ))
     }
 }
 
@@ -111,6 +131,7 @@ impl Hash for SemExtractNode {
         self.source.hash(state);
         self.target.hash(state);
         self.id.hash(state);
+        self.drop_failed.hash(state);
     }
 }
 
@@ -159,6 +180,7 @@ impl UserDefinedLogicalNodeCore for SemExtractNode {
             self.target.clone(),
             self.id,
         )
+        .map(|node| node.dropping_failed(self.drop_failed))
         .map_err(Into::into)
     }
 }
