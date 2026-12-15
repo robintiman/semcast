@@ -249,3 +249,41 @@ async fn a_bare_name_is_never_a_directory() {
     .await;
     assert!(!first_column(&ids).is_empty());
 }
+
+/// A table over a directory sees files rewritten and added after it was
+/// first read: the server serves it for as long as it runs.
+#[tokio::test]
+async fn a_directory_table_sees_rewritten_and_added_files() {
+    let ctx = test_context();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |ctx: SessionContext, name: &'static str, rows: i64, dir: PathBuf| async move {
+        run(
+            &ctx,
+            &format!(
+                "COPY (SELECT value AS id, repeat('x', 50) AS body FROM range({rows}))
+                 TO '{}' STORED AS PARQUET",
+                dir.join(name).display(),
+            ),
+        )
+        .await;
+    };
+    write(ctx.clone(), "a.parquet", 2, dir.path().to_path_buf()).await;
+    run(
+        &ctx,
+        &format!(
+            "CREATE EXTERNAL TABLE parts STORED AS PARQUET LOCATION '{}/'",
+            dir.path().display(),
+        ),
+    )
+    .await;
+    let read = "SELECT count(*), count(DISTINCT body) FROM (SELECT * FROM parts WHERE id >= 0)";
+    assert_eq!(first_column(&run(&ctx, read).await), vec![2]);
+
+    write(ctx.clone(), "a.parquet", 300, dir.path().to_path_buf()).await;
+    assert_eq!(first_column(&run(&ctx, read).await), vec![300], "rewritten");
+    let count = "SELECT count(*) FROM parts";
+    assert_eq!(first_column(&run(&ctx, count).await), vec![300]);
+
+    write(ctx.clone(), "b.parquet", 5, dir.path().to_path_buf()).await;
+    assert_eq!(first_column(&run(&ctx, count).await), vec![305], "added");
+}
