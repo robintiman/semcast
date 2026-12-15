@@ -534,3 +534,117 @@ async fn a_stale_embedder_size_is_probed_again() {
         "the size seen now replaces the stale one"
     );
 }
+
+/// `FOR` clusters one aspect of each row: one extraction call a row, one
+/// label call a group, and a rerun reads every answer back.
+#[tokio::test]
+async fn meaning_of_for_groups_by_the_aspect() {
+    let model = Arc::new(
+        MockModel::answering_json_with(|request| {
+            let aspect = if request.input.contains("refund") {
+                "money back for a wrong refund"
+            } else {
+                "shipping the launch"
+            };
+            json!({ "aspect": aspect, "label": aspect })
+        })
+        .embedding_by_theme(["refund", "launch"]),
+    );
+    let (ctx, _dir) = notes_context(Arc::clone(&model)).await;
+    let sql = "SELECT topic, count(*) AS n FROM notes
+               GROUP BY MEANING OF body FOR 'what the customer wants' INTO 2 AS topic
+               ORDER BY topic";
+    let batches = semcast::sql(&ctx, sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(
+        out.contains("| money back for a wrong refund | 3 |"),
+        "{out}"
+    );
+    assert!(
+        out.contains("| shipping the launch           | 3 |"),
+        "{out}"
+    );
+    let calls = model.completion_calls();
+    assert_eq!(calls, 6 + 2, "an extraction a row, a label a group");
+
+    let plan = semcast::sql(&ctx, sql)
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap();
+    let explain = format!("{}", plan.display_indent());
+    let cluster = explain.find("SemCluster").expect("a cluster stage");
+    let extract = explain.find("SemExtract").expect("an extraction stage");
+    assert!(
+        extract > cluster,
+        "extraction feeds the clustering:\n{explain}"
+    );
+    assert!(explain.contains("what the customer wants"), "{explain}");
+}
+
+#[tokio::test]
+async fn meaning_of_for_needs_a_quoted_aspect() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    for sql in [
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body FOR topic",
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body FOR ''",
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body INTO 2 FOR topic",
+    ] {
+        let error = semcast::sql(&ctx, sql)
+            .await
+            .expect_err("an unquoted aspect is an error")
+            .to_string();
+        assert!(error.contains("single-quoted aspect"), "{sql}: {error}");
+    }
+    // FOR goes before or after INTO.
+    semcast::sql(
+        &ctx,
+        "SELECT count(*) FROM notes GROUP BY MEANING OF body INTO 2 FOR 'the tone'",
+    )
+    .await
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap();
+}
+
+/// Two aspects of one column are two questions, not one asked twice.
+#[tokio::test]
+async fn two_aspects_of_one_column_are_extracted_apart() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    let plan = semcast::sql(
+        &ctx,
+        "SELECT a, b, count(*) FROM notes
+         GROUP BY MEANING OF body FOR 'what the customer wants' INTO 2 AS a,
+                  MEANING OF body FOR 'the tone' INTO 2 AS b",
+    )
+    .await
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap();
+    let display = format!("{}", plan.display_indent());
+    assert_eq!(display.matches("SemExtract").count(), 2, "{display}");
+    assert!(display.contains("the tone"), "{display}");
+}
+
+/// `EXPLAIN` binds the label the way the query does.
+#[tokio::test]
+async fn explain_binds_the_label() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    let batches = semcast::sql(&ctx, &format!("EXPLAIN {BY_THEME}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemCluster"), "{display}");
+}

@@ -3,6 +3,7 @@
 //! field. semcast synthesizes the prompt from this; users never write one.
 
 pub mod registry;
+pub(crate) mod views;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -21,7 +22,8 @@ pub const EXTRACT_PROMPT_VERSION: &str = "extract-v2";
 
 /// The most fields one extraction schema makes nullable: Anthropic's
 /// structured outputs refuse a request with more than 16 union-typed
-/// (`anyOf`) parameters.
+/// (`anyOf`) parameters. A category takes none of them: its enum lists the
+/// string `"null"`, which decodes as NULL.
 pub const MAX_NULLABLE_FIELDS: usize = 16;
 
 /// A named, versioned extraction spec. `version` identifies the type as a
@@ -105,15 +107,17 @@ impl SemanticType {
     /// may be `null`: the prompt asks for `null` for a fact the document
     /// lacks, and a constrained decoder writes only what the schema allows.
     /// `anyOf` is the form every structured-output API takes (Anthropic,
-    /// OpenAI strict, Ollama). Past the cap, text fields go without: a model
-    /// writes `"null"` there, which decodes as NULL anyway, and a number or
-    /// category has no such way out.
+    /// OpenAI strict, Ollama). A `ONEOF`/`LEVEL` needs no union: its enum
+    /// offers the string `"null"`. Past the cap, text fields go without: a
+    /// model writes `"null"` there, which decodes as NULL anyway, and a
+    /// number has no such way out, so numbers come first.
     pub fn json_schema(&self, fields: &[&str]) -> crate::Result<Value> {
         let specs = self.select(fields)?;
         let mut nullable: HashSet<&str> = HashSet::new();
+        let category = |ty: &FieldType| matches!(ty, FieldType::OneOf(_) | FieldType::Level(_));
         for spec in specs
             .iter()
-            .filter(|spec| spec.ty != FieldType::Text)
+            .filter(|spec| spec.ty != FieldType::Text && !category(&spec.ty))
             .chain(specs.iter().filter(|spec| spec.ty == FieldType::Text))
             .take(MAX_NULLABLE_FIELDS)
         {
@@ -293,8 +297,14 @@ impl FieldType {
             FieldType::Int => json!({"type": "integer"}),
             FieldType::Real | FieldType::RealBounded { .. } => json!({"type": "number"}),
             FieldType::Bool => json!({"type": "boolean"}),
+            // `"null"` is the category's way to say the document is
+            // silent, without spending a union (see `json_schema`).
             FieldType::OneOf(variants) | FieldType::Level(variants) => {
-                json!({"type": "string", "enum": variants})
+                let mut values: Vec<&str> = variants.iter().map(String::as_str).collect();
+                if !values.iter().any(|v| v.eq_ignore_ascii_case("null")) {
+                    values.push("null");
+                }
+                json!({"type": "string", "enum": values})
             }
             FieldType::List(inner) => json!({"type": "array", "items": inner.json_type()?}),
             FieldType::Nested(name) => {
@@ -506,33 +516,31 @@ mod tests {
             .collect();
         assert!(required.contains(&"launch_stage") && required.contains(&"products"));
         let props = schema["properties"].as_object().unwrap();
-        let [stage, null] = props["launch_stage"]["anyOf"]
-            .as_array()
-            .unwrap()
-            .as_slice()
-        else {
-            panic!("launch_stage is a value or null");
-        };
+        let stage = &props["launch_stage"];
+        assert!(stage.get("anyOf").is_none(), "a category spends no union");
         assert_eq!(stage["type"], "string");
         assert_eq!(
             stage["enum"],
-            json!(["none", "idea", "planned", "scheduled", "shipped"]),
+            json!(["none", "idea", "planned", "scheduled", "shipped", "null"]),
         );
-        assert_eq!(*null, json!({"type": "null"}));
         let products = &props["products"]["anyOf"][0];
         assert_eq!(products["type"], "array");
         assert_eq!(products["items"]["type"], "string", "items are never null");
         assert!(props["launch_stage"]["description"].is_string());
     }
 
-    /// Past the union cap, numbers and categories keep their nulls and text
-    /// fields give theirs up.
+    /// Past the union cap, numbers keep their nulls and text fields give
+    /// theirs up; categories never need one.
     #[test]
     fn json_schema_caps_nullable_fields_numbers_first() {
         let mut fields: Vec<FieldSpec> = (0..12)
             .map(|i| field(&format!("t{i}"), FieldType::Text, "text"))
             .collect();
         fields.extend((0..8).map(|i| field(&format!("n{i}"), FieldType::Int, "number")));
+        fields.extend((0..4).map(|i| {
+            let ty = FieldType::OneOf(vec!["a".to_owned(), "b".to_owned()]);
+            field(&format!("c{i}"), ty, "category")
+        }));
         let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
         let ty = SemanticType {
             name: "Wide".to_owned(),
@@ -550,9 +558,10 @@ mod tests {
         );
         assert!((0..8).all(|i| nullable(&format!("n{i}"))), "numbers first");
         assert_eq!((0..12).filter(|i| nullable(&format!("t{i}"))).count(), 8);
+        assert!((0..4).all(|i| props[&format!("c{i}")]["enum"][2] == "null"));
         assert_eq!(props["t11"]["type"], "string");
         assert!(props["t11"]["description"].is_string());
-        assert_eq!(schema["required"].as_array().unwrap().len(), 20);
+        assert_eq!(schema["required"].as_array().unwrap().len(), 24);
     }
 
     #[test]

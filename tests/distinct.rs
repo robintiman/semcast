@@ -346,3 +346,19 @@ async fn similarity_composes_with_recall() {
         "the filter keeps the refund rows, the dedupe collapses them: {surviving:?}"
     );
 }
+
+/// `EXPLAIN` keeps the `SEMANTIC` the query carries.
+#[tokio::test]
+async fn explain_keeps_semantic_distinct() {
+    let (ctx, _dir) = notes_context(dedupe_model()).await;
+    let batches = semcast::sql(&ctx, &format!("EXPLAIN {DEDUPE}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemDistinct"), "{display}");
+}

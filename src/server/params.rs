@@ -70,9 +70,30 @@ fn scan_with(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Placeholder>> {
     // The two words before the current token, nearest first; any other
     // token clears them. Comments are whitespace to the tokenizer.
     let mut previous: [Option<String>; 2] = [None, None];
+    // `MEANING OF ... FOR $1` takes its aspect as a string literal, but
+    // `FOR` is also SQL's own (`SUBSTRING(x FROM 1 FOR $1)`): only the
+    // `FOR` at the parenthesis depth of an open `MEANING OF` is the aspect.
+    let mut depth = 0usize;
+    let mut meaning_of: Option<usize> = None;
+    let mut aspect_next = false;
     for token in &tokens {
+        let aspect = std::mem::take(&mut aspect_next);
         let word = match &token.token {
-            Token::Whitespace(_) => continue,
+            Token::Whitespace(_) => {
+                aspect_next = aspect;
+                continue;
+            }
+            Token::LParen => {
+                depth += 1;
+                None
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if meaning_of.is_some_and(|open| depth < open) {
+                    meaning_of = None;
+                }
+                None
+            }
             Token::Placeholder(text) => {
                 if let Some(Ok(index @ 1..)) = text
                     .strip_prefix('$')
@@ -94,13 +115,24 @@ fn scan_with(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Placeholder>> {
                         start,
                         end,
                         index,
-                        slot: slot_after(&previous),
+                        slot: if aspect {
+                            Slot::Text
+                        } else {
+                            slot_after(&previous)
+                        },
                     });
                 }
                 None
             }
             Token::Word(word) if word.quote_style.is_none() => {
-                Some(word.value.to_ascii_uppercase())
+                let word = word.value.to_ascii_uppercase();
+                if word == "OF" && previous[0].as_deref() == Some("MEANING") {
+                    meaning_of = Some(depth);
+                } else if word == "FOR" && meaning_of == Some(depth) {
+                    meaning_of = None;
+                    aspect_next = true;
+                }
+                Some(word)
             }
             _ => None,
         };
@@ -388,6 +420,14 @@ mod tests {
         );
         // A comment between the operator and the operand changes nothing.
         assert_eq!(slots("x MEANS /* why */ $1"), vec![(1, Slot::Text)]);
+        // `MEANING OF`'s aspect is text; SQL's own `FOR` is not.
+        assert_eq!(
+            slots(
+                "SELECT count(*) FROM t GROUP BY MEANING OF substring(body FROM 1 FOR $1) \
+                 FOR /* aspect */ $2"
+            ),
+            vec![(1, Slot::Ordinary), (2, Slot::Text)],
+        );
         // `TO` alone is not `RELEVANCE TO`.
         assert_eq!(
             slots("SELECT CAST($1 AS INT) TO $2"),

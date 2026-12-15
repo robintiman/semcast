@@ -18,6 +18,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
+use datafusion::common::Statistics;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -61,6 +62,10 @@ pub struct SemExtractExec {
     output_schema: SchemaRef,
     /// Failed rows across partitions; fails the statement past its cap.
     errors: Arc<ErrorTally>,
+    /// Add a column true for a row the model failed on (it feeds a `WHERE`).
+    flag_failed: bool,
+    /// The fields the `WHERE` reads, each judged against the error ratio.
+    judged: Vec<String>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -90,6 +95,8 @@ impl SemExtractExec {
             cache,
             output_schema,
             errors: Arc::new(ErrorTally::new("SemExtractExec", DEFAULT_MAX_ERROR_RATIO)),
+            flag_failed: false,
+            judged: Vec::new(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -98,6 +105,41 @@ impl SemExtractExec {
     /// Fail the statement once more than `ratio` of the rows asked fail.
     pub fn with_max_error_ratio(mut self, ratio: f64) -> Self {
         self.errors = Arc::new(ErrorTally::new("SemExtractExec", ratio));
+        self
+    }
+
+    /// Add the failed-row column
+    /// per field ([`failed_column_name`](crate::logical::sem_extract::failed_column_name)).
+    pub fn flagging_failed(mut self, flag: bool) -> Result<Self> {
+        if flag && !self.flag_failed {
+            let mut fields: Vec<Field> = self
+                .output_schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone())
+                .collect();
+            for spec in &self.target.fields {
+                fields.push(Field::new(
+                    crate::logical::sem_extract::failed_column_name(self.id, &spec.name),
+                    DataType::Boolean,
+                    false,
+                ));
+            }
+            self.output_schema = Arc::new(Schema::new(fields));
+            self.properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&self.output_schema)),
+                self.input.output_partitioning().clone(),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+        }
+        self.flag_failed = flag;
+        Ok(self)
+    }
+
+    /// The fields the `WHERE` reads, judged against the error ratio.
+    pub fn judging(mut self, judged: Vec<String>) -> Self {
+        self.judged = judged;
         self
     }
 }
@@ -156,7 +198,9 @@ impl ExecutionPlan for SemExtractExec {
                 Arc::clone(&self.model),
                 Arc::clone(&self.cache),
             )?
-            .with_max_error_ratio(self.errors.max_ratio()),
+            .with_max_error_ratio(self.errors.max_ratio())
+            .flagging_failed(self.flag_failed)?
+            .judging(self.judged.clone()),
         ))
     }
 
@@ -179,6 +223,8 @@ impl ExecutionPlan for SemExtractExec {
             cache_hits: MetricBuilder::new(&self.metrics).counter("cache_hits", partition),
             rows_failed: MetricBuilder::new(&self.metrics).counter("rows_failed", partition),
             fields_failed: MetricBuilder::new(&self.metrics).counter("fields_failed", partition),
+            flag_failed: self.flag_failed,
+            judged: self.judged.clone(),
             errors: Arc::clone(&self.errors),
         });
         let stream = input.and_then(move |batch| {
@@ -194,6 +240,14 @@ impl ExecutionPlan for SemExtractExec {
             partition,
             output,
         ))
+    }
+
+    /// One output row per input row.
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let input_rows = self.input.partition_statistics(partition)?.num_rows;
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = input_rows;
+        Ok(Arc::new(statistics))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -217,6 +271,8 @@ struct Extractor {
     cache_hits: Count,
     rows_failed: Count,
     fields_failed: Count,
+    flag_failed: bool,
+    judged: Vec<String>,
     errors: Arc<ErrorTally>,
 }
 
@@ -340,7 +396,17 @@ impl Extractor {
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
         let mut failures = Vec::new();
+        // Field → the rows it failed on.
+        let mut failed: HashMap<String, Vec<usize>> = HashMap::new();
         for (pending_row, completion) in pending.iter().zip(&completions) {
+            let mut fail_unit = |unit: &[&FieldSpec]| {
+                for spec in unit {
+                    failed
+                        .entry(spec.name.clone())
+                        .or_default()
+                        .push(pending_row.row);
+                }
+            };
             let object = completion
                 .as_ref()
                 .ok()
@@ -349,19 +415,43 @@ impl Extractor {
                 // Model error or unparseable response: all pending fields stay
                 // NULL for this row.
                 self.rows_failed.add(1);
+                for &unit_idx in &pending_row.pending_units {
+                    fail_unit(&units[unit_idx]);
+                }
                 failures.push(describe(completion, |c| {
                     format!("unparseable answer {:?}", c.text)
                 }));
                 continue;
             };
             for &unit_idx in &pending_row.pending_units {
-                self.apply_unit(
+                // Only the fields that failed read NULL; under a WHERE they
+                // are unknown, and every field answered stands.
+                let invalid = self.apply_unit(
                     &units[unit_idx],
                     &unit_ids[unit_idx],
                     &object,
                     pending_row,
                     &mut values,
                 );
+                for name in invalid {
+                    failed.entry(name).or_default().push(pending_row.row);
+                }
+            }
+        }
+        // Under a WHERE, a field it reads failing on more than the error
+        // ratio of the rows fails the statement, as an outage does, rather
+        // than quietly filtering everything out: each such field is judged
+        // on its own, whole-row failures included.
+        if self.flag_failed {
+            let whole = failures.len();
+            let worst = self
+                .judged
+                .iter()
+                .map(|field| failed.get(field).map_or(0, Vec::len))
+                .max()
+                .unwrap_or(0);
+            for _ in whole..worst {
+                failures.push("an answer field failed to validate".to_owned());
             }
         }
         // A budget stop fails the statement; what was answered is stored.
@@ -377,6 +467,17 @@ impl Extractor {
                 .expect("field initialized");
             columns.push(ScalarValue::iter_to_array(column)?);
         }
+        if self.flag_failed {
+            for spec in &self.target.fields {
+                let mut column = vec![false; rows];
+                for &row in failed.get(&spec.name).into_iter().flatten() {
+                    column[row] = true;
+                }
+                columns.push(Arc::new(datafusion::arrow::array::BooleanArray::from(
+                    column,
+                )));
+            }
+        }
         Ok(RecordBatch::try_new(
             Arc::clone(&self.output_schema),
             columns,
@@ -384,7 +485,8 @@ impl Extractor {
     }
 
     /// Decode and validate one unit's fields from the model's JSON object,
-    /// writing the values and caching the unit only if every member validated.
+    /// writing the values and caching the unit only if every member validated;
+    /// whether every member did.
     fn apply_unit(
         &self,
         unit: &[&FieldSpec],
@@ -392,9 +494,9 @@ impl Extractor {
         object: &serde_json::Map<String, Value>,
         pending_row: &PendingRow,
         values: &mut HashMap<&str, Vec<ScalarValue>>,
-    ) {
+    ) -> Vec<String> {
         let mut decoded: Vec<(&FieldSpec, Value)> = Vec::with_capacity(unit.len());
-        let mut all_valid = true;
+        let mut invalid = Vec::new();
         for spec in unit {
             match object
                 .get(&spec.name)
@@ -402,11 +504,12 @@ impl Extractor {
             {
                 Some(normalized) => decoded.push((spec, normalized)),
                 None => {
-                    all_valid = false;
+                    invalid.push(spec.name.clone());
                     self.fields_failed.add(1);
                 }
             }
         }
+        let all_valid = invalid.is_empty();
         for (spec, normalized) in &decoded {
             values
                 .get_mut(spec.name.as_str())
@@ -429,6 +532,7 @@ impl Extractor {
                     .collect(),
             );
         }
+        invalid
     }
 
     /// One field of the typed `ASK` for `unit_id` ([`typed_unit`]) about `text`.
@@ -487,14 +591,15 @@ fn strip_code_fence(text: &str) -> &str {
 ///
 /// `null` fits every type: the model's answer that the document lacks the
 /// fact, stored like any answer so it isn't asked again. So does a text
-/// `"null"`, which a model that can't write `null` writes instead.
+/// or category `"null"`, which a model that can't write `null` writes
+/// instead, and a blank text, which says nothing.
 fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
     if value.is_null() {
         return Some(Value::Null);
     }
     match ty {
         FieldType::Text => value.as_str().map(|s| {
-            if s.trim().eq_ignore_ascii_case("null") {
+            if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null") {
                 Value::Null
             } else {
                 Value::from(s.to_owned())
@@ -509,10 +614,14 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
         FieldType::Bool => value.as_bool().map(Value::from),
         FieldType::OneOf(variants) | FieldType::Level(variants) => {
             let got = value.as_str()?;
-            variants
-                .iter()
-                .find(|v| v.eq_ignore_ascii_case(got))
-                .map(|v| Value::from(v.clone()))
+            match variants.iter().find(|v| v.eq_ignore_ascii_case(got)) {
+                Some(v) => Some(Value::from(v.clone())),
+                // The schema's way for a category to say "not stated".
+                None => got
+                    .trim()
+                    .eq_ignore_ascii_case("null")
+                    .then_some(Value::Null),
+            }
         }
         FieldType::List(inner) => {
             let array = value.as_array()?;
@@ -529,10 +638,21 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
 }
 
 /// Convert an already-normalized JSON value into the field's Arrow scalar.
+/// A blank or `"null"` text: no answer, as [`validate_field`] reads it.
+fn says_nothing(ty: &FieldType, value: &Value) -> bool {
+    matches!(ty, FieldType::Text)
+        && value
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"))
+}
+
 fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
+    // A blank or `"null"` text says nothing, as `validate_field` reads it;
+    // an answer stored before it did is read the same way.
+    let blank = says_nothing(ty, value);
     // A null of the column's own type: an untyped one can't share an array
     // with a list.
-    if value.is_null() {
+    if value.is_null() || blank {
         return ty
             .arrow_type()
             .ok()
@@ -549,8 +669,11 @@ fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
         FieldType::List(inner) => match value.as_array() {
             Some(items) => {
                 let inner_arrow = inner.arrow_type().unwrap_or(DataType::Utf8);
+                // Items that say nothing are dropped, as `validate_field`
+                // drops them from a fresh answer.
                 let scalars: Vec<ScalarValue> = items
                     .iter()
+                    .filter(|v| !v.is_null() && !says_nothing(inner, v))
                     .map(|v| scalar_from_normalized(inner, v))
                     .collect();
                 ScalarValue::List(ScalarValue::new_list(&scalars, &inner_arrow, true))
@@ -558,5 +681,28 @@ fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
             None => ScalarValue::Null,
         },
         FieldType::Nested(_) => ScalarValue::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blank text answer stored before it was read as NULL reads as NULL.
+    #[test]
+    fn a_stored_blank_text_reads_as_null() {
+        for stored in ["", "  ", "null"] {
+            let scalar = scalar_from_normalized(&FieldType::Text, &Value::from(stored));
+            assert!(scalar.is_null(), "{stored:?}: {scalar:?}");
+        }
+        let scalar = scalar_from_normalized(&FieldType::Text, &Value::from("shipped"));
+        assert_eq!(scalar, ScalarValue::Utf8(Some("shipped".to_owned())));
+        // In a list, such an item is dropped, as from a fresh answer.
+        let list = FieldType::List(Box::new(FieldType::Text));
+        let scalar = scalar_from_normalized(&list, &serde_json::json!(["", "x", null]));
+        let ScalarValue::List(array) = scalar else {
+            panic!("a list: {scalar:?}");
+        };
+        assert_eq!(array.value(0).len(), 1);
     }
 }

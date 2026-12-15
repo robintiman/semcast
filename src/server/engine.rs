@@ -134,8 +134,13 @@ impl QueryEngine {
             .get_extension::<crate::model::CallBudget>();
         // Postgres reports a write's row count in its command tag, not as a
         // result row; a batch job keeps DataFusion's `count` result.
+        let done = df
+            .task_ctx()
+            .session_config()
+            .get_extension::<crate::sql::dml::CompletedWrite>();
         let write = match (df.logical_plan(), &target) {
-            (LogicalPlan::Dml(dml), ResultTarget::Memory) => Some(dml.op.clone()),
+            (_, ResultTarget::Memory) if done.is_some() => done.map(|done| Write::Done(done.0)),
+            (LogicalPlan::Dml(dml), ResultTarget::Memory) => Some(Write::Op(dml.op.clone())),
             _ => None,
         };
         let plan = df.create_physical_plan().await?;
@@ -204,6 +209,12 @@ impl QueryEngine {
                         columns: None,
                     });
                 }
+                Planned::CompatDml(dml) => {
+                    return Ok(Shape {
+                        parameters: crate::sql::dml::parameter_types(&self.ctx, &dml).await?,
+                        columns: None,
+                    });
+                }
                 Planned::SemanticDdl(ddl, _) => {
                     use crate::sql::ddl::SemanticDdl;
                     let columns = match ddl {
@@ -248,14 +259,24 @@ impl QueryEngine {
     }
 }
 
+/// A write a statement makes: planned, or already made ([`crate::sql::dml`]).
+enum Write {
+    Op(WriteOp),
+    Done(&'static str),
+}
+
 /// `INSERT 0 3`, `UPDATE 2`, `DELETE 1`: Postgres's tags for a write.
-fn write_tag(op: &WriteOp, batches: &[RecordBatch]) -> String {
+fn write_tag(write: &Write, batches: &[RecordBatch]) -> String {
     let rows: u64 = batches
         .iter()
         .filter(|batch| batch.num_columns() == 1)
         .filter_map(|batch| batch.column(0).as_primitive_opt::<UInt64Type>())
         .flat_map(|counts| counts.iter().flatten())
         .sum();
+    let op = match write {
+        Write::Done(verb) => return format!("{verb} {rows}"),
+        Write::Op(op) => op,
+    };
     match op {
         WriteOp::Insert(_) => format!("INSERT 0 {rows}"),
         WriteOp::Update => format!("UPDATE {rows}"),

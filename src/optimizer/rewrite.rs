@@ -472,6 +472,10 @@ impl MeansRewriteRule {
             split_conjunction_owned(filter.predicate.clone())
                 .into_iter()
                 .partition(is_means_call);
+        // A conjunct on an extracted field asks the model too: it goes above
+        // the MEANS stages, so they prune before it pays.
+        let (extracting, free): (Vec<Expr>, Vec<Expr>) =
+            free.into_iter().partition(|e| extracts(e).unwrap_or(true));
 
         if semantic.is_empty() {
             if contains_means(&filter.predicate)? {
@@ -519,6 +523,9 @@ impl MeansRewriteRule {
             } else {
                 stack(rewritten, group)
             };
+        }
+        if let Some(predicate) = conjunction(extracting) {
+            rewritten = LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(rewritten))?);
         }
         Ok(Transformed::yes(rewritten))
     }
@@ -1059,4 +1066,17 @@ pub(crate) fn destructure_means(expr: Expr) -> Result<(Expr, String, Option<f64>
         }
     };
     Ok((text, condition, recall, confidence))
+}
+
+/// Whether `expr` reads a field extracted by the model.
+fn extracts(expr: &Expr) -> Result<bool> {
+    use crate::sql::extract_udf::{
+        SEM_EXTRACT_FIELD_UDF_NAME, SEM_EXTRACT_INLINE_UDF_NAME, SEM_EXTRACT_UDF_NAME,
+    };
+    expr.exists(|e| {
+        Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+            f.func.name(),
+            SEM_EXTRACT_UDF_NAME | SEM_EXTRACT_FIELD_UDF_NAME | SEM_EXTRACT_INLINE_UDF_NAME
+        )))
+    })
 }

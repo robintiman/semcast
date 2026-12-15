@@ -564,7 +564,7 @@ you can select. A bare `ORDER BY relevance(...)` sorts best-first — write
 #### `GROUP BY MEANING OF`
 
 ```sql
-GROUP BY MEANING OF <text_column> [INTO <k>] [AS <label>]
+GROUP BY MEANING OF <text_column> [FOR '<aspect>'] [INTO <k>] [AS <label>]
 meaning_of(<text_column> [, <k>])   -- the label, as a value
 ```
 
@@ -578,6 +578,12 @@ over a computed column), the column is embedded the same way (the session's
 embedder, default chunking), and the chunk vectors are stored, so the next
 query reads them back. The groups match an index's built with those
 defaults; an index changes the cost.
+
+`FOR '<aspect>'` groups by one aspect of the text (what a company builds, not
+how its post reads): each row's aspect is first extracted as a short phrase,
+one model call per row, stored like any extraction, and the phrases are
+clustered and named. A row that never mentions the aspect lands in the NULL
+group.
 
 `INTO k` fixes the group count; without it, semcast sweeps a few values and
 keeps the best-separated. Clustering is seeded, so the same corpus always
@@ -712,7 +718,13 @@ semcast synthesizes the prompt and constrains decoding.
 Fields are extracted independently. `TOGETHER` groups (two or more fields) are generated in
 one shot, never pruned apart.
 
-Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+`CREATE OR REPLACE SEMANTIC TYPE` redefines a type; stored answers for unchanged fields
+stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. Views reading the type are
+re-planned against the new definition; one it breaks refuses the replace. A query already
+running when the type is replaced may fail on a field the new definition drops, or briefly
+not find a view being re-planned; a prepared statement reading the type must be prepared again.
+A view is re-planned from its text, as on a restart: one over a view redefined since reads the
+new definition (one over a table made again, external or not, keeps its old plan). Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 
@@ -725,6 +737,19 @@ EXTRACT(<field> <type> '<doc>' FROM <text_column>)  -- one-off, no type needed
 Run the extraction a semantic type describes; `EXTRACT` inlines a single
 field without declaring a type first. Allowed in the `SELECT` list only.
 Standard `EXTRACT(YEAR FROM ts)` is untouched.
+
+Both work in the `SELECT` list, `WHERE`, `HAVING` and `GROUP BY` (not as a `ROLLUP`/`CUBE`
+key); to join or sort on an extracted field, or compare it with a subquery (`IN`, `EXISTS`) or
+another table's column, extract it in a subquery. A `HAVING`, or an outer `WHERE`, on a grouped
+extracted key filters before grouping, as a `WHERE` does. Each clause extracts on
+its own, so filtering on one field and selecting another costs a call per row for each. A row
+the model fails on reads NULL in the `SELECT` list and groups with NULL, but in a `WHERE` a
+condition on its fields is unknown, as a failed `MEANS` is: the row passes only if another `OR`
+branch holds; a field the model answered stands even where another failed, and a field the
+`WHERE` reads failing on more than the error ratio of the rows fails the statement. A condition
+is unknown whole where a field it reads failed, even a `CASE` that wouldn't read it for that row.
+Extracting both in a subquery and filtering
+outside it costs one call, but there a failed row's NULL reads as "not stated".
 
 ```sql
 SELECT CAST(transcript AS MeetingFacts).launch_stage FROM meetings;
@@ -901,11 +926,17 @@ from {{ ref('meetings') }}
 where transcript MEANS 'discussed launching offline sync in Atlas'
 ```
 
-Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
-(`append`). Not yet: `snapshot` (DataFusion has no `UPDATE … FROM`), `docs
-generate`'s column catalog (no `pg_is_other_temp_schema`), the
-`delete+insert` and `merge` incremental strategies (semcast refuses
-`DELETE`/`UPDATE` with a subquery). Table models live in server memory and
+Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral,
+incremental (`append`, `delete+insert`, `merge`), and `docs generate`.
+`UPDATE … FROM` and `MERGE`
+rewrite the whole target table, so they cost a full read and write, and
+are refused if another statement wrote the table meanwhile;
+`MERGE` takes one `WHEN MATCHED` (`UPDATE`/`DELETE`) and one `WHEN NOT
+MATCHED` (`INSERT … VALUES`), as dbt writes it, and refuses a target row
+matched twice, as Postgres does. A write is refused, changing nothing, if
+the model fails on any row it reads: that row would be touched or spared by
+mistake. A `DELETE`/`UPDATE`
+subquery must not read the target's row (correlated). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it
 already answered. `ALTER TABLE … RENAME TO`, which dbt swaps models with,

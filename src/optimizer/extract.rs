@@ -4,8 +4,11 @@
 //!
 //! This *is* field pushdown: the rule builds each node from the fields the
 //! projection actually references (plus their `TOGETHER` closure), so unused
-//! fields never enter the plan. Markers are only legal in the SELECT list;
-//! anywhere else is a plan-time error, with a subquery as the escape hatch.
+//! fields never enter the plan. Markers are legal in the SELECT list and in
+//! an aggregate (`GROUP BY` keys and aggregate arguments), where the node
+//! goes below the aggregate and each replaced expression is aliased back to
+//! the name its consumers use; anywhere else is a plan-time error, with a
+//! subquery as the escape hatch.
 //!
 //! [`SemExtractNode`]: crate::logical::SemExtractNode
 
@@ -16,7 +19,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, lit};
+use datafusion::logical_expr::utils::{conjunction, split_conjunction};
+use datafusion::logical_expr::{Aggregate, Expr, Extension, Filter, LogicalPlan, Projection, lit};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -40,8 +44,9 @@ impl ExtractRewriteRule {
     }
 }
 
-const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list; \
-     wrap it in a subquery to filter or group on an extracted field";
+const NOT_IN_SELECT: &str = "typed extraction is only supported in the SELECT list, WHERE, \
+     HAVING and GROUP BY; to join or sort on an extracted field, or compare it with a subquery \
+     (IN, EXISTS) or another table's column, extract it in a subquery first";
 
 impl OptimizerRule for ExtractRewriteRule {
     fn name(&self) -> &str {
@@ -61,6 +66,12 @@ impl OptimizerRule for ExtractRewriteRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Aggregate(aggregate) = plan {
+            return self.rewrite_aggregate(aggregate);
+        }
+        if let LogicalPlan::Filter(filter) = plan {
+            return self.rewrite_filter(filter);
+        }
         let LogicalPlan::Projection(projection) = plan else {
             // Markers anywhere but a projection are a plan-time error.
             for expr in plan.expressions() {
@@ -107,6 +118,107 @@ impl OptimizerRule for ExtractRewriteRule {
     }
 }
 
+impl ExtractRewriteRule {
+    /// Extract below the filter, which then tests a plain column; the
+    /// columns it added are projected away again. Conditions that read no
+    /// extraction are checked first, below it, so rows they drop are never
+    /// asked about.
+    fn rewrite_filter(&self, filter: Filter) -> Result<Transformed<LogicalPlan>> {
+        let mut markers = Vec::new();
+        collect_markers(&filter.predicate, &mut markers)?;
+        if markers.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        }
+        let (extracting, plain): (Vec<Expr>, Vec<Expr>) = split_conjunction(&filter.predicate)
+            .into_iter()
+            .cloned()
+            // A conjunct asking the model anything else stays above too: a
+            // plain one is checked first, for free.
+            .partition(|e| contains_marker(e).unwrap_or(true) || asks_model(e).unwrap_or(true));
+        let below = match conjunction(plain) {
+            Some(plain) => LogicalPlan::Filter(Filter::try_new(plain, Arc::clone(&filter.input))?),
+            None => (*filter.input).clone(),
+        };
+        let mut builder = NodeBuilder::new(&self.registry);
+        // A row the model failed on would test as NULL ("not stated") and
+        // pass `IS NULL`: the nodes flag it, and the condition treats it as
+        // unknown (see `unknown_if_failed`).
+        builder.flag_failed = true;
+        for marker in &markers {
+            builder.observe(marker)?;
+        }
+        let (input, lookup) = builder.build(below)?;
+        let predicate = conjunction(extracting)
+            .expect("a marker is in some conjunct")
+            .transform(|e| replace_marker(e, &lookup))
+            .map(|t| t.data)?;
+        let predicate = unknown_if_failed(predicate, &lookup);
+        let columns = filter
+            .input
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect();
+        let filtered = Filter::try_new(predicate, Arc::new(input))?;
+        Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new(columns, Arc::new(LogicalPlan::Filter(filtered)))?,
+        )))
+    }
+
+    /// Extract below the aggregate, so it groups and folds plain columns.
+    fn rewrite_aggregate(&self, aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
+        if aggregate
+            .group_expr
+            .iter()
+            .any(|e| matches!(e, Expr::GroupingSet(_)) && contains_marker(e).unwrap_or(true))
+        {
+            return plan_err!(
+                "typed extraction cannot be a ROLLUP, CUBE or GROUPING SETS key; \
+                 extract it in a subquery and group the subquery"
+            );
+        }
+        let mut markers = Vec::new();
+        for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+            collect_markers(expr, &mut markers)?;
+        }
+        if markers.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        }
+        let mut builder = NodeBuilder::new(&self.registry);
+        for marker in &markers {
+            builder.observe(marker)?;
+        }
+        let (input, lookup) = builder.build((*aggregate.input).clone())?;
+        // Alias each replaced expression back to its name: the aggregate's
+        // output columns are named after their expressions, and whatever
+        // reads them asks by that name.
+        let replace = |exprs: Vec<Expr>| {
+            exprs
+                .into_iter()
+                .map(|expr| {
+                    if !contains_marker(&expr)? {
+                        return Ok(expr);
+                    }
+                    let name = expr.schema_name().to_string();
+                    let rewritten = expr
+                        .transform(|e| replace_marker(e, &lookup))
+                        .map(|t| t.data)?;
+                    Ok(match rewritten {
+                        Expr::Alias(alias) if alias.name == name => Expr::Alias(alias),
+                        other => other.alias(name),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let group_expr = replace(aggregate.group_expr)?;
+        let aggr_expr = replace(aggregate.aggr_expr)?;
+        Ok(Transformed::yes(LogicalPlan::Aggregate(
+            Aggregate::try_new(Arc::new(input), group_expr, aggr_expr)?,
+        )))
+    }
+}
+
 /// A parsed marker call found in a projection expression.
 enum Marker {
     /// `sem_extract(source, 'Type')` — the whole struct.
@@ -138,6 +250,27 @@ fn is_marker(expr: &Expr) -> bool {
 
 fn contains_marker(expr: &Expr) -> Result<bool> {
     expr.exists(|e| Ok(is_marker(e)))
+}
+
+/// Whether `expr` holds another semantic marker, one that asks the model.
+fn asks_model(expr: &Expr) -> Result<bool> {
+    use crate::sql::{
+        agg_udf::SEM_AGG_UDF_NAME, cluster_udf::MEANING_OF_UDF_NAME,
+        confidence_udf::CONFIDENCE_UDF_NAME, distinct_udf::SEMANTIC_KEY_UDF_NAME,
+        match_udf::MEANS_MATCH_UDF_NAME, means_udf::MEANS_UDF_NAME, rank_udf::RELEVANCE_UDF_NAME,
+    };
+    expr.exists(|e| {
+        Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+            f.func.name(),
+            MEANS_UDF_NAME
+                | CONFIDENCE_UDF_NAME
+                | RELEVANCE_UDF_NAME
+                | MEANING_OF_UDF_NAME
+                | MEANS_MATCH_UDF_NAME
+                | SEM_AGG_UDF_NAME
+                | SEMANTIC_KEY_UDF_NAME
+        )))
+    })
 }
 
 fn collect_markers(expr: &Expr, out: &mut Vec<Marker>) -> Result<()> {
@@ -204,7 +337,13 @@ struct BuiltNode {
 #[derive(PartialEq)]
 enum NodeKey {
     Named(String),
-    Inline { field: String, spec: String },
+    /// The doc is part of the question: two inline extractions that differ
+    /// only in it ask different things.
+    Inline {
+        field: String,
+        spec: String,
+        doc: String,
+    },
 }
 
 /// Accumulates the distinct (source, type) groups a projection references,
@@ -213,6 +352,8 @@ struct NodeBuilder<'a> {
     registry: &'a TypeRegistry,
     named: Vec<NamedGroup>,
     inline: Vec<InlineGroup>,
+    /// The nodes feed a `WHERE`: a row the model failed on is dropped.
+    flag_failed: bool,
 }
 
 struct NamedGroup {
@@ -236,10 +377,22 @@ impl<'a> NodeBuilder<'a> {
             registry,
             named: Vec::new(),
             inline: Vec::new(),
+            flag_failed: false,
         }
     }
 
     fn observe(&mut self, marker: &Marker) -> Result<()> {
+        let source = match marker {
+            Marker::Struct { source, .. }
+            | Marker::Field { source, .. }
+            | Marker::Inline { source, .. } => source,
+        };
+        if contains_marker(source)? {
+            return plan_err!(
+                "typed extraction cannot read another extraction's answer; \
+                 extract it in a subquery and extract from the subquery's column"
+            );
+        }
         match marker {
             Marker::Struct { source, type_name } => {
                 self.named_group(source, type_name)?.whole = true;
@@ -259,11 +412,9 @@ impl<'a> NodeBuilder<'a> {
                 spec,
                 doc,
             } => {
-                if !self
-                    .inline
-                    .iter()
-                    .any(|g| &g.source == source && &g.field == field && &g.spec == spec)
-                {
+                if !self.inline.iter().any(|g| {
+                    &g.source == source && &g.field == field && &g.spec == spec && &g.doc == doc
+                }) {
                     self.inline.push(InlineGroup {
                         source: source.clone(),
                         field: field.clone(),
@@ -313,7 +464,16 @@ impl<'a> NodeBuilder<'a> {
                 let fields: Vec<&str> = group.fields.iter().map(String::as_str).collect();
                 group.full.pruned(&fields)?
             };
-            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?;
+            // The fields the query reads, not the siblings a TOGETHER unit
+            // brings along.
+            let judged: Vec<String> = if group.whole {
+                target.fields.iter().map(|f| f.name.clone()).collect()
+            } else {
+                group.fields.iter().cloned().collect()
+            };
+            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
+                .flagging_failed(self.flag_failed)?
+                .judging(if self.flag_failed { judged } else { Vec::new() });
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -331,7 +491,7 @@ impl<'a> NodeBuilder<'a> {
             let spec = FieldSpec {
                 name: group.field.clone(),
                 ty,
-                doc: group.doc,
+                doc: group.doc.clone(),
             };
             let target = SemanticType {
                 name: format!("__extract_{}", group.field),
@@ -339,7 +499,13 @@ impl<'a> NodeBuilder<'a> {
                 fields: vec![spec],
                 together: vec![],
             };
-            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?;
+            let node = SemExtractNode::try_new(plan, group.source.clone(), target.clone(), id)?
+                .flagging_failed(self.flag_failed)?
+                .judging(if self.flag_failed {
+                    vec![group.field.clone()]
+                } else {
+                    Vec::new()
+                });
             plan = LogicalPlan::Extension(Extension {
                 node: Arc::new(node),
             });
@@ -348,6 +514,7 @@ impl<'a> NodeBuilder<'a> {
                 key: NodeKey::Inline {
                     field: group.field,
                     spec: group.spec,
+                    doc: group.doc,
                 },
                 id,
                 target,
@@ -386,7 +553,7 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
             source,
             field,
             spec,
-            ..
+            doc,
         } => {
             let node = lookup
                 .iter()
@@ -396,6 +563,7 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
                             == NodeKey::Inline {
                                 field: field.clone(),
                                 spec: spec.clone(),
+                                doc: doc.clone(),
                             }
                 })
                 .expect("every marker has a built node");
@@ -403,6 +571,56 @@ fn replace_marker(expr: Expr, lookup: &[BuiltNode]) -> Result<Transformed<Expr>>
         }
     };
     Ok(Transformed::yes(replacement))
+}
+
+/// `predicate`, with each branch reading a field of a node unknown (NULL)
+/// for a row that node failed on: a failed row is dropped, as a `MEANS`
+/// filter drops it, unless another branch of an `OR` holds, as `MEANS`
+/// keeps it. A branch is an `AND` conjunct or an `OR` disjunct, split
+/// recursively, through `NOT`; anything else (`CASE`, `COALESCE`,
+/// `IS NULL`) is unknown whole.
+fn unknown_if_failed(predicate: Expr, lookup: &[BuiltNode]) -> Expr {
+    use datafusion::logical_expr::{BinaryExpr, Operator, when};
+    match predicate {
+        // NOT of unknown is unknown: the branches below it decide.
+        Expr::Not(inner) => Expr::Not(Box::new(unknown_if_failed(*inner, lookup))),
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(op, Operator::And | Operator::Or) =>
+        {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(unknown_if_failed(*left, lookup)),
+                op,
+                Box::new(unknown_if_failed(*right, lookup)),
+            ))
+        }
+        branch => {
+            let read = branch.column_refs();
+            // Only the fields the branch reads: another field failing
+            // leaves it be.
+            let failed = lookup
+                .iter()
+                .flat_map(|node| {
+                    node.target
+                        .fields
+                        .iter()
+                        .filter(|spec| read.contains(&node_column(node, &spec.name)))
+                        .map(|spec| {
+                            Expr::Column(datafusion::common::Column::new_unqualified(
+                                crate::logical::sem_extract::failed_column_name(
+                                    node.id, &spec.name,
+                                ),
+                            ))
+                        })
+                })
+                .reduce(Expr::or);
+            match failed {
+                None => branch,
+                Some(failed) => when(failed, lit(datafusion::common::ScalarValue::Boolean(None)))
+                    .otherwise(branch)
+                    .expect("one WHEN"),
+            }
+        }
+    }
 }
 
 fn named_node<'a>(

@@ -25,6 +25,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Statistics;
 use datafusion::common::stats::Precision;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
@@ -305,6 +306,14 @@ impl ExecutionPlan for SemClassifyExec {
             partition,
             output,
         ))
+    }
+
+    /// One output row per input row.
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let input_rows = self.input.partition_statistics(partition)?.num_rows;
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = input_rows;
+        Ok(Arc::new(statistics))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

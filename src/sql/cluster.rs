@@ -21,13 +21,42 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::sql::cluster_udf::MEANING_OF_UDF_NAME;
 
+/// Refuse a `MEANING OF ... FOR` whose aspect isn't a quoted string. The
+/// parser can't: its errors there are swallowed as a backtrack.
+pub fn reject_bad_aspects(statement: &Statement) -> crate::Result<()> {
+    use datafusion::sql::sqlparser::ast::visit_expressions;
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(explain) => return reject_bad_aspects(&explain.statement),
+        _ => return Ok(()),
+    };
+    let found = visit_expressions(inner.as_ref(), |expr| match expr {
+        Expr::Function(f) if f.name.to_string() == crate::sql::dialect::BAD_ASPECT_MARKER => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    if found.is_break() {
+        return Err(datafusion::error::DataFusionError::Plan(
+            "MEANING OF ... FOR takes a non-empty single-quoted aspect, as in \
+             MEANING OF post FOR 'what the company builds'"
+                .to_owned(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Replace every reference to a `GROUP BY MEANING OF ... AS <label>` label
 /// with the call it names.
 pub fn bind_meaning_labels(statement: &mut Statement) {
-    let Statement::Statement(inner) = statement else {
-        return;
-    };
-    let _: ControlFlow<()> = inner.as_mut().visit(&mut BindLabels);
+    match statement {
+        Statement::Statement(inner) => {
+            let _: ControlFlow<()> = inner.as_mut().visit(&mut BindLabels);
+        }
+        Statement::Explain(explain) => bind_meaning_labels(&mut explain.statement),
+        _ => {}
+    }
 }
 
 struct BindLabels;

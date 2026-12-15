@@ -119,7 +119,46 @@ pub(crate) async fn run_sql(
     record: bool,
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
-    match plan(ctx, text).await? {
+    // A view keeps the plan its CASTs resolved against the semantic types,
+    // so it is created holding the type lock, and planned again if a type
+    // changed between planning it and taking the lock (a replace re-plans
+    // only the views it finds registered).
+    let runtime = index::runtime(ctx).ok();
+    let mut types_held = None;
+    let planned = loop {
+        let generation = runtime.as_ref().map(|r| r.type_registry().generation());
+        let planned = plan(ctx, text).await?;
+        let creates_view = matches!(
+            &planned,
+            Planned::Plan(plan, _) if matches!(
+                plan.as_ref(),
+                datafusion::logical_expr::LogicalPlan::Ddl(
+                    datafusion::logical_expr::DdlStatement::CreateView(_)
+                )
+            )
+        );
+        let Some(registry) = runtime
+            .as_ref()
+            .map(|r| r.type_registry())
+            .filter(|_| creates_view)
+        else {
+            break planned;
+        };
+        let held = registry.lock_ddl().await;
+        if Some(registry.generation()) == generation {
+            types_held = Some(held);
+            break planned;
+        }
+    };
+    let _types_held = types_held;
+    match planned {
+        // Boxed, as everything run_sql awaits that plans or runs a query:
+        // nested in its future, the type makes rustc's checks crawl.
+        Planned::CompatDml(dml) => {
+            // Under the server's default caps: it takes no WITH clauses.
+            let capped = capped_context(ctx, defaults);
+            Box::pin(sql::dml::execute(capped.as_ref().unwrap_or(ctx), dml)).await
+        }
         Planned::Rename(rename) => {
             catalog::rename_relation(ctx, &rename).await?;
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
@@ -167,7 +206,56 @@ pub(crate) async fn run_sql(
                 }
                 return catalog::execute_ddl(ctx, plan, text, record).await;
             }
+            // Refused before anything is asked, then: an uncorrelated
+            // subquery has one answer, so ask it first, under the
+            // statement's error ratio, and the table gets the predicate as
+            // literals it can apply.
+            if let Some(explained) = explain_write(ctx, &plan)? {
+                return Ok(explained);
+            }
             reject_semantic_dml(&plan)?;
+            let verb = match &plan {
+                datafusion::logical_expr::LogicalPlan::Dml(dml)
+                    if dml.op == datafusion::logical_expr::WriteOp::Delete =>
+                {
+                    "DELETE"
+                }
+                _ => "UPDATE",
+            };
+            if matches!(plan, datafusion::logical_expr::LogicalPlan::Dml(_)) {
+                // A subquery's answer decides which rows change: a match an
+                // index or scorer pruned would be touched or spared wrongly.
+                if clauses.recall.is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "a {verb} is decided by its subqueries' whole answers: WITH \
+                         RECALL would let a pruned match change the wrong rows"
+                    ))
+                    .into());
+                }
+                // What needs no model is settled first: a volatile or false
+                // condition is decided before any subquery asks.
+                let Some(settled) =
+                    Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+                else {
+                    return sql::dml::count_frame(ctx, 0, verb);
+                };
+                plan = settled;
+            }
+            let resolving = match clauses.max_error_ratio {
+                Some(ratio) => {
+                    let mut state = ctx.state();
+                    state
+                        .config_mut()
+                        .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+                    std::borrow::Cow::Owned(SessionContext::new_with_state(state))
+                }
+                None => std::borrow::Cow::Borrowed(ctx),
+            };
+            let plan = Box::pin(sql::dml::resolve_subqueries(&resolving, plan)).await?;
+            let Some(plan) = Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+            else {
+                return sql::dml::count_frame(ctx, 0, verb);
+            };
             let frame = ctx.execute_logical_plan(plan).await?;
             // The statement's own cap rides its own copy of the session
             // state: the context is shared across connections, so it must
@@ -192,6 +280,9 @@ pub(crate) enum Planned {
     /// `CREATE SEMANTIC ...` and friends: semcast syntax that is executed,
     /// never planned.
     SemanticDdl(sql::ddl::SemanticDdl, sql::recall::TrailingClauses),
+    /// `UPDATE ... FROM` and `MERGE`, which DataFusion can't plan: run by
+    /// [`sql::dml`] in steps.
+    CompatDml(sql::dml::CompatDml),
     /// `ALTER TABLE .. RENAME TO ..`, which DataFusion has no plan for:
     /// semcast rebinds the provider ([`catalog::rename_relation`]).
     Rename(sql::rename::RenameTable),
@@ -236,6 +327,25 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
+    if let Some(dml) = sql::dml::take(&statement) {
+        if clauses != sql::recall::TrailingClauses::default() {
+            return Err(DataFusionError::Plan(
+                "UPDATE ... FROM and MERGE take no WITH clauses".to_owned(),
+            )
+            .into());
+        }
+        // Its SQL is written again from the parsed statement, which has
+        // lost the SEMANTIC that marked DISTINCT ON.
+        if semantic_distinct {
+            return Err(DataFusionError::Plan(
+                "SEMANTIC DISTINCT ON is not supported inside UPDATE ... FROM, MERGE or \
+                 DELETE ... USING; deduplicate into a table first"
+                    .to_owned(),
+            )
+            .into());
+        }
+        return Ok(Planned::CompatDml(dml));
+    }
     // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
     // the plan for `run_sql` to build the table (`sql::compat`).
     let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
@@ -257,6 +367,7 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
     sql::rank::default_relevance_desc(&mut statement);
     // `GROUP BY MEANING OF t AS topic` names a column the optimizer has not
     // created yet; bind it before the planner tries to resolve it.
+    sql::cluster::reject_bad_aspects(&statement)?;
     sql::cluster::bind_meaning_labels(&mut statement);
     let mut plan = match ctx.state().statement_to_plan(statement).await {
         Ok(plan) => plan,
@@ -268,6 +379,16 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         ) = &mut plan
     {
         create.temporary = true;
+    }
+    // A view keeps its statement as written, so planning it again (a
+    // replaced semantic type, `types::views`) sees what a restart replays,
+    // trailing clauses included: DataFusion's own text is the AST after
+    // they were taken off.
+    if let datafusion::logical_expr::LogicalPlan::Ddl(
+        datafusion::logical_expr::DdlStatement::CreateView(create),
+    ) = &mut plan
+    {
+        create.definition = Some(text.to_owned());
     }
     reject_handwritten_recall(&plan)?;
     match (clauses.recall, clauses.confidence) {
@@ -327,32 +448,130 @@ async fn execute_semantic_ddl(
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
             Ok(DataFrame::new(ctx.state(), no_rows))
         }
-        sql::ddl::SemanticDdl::CreateType(ty) => {
-            let runtime = index::runtime(ctx)?;
-            let catalog = runtime.catalog().filter(|_| record);
-            let _guard = match catalog {
-                Some(catalog) => Some(catalog.lock().await),
-                None => None,
-            };
-            let name = ty.name.to_lowercase();
-            runtime.type_registry().register(ty)?;
-            if let Some(catalog) = catalog {
-                let entry = catalog::Entry {
-                    kind: catalog::EntryKind::SemanticType,
-                    name: name.clone(),
-                    definition: text.to_owned(),
+        sql::ddl::SemanticDdl::CreateType { ty, on_exists } => {
+            // Its own task: a cancelled caller (a job cancelled, a timeout)
+            // can't stop it between defining the type, re-planning its views
+            // and saving, which would leave the session half-replaced.
+            let ctx = ctx.clone();
+            let text = text.to_owned();
+            let task = tokio::spawn(async move {
+                let ctx = &ctx;
+                let text = text.as_str();
+                let runtime = index::runtime(ctx)?;
+                let _types = runtime.type_registry().lock_ddl().await;
+                let catalog = runtime.catalog().filter(|_| record);
+                let _guard = match catalog {
+                    Some(catalog) => Some(catalog.lock().await),
+                    None => None,
                 };
-                let failure = format!(
-                    "semantic type {name} is defined for this session but will be \
-                     gone after a restart"
-                );
-                catalog::save(catalog, vec![catalog::Change::Put(entry)], &failure).await?;
-            }
-            let no_rows = LogicalPlanBuilder::empty(false).build()?;
-            Ok(DataFrame::new(ctx.state(), no_rows))
+                let name = ty.name.to_lowercase();
+                let registry = runtime.type_registry();
+                let previous = registry.get(&name);
+                // Stored answers are keyed by the name as spelled: a respelled
+                // replace would ask every row again.
+                if on_exists == types::registry::OnExists::Replace
+                    && let Some(previous) = &previous
+                    && previous.name != ty.name
+                {
+                    return Err(DataFusionError::Plan(format!(
+                        "semantic type {} is spelled {}; replace it under that spelling, \
+                         which its stored answers are keyed by",
+                        ty.name, previous.name
+                    ))
+                    .into());
+                }
+                // Save what the statement did: `IF NOT EXISTS` over a defined
+                // name changes nothing.
+                // Which views over the type plan from their text now: one
+                // that doesn't is stale for another reason, and the replace
+                // leaves it be.
+                let plannable = match (&previous, on_exists) {
+                    (Some(_), types::registry::OnExists::Replace) => {
+                        types::views::plannable_views_using(ctx, &name).await?
+                    }
+                    _ => Vec::new(),
+                };
+                // Read before anything changes: a failed read changes nothing.
+                // Only views re-planned are re-saved, and only plannable ones
+                // are; the read waits on the file, so off the async workers.
+                let saved = match catalog.filter(|_| !plannable.is_empty()) {
+                    Some(catalog) => {
+                        let catalog = catalog.clone();
+                        tokio::task::spawn_blocking(move || catalog.entries())
+                            .await
+                            .map_err(|error| DataFusionError::External(Box::new(error)))??
+                    }
+                    None => Vec::new(),
+                };
+                let defined = registry.define(ty, on_exists)?;
+                let mut replanned = types::views::ReplannedViews::default();
+                if defined && let Some(previous) = &previous {
+                    let new = registry.get(&name).expect("just defined");
+                    match types::views::replan_views_using(ctx, previous, &new, &plannable).await {
+                        Ok(views) => replanned = views,
+                        Err(error) => {
+                            registry
+                                .define((**previous).clone(), types::registry::OnExists::Replace)?;
+                            return Err(error);
+                        }
+                    }
+                }
+                if let Some(catalog) = catalog.filter(|_| defined) {
+                    let entry = catalog::Entry {
+                        kind: catalog::EntryKind::SemanticType,
+                        name: name.clone(),
+                        definition: text.to_owned(),
+                    };
+                    let mut changes = vec![catalog::Change::Put(entry)];
+                    // Saving the type moves it to the end of the replay order:
+                    // the saved views that read it move after it, in order.
+                    // A view's semantic columns follow it, as they did before.
+                    // Every view that plans over the type moves, swapped or not:
+                    // one whose plan came out the same still reads the type.
+                    let names: Vec<String> = plannable.iter().map(ToString::to_string).collect();
+                    for view in &names {
+                        let columns = format!("{view}(");
+                        for entry in saved.iter().filter(|e| {
+                            (e.kind == catalog::EntryKind::Relation && &e.name == view)
+                                || (e.kind == catalog::EntryKind::SemanticColumn
+                                    && e.name.starts_with(&columns))
+                        }) {
+                            changes.push(catalog::Change::Put(entry.clone()));
+                        }
+                    }
+                    // Unsaved, it is undone: the session matches the store.
+                    let failure =
+                        format!("semantic type {name} could not be saved; nothing changed");
+                    if let Err(error) = catalog::save(catalog, changes, &failure).await {
+                        match previous {
+                            Some(previous) => {
+                                registry.define(
+                                    (*previous).clone(),
+                                    types::registry::OnExists::Replace,
+                                )?;
+                            }
+                            None => {
+                                registry.unregister(&name);
+                            }
+                        }
+                        replanned.restore(ctx).await;
+                        // Views restored after the type: plan again.
+                        registry.touch();
+                        return Err(error);
+                    }
+                }
+                // The views were swapped after the type changed: a CREATE VIEW planned
+                // in between plans again.
+                registry.touch();
+                let no_rows = LogicalPlanBuilder::empty(false).build()?;
+                Ok(DataFrame::new(ctx.state(), no_rows))
+            });
+            task.await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?
         }
         sql::ddl::SemanticDdl::DropType { name, if_exists } => {
             let runtime = index::runtime(ctx)?;
+            let _types = runtime.type_registry().lock_ddl().await;
             let catalog = runtime.catalog().filter(|_| record);
             let _guard = match catalog {
                 Some(catalog) => Some(catalog.lock().await),
@@ -473,6 +692,42 @@ fn changes_session_state(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
     )
 }
 
+/// A plain `EXPLAIN` of a DELETE or UPDATE, answered with its logical plan
+/// only: DataFusion carries out a table's delete or update while planning
+/// it physically, so `EXPLAIN` would change the table.
+fn explain_write(
+    ctx: &SessionContext,
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> datafusion::error::Result<Option<DataFrame>> {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::{LogicalPlan, WriteOp};
+    let LogicalPlan::Explain(explain) = plan else {
+        return Ok(None);
+    };
+    let LogicalPlan::Dml(dml) = explain.plan.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(dml.op, WriteOp::Delete | WriteOp::Update) {
+        return Ok(None);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, false),
+        Field::new("plan", DataType::Utf8, false),
+    ]));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["logical_plan", "physical_plan"])),
+            Arc::new(StringArray::from(vec![
+                explain.plan.display_indent().to_string(),
+                "not shown: planning a DELETE or UPDATE carries it out".to_owned(),
+            ])),
+        ],
+    )?;
+    Ok(Some(ctx.read_batch(batch)?))
+}
+
 /// `UPDATE`/`DELETE` hand the table only the predicates DataFusion can push
 /// down. A semantic one becomes an extension node it can't push, and a
 /// subquery predicate is dropped outright: either way the statement would
@@ -483,6 +738,9 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
     use datafusion::logical_expr::{Expr, LogicalPlan, WriteOp};
 
     let mut refusal: Option<String> = None;
+    // Subqueries and constant conditions are settled only for a statement
+    // that is the DML itself, not one under `EXPLAIN ANALYZE`.
+    let settled = matches!(plan, LogicalPlan::Dml(_));
     plan.apply_with_subqueries(|node| {
         let LogicalPlan::Dml(dml) = node else {
             return Ok(TreeNodeRecursion::Continue);
@@ -538,7 +796,10 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                 }
             }
         }
-        dml.input.apply_with_subqueries(|node| {
+        // The statement's own plan: an uncorrelated subquery is a query of
+        // its own, run first (`sql::dml::resolve_subqueries`), where MEANS
+        // asks as anywhere; a correlated one is refused below.
+        dml.input.apply(|node| {
             if let LogicalPlan::Filter(filter) = node
                 && filter.predicate.exists(|e| {
                     Ok(matches!(e, Expr::Column(column) if semantic.contains(&column.name)))
@@ -548,6 +809,18 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     "{op} cannot filter on a semantic column: it would affect every row \
                      without asking the model. Keep the other rows instead: CREATE TABLE \
                      <new> AS SELECT * FROM <table> WHERE NOT <column>"
+                ));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            if !settled
+                && let LogicalPlan::Filter(filter) = node
+                && datafusion::logical_expr::utils::split_conjunction(&filter.predicate)
+                    .iter()
+                    .any(|condition| condition.column_refs().is_empty())
+            {
+                refusal = Some(format!(
+                    "EXPLAIN ANALYZE cannot run a {op} with a condition naming no column: \
+                     it would affect every row. Run the {op} itself"
                 ));
                 return Ok(TreeNodeRecursion::Stop);
             }
@@ -561,17 +834,60 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
+                let extracts = expr.exists(|e| {
+                    Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+                        f.func.name(),
+                        sql::extract_udf::SEM_EXTRACT_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_FIELD_UDF_NAME
+                            | sql::extract_udf::SEM_EXTRACT_INLINE_UDF_NAME
+                    )))
+                })?;
+                if extracts {
+                    refusal = Some(format!(
+                        "{op} cannot filter on an extracted field: the table would get \
+                         a condition on a column it doesn't have. Keep the other rows \
+                         instead: CREATE TABLE <new> AS SELECT * FROM <table> WHERE <key> \
+                         NOT IN (SELECT <key> FROM <table> WHERE <condition on the field>)"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                // `= ANY (SELECT ...)` / `> ALL (...)` becomes a join whose
+                // condition the table never gets: the statement would touch
+                // every row. Refused, MEANS inside or not.
+                if expr.exists(|e| Ok(matches!(e, Expr::SetComparison(_))))? {
+                    refusal = Some(format!(
+                        "{op} cannot compare with ANY or ALL of a subquery: it would \
+                         affect every row. Write <column> IN (SELECT ...) instead"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
                 let subquery = expr.exists(|e| {
-                    Ok(matches!(
-                        e,
-                        Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
-                    ))
+                    Ok(match e {
+                        Expr::InSubquery(datafusion::logical_expr::expr::InSubquery {
+                            subquery,
+                            ..
+                        })
+                        | Expr::Exists(datafusion::logical_expr::expr::Exists {
+                            subquery, ..
+                        })
+                        | Expr::ScalarSubquery(subquery) => {
+                            !settled || !subquery.outer_ref_columns.is_empty()
+                        }
+                        _ => false,
+                    })
                 })?;
                 if subquery {
+                    if !settled {
+                        refusal = Some(format!(
+                            "EXPLAIN ANALYZE cannot run a {op} with a subquery: it would \
+                             affect every row. Run the {op} itself"
+                        ));
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
                     refusal = Some(format!(
-                        "{op} cannot use a subquery: DataFusion drops subquery \
-                         predicates from {op}, so it would affect every row. Keep the \
-                         other rows instead: CREATE TABLE <new> AS SELECT * FROM \
+                        "{op} cannot use a correlated subquery: DataFusion drops \
+                         subquery predicates from {op}, so it would affect every row. Keep \
+                         the other rows instead: CREATE TABLE <new> AS SELECT * FROM \
                          <table> WHERE <key> NOT IN (SELECT ...)"
                     ));
                     return Ok(TreeNodeRecursion::Stop);
