@@ -306,13 +306,28 @@ async fn explain_analyze_refuses_what_only_the_statement_settles() {
     );
 }
 
+/// MERGE may match on MEANS; a row the model fails on refuses it, rather
+/// than count as unmatched and be inserted twice.
 #[tokio::test]
-async fn merge_refuses_to_match_on_means() {
-    let ctx = tables().await;
-    let sql = "MERGE INTO t USING s ON t.name MEANS s.name \
-               WHEN MATCHED THEN UPDATE SET name = s.name";
+async fn merge_on_means_refuses_a_failed_row() {
+    let model = Arc::new(MockModel::answering_yes_to(["same"]).failing_on(["flaky"]));
+    let ctx = semcast_context(Arc::clone(&model) as _);
+    run(
+        &ctx,
+        "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'same a'), (2, 'flaky b')) AS v(id, name)",
+    )
+    .await;
+    run(
+        &ctx,
+        "CREATE TABLE s AS SELECT * FROM (VALUES (9, 'x')) AS v(id, name)",
+    )
+    .await;
+    let sql = "MERGE INTO t USING s ON t.name MEANS 'the same thing as before' \
+               WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)";
     let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
-    assert!(err.contains("match on MEANS"), "{err}");
+    assert!(err.contains("model failed"), "{err}");
+    let out = run(&ctx, "SELECT count(*) AS n FROM t").await;
+    assert!(out.contains("| 2 |"), "nothing inserted: {out}");
 }
 
 /// A table in several partitions reads back in any order; that is not a
@@ -335,13 +350,15 @@ async fn a_table_in_partitions_updates() {
     }
     let out = run(&ctx, "SELECT id, name FROM p ORDER BY id").await;
     assert!(
-        out.contains("| 2  | B    |") && out.contains("| 4  | D    |") && out.contains("| 3  | c    |"),
+        out.contains("| 2  | B    |")
+            && out.contains("| 4  | D    |")
+            && out.contains("| 3  | c    |"),
         "{out}"
     );
 }
 
-/// A row the model fails on in a NOT IN subquery would be left out of its
-/// answer, and deleted: the statement is refused instead.
+/// A row the model fails on in a subquery would be left out of its answer,
+/// and deleted under NOT, however it is written: the statement is refused.
 #[tokio::test]
 async fn a_failed_row_under_not_in_refuses_the_delete() {
     let model = Arc::new(MockModel::answering_yes_to(["keep"]).failing_on(["flaky"]));
@@ -351,10 +368,36 @@ async fn a_failed_row_under_not_in_refuses_the_delete() {
         "CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'keep this'), (2, 'flaky one'), (3, 'drop')) AS v(id, body)",
     )
     .await;
-    let sql =
-        "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes WHERE body MEANS 'worth keeping')";
-    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
-    assert!(err.contains("NOT IN"), "{err}");
-    let out = run(&ctx, "SELECT id FROM notes ORDER BY id").await;
-    assert!(out.contains("| 2  |"), "the failed row stays: {out}");
+    for sql in [
+        "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes WHERE body MEANS 'worth keeping')",
+        "DELETE FROM notes WHERE NOT (id IN (SELECT id FROM notes WHERE body MEANS 'worth keeping'))",
+        "DELETE FROM notes USING notes AS o WHERE o.id = notes.id \
+         AND notes.id NOT IN (SELECT id FROM notes WHERE body MEANS 'worth keeping')",
+    ] {
+        let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+        assert!(err.contains("model failed"), "{sql}: {err}");
+        let out = run(&ctx, "SELECT id FROM notes ORDER BY id").await;
+        assert!(out.contains("| 2  |"), "the failed row stays: {out}");
+    }
+}
+
+/// `"T"` and `t` are two tables: a column of one is not the other's.
+#[tokio::test]
+async fn a_quoted_name_is_its_own_table() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        r#"CREATE TABLE "T" AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name)"#,
+    )
+    .await;
+    run(
+        &ctx,
+        r#"UPDATE "T" SET name = 'x' FROM t WHERE t.id = "T".id AND t.name = 'a'"#,
+    )
+    .await;
+    let out = run(&ctx, r#"SELECT id, name FROM "T" ORDER BY id"#).await;
+    assert!(
+        out.contains("| 1  | x    |") && out.contains("| 2  | b    |"),
+        "{out}"
+    );
 }

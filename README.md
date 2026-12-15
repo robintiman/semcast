@@ -887,8 +887,9 @@ rewrite the whole target table, so they cost a full read and write, and
 are refused if another statement wrote the table meanwhile;
 `MERGE` takes one `WHEN MATCHED` (`UPDATE`/`DELETE`) and one `WHEN NOT
 MATCHED` (`INSERT … VALUES`), as dbt writes it, and refuses a target row
-matched twice, as Postgres does; its `ON` can't use `MEANS` (a row the
-model fails on would count as unmatched and be inserted twice). A `DELETE`/`UPDATE`
+matched twice, as Postgres does. A write is refused, changing nothing, if
+the model fails on any row it reads: that row would be touched or spared by
+mistake. A `DELETE`/`UPDATE`
 subquery must not read the target's row (correlated). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it

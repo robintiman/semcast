@@ -280,6 +280,16 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
             )
             .into());
         }
+        // Its SQL is written again from the parsed statement, which has
+        // lost the SEMANTIC that marked DISTINCT ON.
+        if semantic_distinct {
+            return Err(DataFusionError::Plan(
+                "SEMANTIC DISTINCT ON is not supported inside UPDATE ... FROM, MERGE or \
+                 DELETE ... USING; deduplicate into a table first"
+                    .to_owned(),
+            )
+            .into());
+        }
         return Ok(Planned::CompatDml(dml));
     }
     // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
