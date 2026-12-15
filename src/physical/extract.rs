@@ -530,9 +530,15 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
 
 /// Convert an already-normalized JSON value into the field's Arrow scalar.
 fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
+    // A blank or `"null"` text says nothing, as `validate_field` reads it;
+    // an answer stored before it did is read the same way.
+    let says_nothing = matches!(ty, FieldType::Text)
+        && value
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("null"));
     // A null of the column's own type: an untyped one can't share an array
     // with a list.
-    if value.is_null() {
+    if value.is_null() || says_nothing {
         return ty
             .arrow_type()
             .ok()
@@ -558,5 +564,21 @@ fn scalar_from_normalized(ty: &FieldType, value: &Value) -> ScalarValue {
             None => ScalarValue::Null,
         },
         FieldType::Nested(_) => ScalarValue::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blank text answer stored before it was read as NULL reads as NULL.
+    #[test]
+    fn a_stored_blank_text_reads_as_null() {
+        for stored in ["", "  ", "null"] {
+            let scalar = scalar_from_normalized(&FieldType::Text, &Value::from(stored));
+            assert!(scalar.is_null(), "{stored:?}: {scalar:?}");
+        }
+        let scalar = scalar_from_normalized(&FieldType::Text, &Value::from("shipped"));
+        assert_eq!(scalar, ScalarValue::Utf8(Some("shipped".to_owned())));
     }
 }

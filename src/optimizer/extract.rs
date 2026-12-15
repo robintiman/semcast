@@ -131,7 +131,9 @@ impl ExtractRewriteRule {
         let (extracting, plain): (Vec<Expr>, Vec<Expr>) = split_conjunction(&filter.predicate)
             .into_iter()
             .cloned()
-            .partition(|e| contains_marker(e).unwrap_or(true));
+            // A conjunct asking the model anything else stays above too: a
+            // plain one is checked first, for free.
+            .partition(|e| contains_marker(e).unwrap_or(true) || asks_model(e).unwrap_or(true));
         let below = match conjunction(plain) {
             Some(plain) => LogicalPlan::Filter(Filter::try_new(plain, Arc::clone(&filter.input))?),
             None => (*filter.input).clone(),
@@ -242,6 +244,27 @@ fn is_marker(expr: &Expr) -> bool {
 
 fn contains_marker(expr: &Expr) -> Result<bool> {
     expr.exists(|e| Ok(is_marker(e)))
+}
+
+/// Whether `expr` holds another semantic marker, one that asks the model.
+fn asks_model(expr: &Expr) -> Result<bool> {
+    use crate::sql::{
+        agg_udf::SEM_AGG_UDF_NAME, cluster_udf::MEANING_OF_UDF_NAME,
+        confidence_udf::CONFIDENCE_UDF_NAME, distinct_udf::SEMANTIC_KEY_UDF_NAME,
+        match_udf::MEANS_MATCH_UDF_NAME, means_udf::MEANS_UDF_NAME, rank_udf::RELEVANCE_UDF_NAME,
+    };
+    expr.exists(|e| {
+        Ok(matches!(e, Expr::ScalarFunction(f) if matches!(
+            f.func.name(),
+            MEANS_UDF_NAME
+                | CONFIDENCE_UDF_NAME
+                | RELEVANCE_UDF_NAME
+                | MEANING_OF_UDF_NAME
+                | MEANS_MATCH_UDF_NAME
+                | SEM_AGG_UDF_NAME
+                | SEMANTIC_KEY_UDF_NAME
+        )))
+    })
 }
 
 fn collect_markers(expr: &Expr, out: &mut Vec<Marker>) -> Result<()> {

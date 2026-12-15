@@ -543,3 +543,32 @@ async fn dml_on_an_extracted_field_is_refused() {
         assert!(err.contains("extracted field"), "{sql}: {err}");
     }
 }
+
+/// `MEANS` prunes before an extracted field is checked: the extraction sits
+/// above the `MEANS` stage, and only rows it passes are extracted.
+#[tokio::test]
+async fn means_filters_before_extraction() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "shipped", "stage_quote": "the line"}),
+        )
+        .also_answering_yes_to(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let sql = "SELECT meeting_id FROM meetings
+               WHERE transcript MEANS 'a launch' AND CAST(transcript AS MeetingFacts).launch_stage = 'shipped'";
+    let plan = semcast::sql(&ctx, sql)
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    let extract = plan.find("SemExtract").expect(&plan);
+    let means = plan.find("SemFilter").expect(&plan);
+    assert!(extract < means, "extraction above MEANS:\n{plan}");
+    let batches = rows(&ctx, sql).await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    // MEANS asks both non-NULL rows; only the one it keeps is extracted.
+    assert_eq!(mock.completion_calls(), 3);
+}
