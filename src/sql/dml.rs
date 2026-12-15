@@ -75,11 +75,21 @@ fn plan_error(message: impl Into<String>) -> crate::SemcastError {
 /// Run `dml`; one row, the count of rows it wrote, as DataFusion's DML
 /// reports it.
 pub async fn execute(ctx: &SessionContext, dml: CompatDml) -> Result<DataFrame> {
-    let (count, verb) = match dml {
-        CompatDml::UpdateFrom(update) => (update_from(ctx, *update).await?, "UPDATE"),
-        CompatDml::Merge(merge) => (merge_into(ctx, *merge).await?, "MERGE"),
-        CompatDml::DeleteUsing(delete) => (delete_using(ctx, *delete).await?, "DELETE"),
-    };
+    // Run as its own task: a cancelled client must not stop a statement
+    // halfway through its write-back, nor free the table's turn while
+    // that write runs.
+    let owned = ctx.clone();
+    let task = tokio::spawn(async move {
+        let ctx = &owned;
+        Ok::<_, crate::SemcastError>(match dml {
+            CompatDml::UpdateFrom(update) => (update_from(ctx, *update).await?, "UPDATE"),
+            CompatDml::Merge(merge) => (merge_into(ctx, *merge).await?, "MERGE"),
+            CompatDml::DeleteUsing(delete) => (delete_using(ctx, *delete).await?, "DELETE"),
+        })
+    });
+    let (count, verb) = task
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))??;
     count_frame(ctx, count, verb)
 }
 
@@ -352,7 +362,27 @@ async fn collect_strictly(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec
              or spare that row by mistake. Nothing was changed: run it again",
         ));
     }
+    // Not a failure, and asking again won't help: say what is missing.
+    if counted(plan.as_ref(), "rows_unscored") > 0 {
+        return Err(plan_error(
+            "CONFIDENCE() has no probability for a row this statement reads (the model reports \
+             none, or its stored verdict differs), so the row's condition is unknown. Nothing \
+             was changed: decide by MEANS instead",
+        ));
+    }
     Ok(batches)
+}
+
+/// The metric `name` summed over `plan` and everything below it.
+fn counted(plan: &dyn datafusion::physical_plan::ExecutionPlan, name: &str) -> usize {
+    plan.metrics()
+        .and_then(|metrics| metrics.sum_by_name(name))
+        .map_or(0, |value| value.as_usize())
+        + plan
+            .children()
+            .into_iter()
+            .map(|child| counted(child.as_ref(), name))
+            .sum::<usize>()
 }
 
 /// Rows the model failed on anywhere in `plan`, as its operators count them.
@@ -367,7 +397,6 @@ fn failed_rows(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
             "groups_failed",
             "labels_failed",
             "docs_unembedded",
-            "rows_unscored",
         ]
         .iter()
         .filter_map(|name| metrics.sum_by_name(name))
@@ -506,6 +535,8 @@ struct Target {
     /// as in Postgres, and the bare name may be another table's.
     aliased: bool,
     schema: SchemaRef,
+    /// Columns with a DEFAULT: an INSERT may leave them out.
+    defaulted: Vec<String>,
 }
 
 impl Target {
@@ -548,6 +579,13 @@ impl Target {
             reference,
             alias,
             aliased,
+            defaulted: provider
+                .schema()
+                .fields()
+                .iter()
+                .filter(|f| provider.get_column_default(f.name()).is_some())
+                .map(|f| f.name().clone())
+                .collect(),
             schema: provider.schema(),
         })
     }
@@ -1061,7 +1099,7 @@ fn check_inserts(target: &Target, batches: &[RecordBatch]) -> Result<()> {
     let given = first.schema();
     for field in target.schema.fields() {
         let Ok(index) = given.index_of(field.name()) else {
-            if !field.is_nullable() {
+            if !field.is_nullable() && !target.defaulted.contains(field.name()) {
                 return Err(plan_error(format!(
                     "MERGE inserts no value for column {}, which can't be NULL",
                     field.name()
@@ -1077,12 +1115,19 @@ fn check_inserts(target: &Target, batches: &[RecordBatch]) -> Result<()> {
                     field.name()
                 )));
             }
-            datafusion::arrow::compute::cast(column, field.data_type()).map_err(|error| {
-                plan_error(format!(
-                    "MERGE inserts a value column {} can't hold: {error}",
-                    field.name()
-                ))
-            })?;
+            // Strict, as the INSERT will be: a value that doesn't convert
+            // is refused, not read as NULL.
+            let options = datafusion::arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            datafusion::arrow::compute::cast_with_options(column, field.data_type(), &options)
+                .map_err(|error| {
+                    plan_error(format!(
+                        "MERGE inserts a value column {} can't hold: {error}",
+                        field.name()
+                    ))
+                })?;
         }
     }
     Ok(())

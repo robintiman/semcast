@@ -444,3 +444,55 @@ async fn a_merge_with_a_bad_insert_changes_nothing() {
     let out = run(&ctx, "SELECT id, name FROM n").await;
     assert!(out.contains("| 2  | b    |"), "not updated: {out}");
 }
+
+/// An insert value that won't convert is refused before any update lands.
+#[tokio::test]
+async fn a_merge_with_an_unconvertible_insert_changes_nothing() {
+    let ctx = tables().await;
+    run(&ctx, "CREATE TABLE n (id INT NOT NULL, name TEXT)").await;
+    run(&ctx, "INSERT INTO n VALUES (2, 'b')").await;
+    let sql = "MERGE INTO n USING (SELECT * FROM (VALUES (2, 'B', '2'), (3, 'X', 'abc')) AS v(id, name, code)) AS s \
+               ON n.id = s.id \
+               WHEN MATCHED THEN UPDATE SET name = s.name \
+               WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.code, s.name)";
+    let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+    assert!(err.contains("can't hold"), "{err}");
+    let out = run(&ctx, "SELECT id, name FROM n").await;
+    assert!(out.contains("| 2  | b    |"), "not updated: {out}");
+}
+
+/// A NOT NULL column with a DEFAULT may be left out of the insert.
+#[tokio::test]
+async fn a_merge_insert_may_leave_out_a_defaulted_column() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "CREATE TABLE n (id INT, status TEXT NOT NULL DEFAULT 'new')",
+    )
+    .await;
+    run(
+        &ctx,
+        "MERGE INTO n USING (SELECT * FROM (VALUES (7)) AS v(id)) AS s ON n.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    )
+    .await;
+    let out = run(&ctx, "SELECT id, status FROM n").await;
+    assert!(out.contains("| 7  | new    |"), "{out}");
+}
+
+/// A plain EXPLAIN changes nothing (DataFusion would carry out the write
+/// while planning it) and is not refused like EXPLAIN ANALYZE.
+#[tokio::test]
+async fn plain_explain_of_a_write_changes_nothing() {
+    let ctx = tables().await;
+    for sql in [
+        "EXPLAIN DELETE FROM t WHERE id = 3",
+        "EXPLAIN DELETE FROM t WHERE false",
+        "EXPLAIN DELETE FROM t WHERE id IN (SELECT id FROM s)",
+        "EXPLAIN UPDATE t SET name = 'z' WHERE id = 3",
+    ] {
+        let plan = run(&ctx, sql).await;
+        let out = rows(&ctx).await;
+        assert!(out.contains("| 3  | c    |"), "{sql}: {plan}\n{out}");
+    }
+}

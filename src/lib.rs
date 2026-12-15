@@ -178,6 +178,9 @@ pub(crate) async fn run_sql(
             // subquery has one answer, so ask it first, under the
             // statement's error ratio, and the table gets the predicate as
             // literals it can apply.
+            if let Some(explained) = explain_write(ctx, &plan)? {
+                return Ok(explained);
+            }
             reject_semantic_dml(&plan)?;
             let resolving = match clauses.max_error_ratio {
                 Some(ratio) => {
@@ -527,6 +530,42 @@ fn changes_session_state(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
                 | Statement::Deallocate(_)
         ) | LogicalPlan::Ddl(DdlStatement::CreateFunction(_) | DdlStatement::DropFunction(_))
     )
+}
+
+/// A plain `EXPLAIN` of a DELETE or UPDATE, answered with its logical plan
+/// only: DataFusion carries out a table's delete or update while planning
+/// it physically, so `EXPLAIN` would change the table.
+fn explain_write(
+    ctx: &SessionContext,
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> datafusion::error::Result<Option<DataFrame>> {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::{LogicalPlan, WriteOp};
+    let LogicalPlan::Explain(explain) = plan else {
+        return Ok(None);
+    };
+    let LogicalPlan::Dml(dml) = explain.plan.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(dml.op, WriteOp::Delete | WriteOp::Update) {
+        return Ok(None);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, false),
+        Field::new("plan", DataType::Utf8, false),
+    ]));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["logical_plan", "physical_plan"])),
+            Arc::new(StringArray::from(vec![
+                explain.plan.display_indent().to_string(),
+                "not shown: planning a DELETE or UPDATE carries it out".to_owned(),
+            ])),
+        ],
+    )?;
+    Ok(Some(ctx.read_batch(batch)?))
 }
 
 /// `UPDATE`/`DELETE` hand the table only the predicates DataFusion can push
