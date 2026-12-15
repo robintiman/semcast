@@ -1119,6 +1119,12 @@ async fn replace_rows(
             RecordBatch::try_new(Arc::clone(&schema), columns).map_err(DataFusionError::from)?,
         );
     }
+    // No partition to hold the rows: writing would lose them.
+    if memory.batches.is_empty() {
+        return Err(plan_error(format!(
+            "{name} has no partitions to write into; nothing was written"
+        )));
+    }
     let mut partitions = Vec::with_capacity(memory.batches.len());
     for partition in &memory.batches {
         partitions.push(partition.write().await);
