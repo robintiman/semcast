@@ -531,3 +531,17 @@ async fn any_or_all_of_a_subquery_is_refused() {
         "{out}"
     );
 }
+
+/// A table with a MAP column (no row format) still updates.
+#[tokio::test]
+async fn a_table_with_a_map_column_updates() {
+    let ctx = tables().await;
+    run(
+        &ctx,
+        "CREATE TABLE m AS SELECT 2 AS id, MAP(['k'], ['v']) AS attrs, 'b' AS name",
+    )
+    .await;
+    run(&ctx, "UPDATE m SET name = s.name FROM s WHERE s.id = m.id").await;
+    let out = run(&ctx, "SELECT name FROM m").await;
+    assert!(out.contains("| B    |"), "{out}");
+}

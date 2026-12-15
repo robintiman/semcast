@@ -1058,7 +1058,10 @@ fn same_rows(a: &[RecordBatch], b: &[RecordBatch]) -> Result<bool> {
         .iter()
         .map(|field| SortField::new(field.data_type().clone()))
         .collect();
-    let converter = RowConverter::new(fields).map_err(DataFusionError::from)?;
+    // A type the row format can't hold (MAP) is compared as text.
+    let Ok(converter) = RowConverter::new(fields) else {
+        return Ok(rows_as_text(a)? == rows_as_text(b)?);
+    };
     let rows_of = |batches: &[RecordBatch]| -> Result<Vec<Vec<u8>>> {
         let mut all = Vec::new();
         for batch in batches {
@@ -1071,6 +1074,36 @@ fn same_rows(a: &[RecordBatch], b: &[RecordBatch]) -> Result<bool> {
         Ok(all)
     };
     Ok(rows_of(a)? == rows_of(b)?)
+}
+
+/// Every row of `batches` as text, sorted.
+fn rows_as_text(batches: &[RecordBatch]) -> Result<Vec<String>> {
+    use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+    let options = FormatOptions::default().with_null("\u{0}NULL");
+    let mut all = Vec::new();
+    for batch in batches {
+        let formatters = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DataFusionError::from)?;
+        for row in 0..batch.num_rows() {
+            let cells: Vec<String> = formatters
+                .iter()
+                .map(|f| f.value(row).to_string())
+                .collect();
+            // Length-prefixed, so no value can pass for two.
+            all.push(
+                cells
+                    .iter()
+                    .map(|cell| format!("{}:{cell}", cell.len()))
+                    .collect::<String>(),
+            );
+        }
+    }
+    all.sort();
+    Ok(all)
 }
 
 /// Held by a compat statement for the whole of its run, per target table:
