@@ -18,7 +18,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::ViewTable;
+use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{DdlStatement, Expr, LogicalPlan};
@@ -160,8 +160,19 @@ fn same_sources(a: &LogicalPlan, b: &LogicalPlan) -> crate::Result<bool> {
     sources(b, &mut right)?;
     // A path read directly (`FROM 'data.parquet'`) is a fresh table each
     // time it is looked up: the same path is the same table.
+    // A table a statement made (in memory) is the same only as itself: one
+    // made again under its name is another. Anything else built afresh on
+    // each lookup (a table function, information_schema) is the same if it
+    // looks the same.
+    let made = |p: &Arc<dyn TableProvider>| p.downcast_ref::<MemTable>().is_some();
     let same = |a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>| {
         Arc::ptr_eq(a, b)
+            || (!made(a)
+                && !made(b)
+                && a.downcast_ref::<datafusion::datasource::listing::ListingTable>()
+                    .is_none()
+                && a.table_type() == b.table_type()
+                && a.schema() == b.schema())
             || match (
                 a.downcast_ref::<datafusion::datasource::listing::ListingTable>(),
                 b.downcast_ref::<datafusion::datasource::listing::ListingTable>(),

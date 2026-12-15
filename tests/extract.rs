@@ -721,3 +721,31 @@ async fn a_view_over_a_path_follows_a_replaced_type() {
         "re-planned to the new type"
     );
 }
+
+/// A view over a table function (a fresh table each lookup) follows a
+/// replace rather than being taken for stale.
+#[tokio::test]
+async fn a_view_over_a_table_function_follows_a_replaced_type() {
+    let ctx = semcast_context(json_mock());
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT CAST(t.s AS Ticket).stage AS stage
+         FROM (SELECT 'x' AS s, value FROM generate_series(1, 3)) t",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage INT 'days to launch')",
+    )
+    .await;
+    let view = ctx.table_provider("staged").await.unwrap();
+    assert_eq!(
+        view.schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64
+    );
+}
