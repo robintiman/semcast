@@ -120,6 +120,13 @@ pub(crate) async fn run_sql(
     defaults: model::QueryCaps,
 ) -> Result<DataFrame> {
     match plan(ctx, text).await? {
+        // Boxed, as everything run_sql awaits that plans or runs a query:
+        // nested in its future, the type makes rustc's checks crawl.
+        Planned::CompatDml(dml) => {
+            // Under the server's default caps: it takes no WITH clauses.
+            let capped = capped_context(ctx, defaults);
+            Box::pin(sql::dml::execute(capped.as_ref().unwrap_or(ctx), dml)).await
+        }
         Planned::Rename(rename) => {
             catalog::rename_relation(ctx, &rename).await?;
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
@@ -167,7 +174,56 @@ pub(crate) async fn run_sql(
                 }
                 return catalog::execute_ddl(ctx, plan, text, record).await;
             }
+            // Refused before anything is asked, then: an uncorrelated
+            // subquery has one answer, so ask it first, under the
+            // statement's error ratio, and the table gets the predicate as
+            // literals it can apply.
+            if let Some(explained) = explain_write(ctx, &plan)? {
+                return Ok(explained);
+            }
             reject_semantic_dml(&plan)?;
+            let verb = match &plan {
+                datafusion::logical_expr::LogicalPlan::Dml(dml)
+                    if dml.op == datafusion::logical_expr::WriteOp::Delete =>
+                {
+                    "DELETE"
+                }
+                _ => "UPDATE",
+            };
+            if matches!(plan, datafusion::logical_expr::LogicalPlan::Dml(_)) {
+                // A subquery's answer decides which rows change: a match an
+                // index or scorer pruned would be touched or spared wrongly.
+                if clauses.recall.is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "a {verb} is decided by its subqueries' whole answers: WITH \
+                         RECALL would let a pruned match change the wrong rows"
+                    ))
+                    .into());
+                }
+                // What needs no model is settled first: a volatile or false
+                // condition is decided before any subquery asks.
+                let Some(settled) =
+                    Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+                else {
+                    return sql::dml::count_frame(ctx, 0, verb);
+                };
+                plan = settled;
+            }
+            let resolving = match clauses.max_error_ratio {
+                Some(ratio) => {
+                    let mut state = ctx.state();
+                    state
+                        .config_mut()
+                        .set_extension(Arc::new(physical::errors::MaxErrorRatio(ratio)));
+                    std::borrow::Cow::Owned(SessionContext::new_with_state(state))
+                }
+                None => std::borrow::Cow::Borrowed(ctx),
+            };
+            let plan = Box::pin(sql::dml::resolve_subqueries(&resolving, plan)).await?;
+            let Some(plan) = Box::pin(sql::dml::settle_constant_conditions(ctx, plan)).await?
+            else {
+                return sql::dml::count_frame(ctx, 0, verb);
+            };
             let frame = ctx.execute_logical_plan(plan).await?;
             // The statement's own cap rides its own copy of the session
             // state: the context is shared across connections, so it must
@@ -192,6 +248,9 @@ pub(crate) enum Planned {
     /// `CREATE SEMANTIC ...` and friends: semcast syntax that is executed,
     /// never planned.
     SemanticDdl(sql::ddl::SemanticDdl, sql::recall::TrailingClauses),
+    /// `UPDATE ... FROM` and `MERGE`, which DataFusion can't plan: run by
+    /// [`sql::dml`] in steps.
+    CompatDml(sql::dml::CompatDml),
     /// `ALTER TABLE .. RENAME TO ..`, which DataFusion has no plan for:
     /// semcast rebinds the provider ([`catalog::rename_relation`]).
     Rename(sql::rename::RenameTable),
@@ -236,6 +295,25 @@ pub(crate) async fn plan(ctx: &SessionContext, text: &str) -> Result<Planned> {
         }
         sql::SemcastStatement::Sql(statement, clauses) => (statement, clauses),
     };
+    if let Some(dml) = sql::dml::take(&statement) {
+        if clauses != sql::recall::TrailingClauses::default() {
+            return Err(DataFusionError::Plan(
+                "UPDATE ... FROM and MERGE take no WITH clauses".to_owned(),
+            )
+            .into());
+        }
+        // Its SQL is written again from the parsed statement, which has
+        // lost the SEMANTIC that marked DISTINCT ON.
+        if semantic_distinct {
+            return Err(DataFusionError::Plan(
+                "SEMANTIC DISTINCT ON is not supported inside UPDATE ... FROM, MERGE or \
+                 DELETE ... USING; deduplicate into a table first"
+                    .to_owned(),
+            )
+            .into());
+        }
+        return Ok(Planned::CompatDml(dml));
+    }
     // DataFusion refuses `TEMPORARY`: plan without it, and put it back on
     // the plan for `run_sql` to build the table (`sql::compat`).
     let temporary = sql::compat::demote_temporary_tables(&mut statement)?;
@@ -473,6 +551,42 @@ fn changes_session_state(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
     )
 }
 
+/// A plain `EXPLAIN` of a DELETE or UPDATE, answered with its logical plan
+/// only: DataFusion carries out a table's delete or update while planning
+/// it physically, so `EXPLAIN` would change the table.
+fn explain_write(
+    ctx: &SessionContext,
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> datafusion::error::Result<Option<DataFrame>> {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::{LogicalPlan, WriteOp};
+    let LogicalPlan::Explain(explain) = plan else {
+        return Ok(None);
+    };
+    let LogicalPlan::Dml(dml) = explain.plan.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(dml.op, WriteOp::Delete | WriteOp::Update) {
+        return Ok(None);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, false),
+        Field::new("plan", DataType::Utf8, false),
+    ]));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["logical_plan", "physical_plan"])),
+            Arc::new(StringArray::from(vec![
+                explain.plan.display_indent().to_string(),
+                "not shown: planning a DELETE or UPDATE carries it out".to_owned(),
+            ])),
+        ],
+    )?;
+    Ok(Some(ctx.read_batch(batch)?))
+}
+
 /// `UPDATE`/`DELETE` hand the table only the predicates DataFusion can push
 /// down. A semantic one becomes an extension node it can't push, and a
 /// subquery predicate is dropped outright: either way the statement would
@@ -483,6 +597,9 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
     use datafusion::logical_expr::{Expr, LogicalPlan, WriteOp};
 
     let mut refusal: Option<String> = None;
+    // Subqueries and constant conditions are settled only for a statement
+    // that is the DML itself, not one under `EXPLAIN ANALYZE`.
+    let settled = matches!(plan, LogicalPlan::Dml(_));
     plan.apply_with_subqueries(|node| {
         let LogicalPlan::Dml(dml) = node else {
             return Ok(TreeNodeRecursion::Continue);
@@ -538,7 +655,10 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                 }
             }
         }
-        dml.input.apply_with_subqueries(|node| {
+        // The statement's own plan: an uncorrelated subquery is a query of
+        // its own, run first (`sql::dml::resolve_subqueries`), where MEANS
+        // asks as anywhere; a correlated one is refused below.
+        dml.input.apply(|node| {
             if let LogicalPlan::Filter(filter) = node
                 && filter.predicate.exists(|e| {
                     Ok(matches!(e, Expr::Column(column) if semantic.contains(&column.name)))
@@ -548,6 +668,18 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     "{op} cannot filter on a semantic column: it would affect every row \
                      without asking the model. Keep the other rows instead: CREATE TABLE \
                      <new> AS SELECT * FROM <table> WHERE NOT <column>"
+                ));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            if !settled
+                && let LogicalPlan::Filter(filter) = node
+                && datafusion::logical_expr::utils::split_conjunction(&filter.predicate)
+                    .iter()
+                    .any(|condition| condition.column_refs().is_empty())
+            {
+                refusal = Some(format!(
+                    "EXPLAIN ANALYZE cannot run a {op} with a condition naming no column: \
+                     it would affect every row. Run the {op} itself"
                 ));
                 return Ok(TreeNodeRecursion::Stop);
             }
@@ -561,17 +693,43 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
+                // `= ANY (SELECT ...)` / `> ALL (...)` becomes a join whose
+                // condition the table never gets: the statement would touch
+                // every row. Refused, MEANS inside or not.
+                if expr.exists(|e| Ok(matches!(e, Expr::SetComparison(_))))? {
+                    refusal = Some(format!(
+                        "{op} cannot compare with ANY or ALL of a subquery: it would \
+                         affect every row. Write <column> IN (SELECT ...) instead"
+                    ));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
                 let subquery = expr.exists(|e| {
-                    Ok(matches!(
-                        e,
-                        Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
-                    ))
+                    Ok(match e {
+                        Expr::InSubquery(datafusion::logical_expr::expr::InSubquery {
+                            subquery,
+                            ..
+                        })
+                        | Expr::Exists(datafusion::logical_expr::expr::Exists {
+                            subquery, ..
+                        })
+                        | Expr::ScalarSubquery(subquery) => {
+                            !settled || !subquery.outer_ref_columns.is_empty()
+                        }
+                        _ => false,
+                    })
                 })?;
                 if subquery {
+                    if !settled {
+                        refusal = Some(format!(
+                            "EXPLAIN ANALYZE cannot run a {op} with a subquery: it would \
+                             affect every row. Run the {op} itself"
+                        ));
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
                     refusal = Some(format!(
-                        "{op} cannot use a subquery: DataFusion drops subquery \
-                         predicates from {op}, so it would affect every row. Keep the \
-                         other rows instead: CREATE TABLE <new> AS SELECT * FROM \
+                        "{op} cannot use a correlated subquery: DataFusion drops \
+                         subquery predicates from {op}, so it would affect every row. Keep \
+                         the other rows instead: CREATE TABLE <new> AS SELECT * FROM \
                          <table> WHERE <key> NOT IN (SELECT ...)"
                     ));
                     return Ok(TreeNodeRecursion::Stop);
