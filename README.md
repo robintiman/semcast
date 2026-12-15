@@ -100,7 +100,7 @@ Flags of `semcast serve`:
 | `--port` | `5433` | leaves a local Postgres on 5432 alone |
 | `--provider` | `ollama` | completions: `ollama`, `anthropic`, `openai`, or `replay` (answers `MEANS` from an earlier run's store, for evals; see [`eval/README.md`](eval/README.md#replay)) |
 | `--model` | per provider | `qwen3.8:27b` (Ollama), `claude-haiku-5-5` (Anthropic); required with `openai`, and with `replay`: the recorded model's id |
-| `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on. Changes the verdict cache key |
+| `--fallback-model` | none | `<provider>:<model>` (`ollama:gemma4:e4b`, `anthropic:claude-haiku-5-5`, `openai:<model>`), repeatable: answers rows the model before it failed on, for the session model and the decider. Changes the verdict cache key |
 | `--scorer-model` | off | small model that pre-filters an unindexed `MEANS` under [`WITH RECALL`](#with-recall); must report logprobs |
 | `--scorer-provider` | `ollama` | serves `--scorer-model`: `ollama` or `openai` |
 | `--decision-model` | off | model for closed questions; see [Decision models](#decision-models) |

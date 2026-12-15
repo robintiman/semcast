@@ -756,7 +756,9 @@ impl SemcastContextBuilder {
     /// model keeps the open questions (`CAST`, `MEANING OF` names,
     /// `sem_agg`). Stored answers are keyed by the model that gave them, so
     /// a decider change asks afresh. It gets its own cap on requests in
-    /// flight, and no fallbacks.
+    /// flight, and the session's fallbacks
+    /// ([`with_fallback_models`](Self::with_fallback_models)) cover it too:
+    /// a chat model answers a closed question from its prompt.
     pub fn with_decider(mut self, decider: Arc<dyn ModelProvider>) -> Self {
         self.decider = Some(decider);
         self
@@ -865,14 +867,19 @@ impl SemcastContextBuilder {
         let types = Arc::new(crate::types::registry::TypeRegistry::default());
         // Wrap once, here, so the runtime and the physical planner hold the
         // same chain — they take separate handles to the session model.
-        let model: Arc<dyn ModelProvider> = if self.fallbacks.is_empty() {
-            self.model
-        } else {
-            Arc::new(crate::model::FallbackProvider::new(
-                self.model,
-                self.fallbacks,
-            ))
+        // The same fallbacks cover the decider, if there is one.
+        let with_fallbacks = |primary: Arc<dyn ModelProvider>| -> Arc<dyn ModelProvider> {
+            if self.fallbacks.is_empty() {
+                primary
+            } else {
+                Arc::new(crate::model::FallbackProvider::new(
+                    primary,
+                    self.fallbacks.clone(),
+                ))
+            }
         };
+        let model = with_fallbacks(self.model);
+        let decider = self.decider.map(&with_fallbacks);
         // One queue per provider, in front of everything that calls it.
         let model: Arc<dyn ModelProvider> =
             Arc::new(crate::model::Scheduler::new(model, self.max_in_flight));
@@ -885,7 +892,7 @@ impl SemcastContextBuilder {
                 self.max_in_flight,
             )));
         }
-        let decider: Option<Arc<dyn ModelProvider>> = self.decider.map(|decider| {
+        let decider: Option<Arc<dyn ModelProvider>> = decider.map(|decider| {
             Arc::new(crate::model::Scheduler::new(decider, self.max_in_flight)) as _
         });
         if let Some(decider) = &decider {

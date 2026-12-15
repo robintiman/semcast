@@ -14,19 +14,17 @@ use super::ModelId;
 /// When the prices below were taken from Anthropic's published price list.
 pub const PRICES_AS_OF: &str = "2026-11";
 
-/// USD per million input and output tokens for `model`, if known. A local
-/// Ollama model costs nothing, as does an OpenAI-compatible or
-/// `/v1/systemone` server on a loopback host; a fallback chain is priced by its primary, which answers
-/// everything it can.
+/// USD per million input and output tokens for `model`, if known. An
+/// Ollama model costs nothing, on any host, and so does a `/v1/systemone`
+/// decision model (only self-hosted engines serve it: Ollama, llama.cpp);
+/// an OpenAI-compatible server is free on a loopback host only. A fallback
+/// chain is priced by its primary, which answers everything it can.
 pub fn price_per_mtok(model: &ModelId) -> Option<(f64, f64)> {
     let primary = model.0.split('+').next().unwrap_or_default();
-    if primary.starts_with("ollama/") {
+    if primary.starts_with("ollama/") || primary.starts_with("systemone/") {
         return Some((0.0, 0.0));
     }
-    if let Some(rest) = primary
-        .strip_prefix("openai/")
-        .or_else(|| primary.strip_prefix("systemone/"))
-    {
+    if let Some(rest) = primary.strip_prefix("openai/") {
         let host = rest.split('/').next().unwrap_or_default();
         return is_loopback(host).then_some((0.0, 0.0));
     }
@@ -85,13 +83,19 @@ mod tests {
     fn openai_compatible_is_free_on_loopback_only() {
         for local in [
             "openai/localhost:8080/qwen3",
-            "systemone/localhost:11434/d3@decide-v1",
             "openai/127.0.0.1:8000/Qwen/Qwen3-8B",
             "openai/[::1]:8080/m",
         ] {
             assert_eq!(price_per_mtok(&id(local)), Some((0.0, 0.0)), "{local}");
         }
         assert_eq!(price_per_mtok(&id("openai/api.openai.com/gpt-x")), None);
+        // A decision model is self-hosted wherever it runs.
+        for decider in [
+            "systemone/localhost:11434/d3@decide-v1",
+            "systemone/gpu-box:11434/d3@decide-v1",
+        ] {
+            assert_eq!(price_per_mtok(&id(decider)), Some((0.0, 0.0)), "{decider}");
+        }
         assert_eq!(price_per_mtok(&id("openai/vllm.internal:8000/m")), None);
     }
 }

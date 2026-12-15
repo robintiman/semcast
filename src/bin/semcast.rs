@@ -50,7 +50,8 @@ struct ServeArgs {
     /// (`ollama/gemma4:e4b`).
     #[arg(long)]
     model: Option<String>,
-    /// A model that answers what the session model failed on, as
+    /// A model that answers what the session model (and the decider, if
+    /// any) failed on, as
     /// `<provider>:<model>` (`anthropic:claude-haiku-5-5`,
     /// `ollama:gemma4:e4b`, `openai:gpt-5-mini` at `--openai-base-url`). Repeat to chain more, tried in order. Verdicts
     /// are stored under the whole chain's id, so adding or removing one asks

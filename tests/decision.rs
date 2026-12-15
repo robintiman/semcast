@@ -258,3 +258,42 @@ async fn without_a_decider_the_session_model_answers_everything() {
     assert_eq!(ids(&batches), vec![1]);
     assert_eq!(session.completion_calls(), 2);
 }
+
+#[tokio::test]
+async fn fallbacks_cover_the_decider() {
+    let session = session();
+    let decider = Arc::new(
+        MockModel::answering_yes_to(["furious"])
+            .deciding()
+            .failing_on(["third late order"])
+            .with_id("decider"),
+    );
+    let fallback = Arc::new(MockModel::answering_yes_to(["furious"]).with_id("fallback"));
+    let ctx = SemcastContextBuilder::new(Arc::clone(&session) as _)
+        .with_decider(Arc::clone(&decider) as _)
+        .with_fallback_models(vec![Arc::clone(&fallback) as _])
+        .build();
+    let values: Vec<String> = TICKETS
+        .iter()
+        .map(|(id, body)| format!("({id}, '{body}')"))
+        .collect();
+    run(
+        &ctx,
+        &format!(
+            "CREATE TABLE tickets AS SELECT * FROM (VALUES {}) AS t(id, body)",
+            values.join(", ")
+        ),
+    )
+    .await;
+    let sql = "SELECT id FROM tickets WHERE body MEANS 'the customer is angry'";
+    // Ticket 3 fails at the decider and the fallback answers it.
+    assert_eq!(ids(&run(&ctx, sql).await), vec![1, 3]);
+    assert_eq!(fallback.completion_calls(), 1);
+    assert_eq!(session.completion_calls(), 0);
+    let plan = run(&ctx, &format!("EXPLAIN {sql}")).await;
+    let text = format!(
+        "{}",
+        datafusion::arrow::util::pretty::pretty_format_batches(&plan).unwrap()
+    );
+    assert!(text.contains("model=decider+fallback"), "{text}");
+}
