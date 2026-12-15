@@ -717,7 +717,9 @@ its own, so filtering on one field and selecting another costs a call per row fo
 the model fails on reads NULL in the `SELECT` list and groups with NULL, but in a `WHERE` a
 condition on its fields is unknown, as a failed `MEANS` is: the row passes only if another `OR`
 branch holds; a field the model answered stands even where another failed, and a field the
-`WHERE` reads failing on more than the error ratio of the rows fails the statement. Extracting both in a subquery and filtering
+`WHERE` reads failing on more than the error ratio of the rows fails the statement. A condition
+is unknown whole where a field it reads failed, even a `CASE` that wouldn't read it for that row.
+Extracting both in a subquery and filtering
 outside it costs one call, but there a failed row's NULL reads as "not stated".
 
 ```sql

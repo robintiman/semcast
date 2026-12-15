@@ -574,8 +574,8 @@ fn reject_semantic_dml(plan: &datafusion::logical_expr::LogicalPlan) -> Result<(
                     refusal = Some(format!(
                         "{op} cannot filter on an extracted field: the table would get \
                          a condition on a column it doesn't have. Keep the other rows \
-                         instead: CREATE TABLE <new> AS SELECT * FROM <table> WHERE NOT \
-                         (<condition on the field>)"
+                         instead: CREATE TABLE <new> AS SELECT * FROM <table> WHERE <key> \
+                         NOT IN (SELECT <key> FROM <table> WHERE <condition on the field>)"
                     ));
                     return Ok(TreeNodeRecursion::Stop);
                 }
