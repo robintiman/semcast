@@ -401,21 +401,27 @@ impl Extractor {
                 }));
                 continue;
             };
+            let mut partial = false;
             for &unit_idx in &pending_row.pending_units {
-                let valid = self.apply_unit(
+                // Only the fields that failed read NULL; under a WHERE they
+                // are unknown, and every field answered stands.
+                let invalid = self.apply_unit(
                     &units[unit_idx],
                     &unit_ids[unit_idx],
                     &object,
                     pending_row,
                     &mut values,
                 );
-                // Its fields read NULL; under a WHERE they are unknown, the
-                // other units' fields stand.
-                // Counted in `fields_failed`, not against the error ratio:
-                // the row may still be decided by another OR branch.
-                if !valid {
-                    fail_unit(&units[unit_idx]);
+                for name in invalid {
+                    partial = true;
+                    failed.entry(name).or_default().push(pending_row.row);
                 }
+            }
+            // Under a WHERE a field failing on more than the error ratio of
+            // the rows fails the statement, as an outage does, rather than
+            // quietly filtering everything out.
+            if partial && self.flag_failed {
+                failures.push("an answer field failed to validate".to_owned());
             }
         }
         // A budget stop fails the statement; what was answered is stored.
@@ -458,9 +464,9 @@ impl Extractor {
         object: &serde_json::Map<String, Value>,
         pending_row: &PendingRow,
         values: &mut HashMap<&str, Vec<ScalarValue>>,
-    ) -> bool {
+    ) -> Vec<String> {
         let mut decoded: Vec<(&FieldSpec, Value)> = Vec::with_capacity(unit.len());
-        let mut all_valid = true;
+        let mut invalid = Vec::new();
         for spec in unit {
             match object
                 .get(&spec.name)
@@ -468,11 +474,12 @@ impl Extractor {
             {
                 Some(normalized) => decoded.push((spec, normalized)),
                 None => {
-                    all_valid = false;
+                    invalid.push(spec.name.clone());
                     self.fields_failed.add(1);
                 }
             }
         }
+        let all_valid = invalid.is_empty();
         for (spec, normalized) in &decoded {
             values
                 .get_mut(spec.name.as_str())
@@ -495,7 +502,7 @@ impl Extractor {
                     .collect(),
             );
         }
-        all_valid
+        invalid
     }
 
     /// One field of the typed `ASK` for `unit_id` ([`typed_unit`]) about `text`.

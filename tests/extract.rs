@@ -732,3 +732,35 @@ async fn a_failed_field_leaves_other_fields_branches_be() {
     .await;
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
 }
+
+/// A TOGETHER sibling that was answered stands in a WHERE when another
+/// member failed; a field failing on every row fails the statement loudly.
+#[tokio::test]
+async fn an_answered_sibling_stands_and_a_failing_field_fails_loudly() {
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+
+    rows(
+        &ctx,
+        "CREATE TABLE many AS SELECT value AS id, 'text ' || value AS transcript
+         FROM generate_series(1, 12)",
+    )
+    .await;
+    let sql = "SELECT id FROM many WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL";
+    let result = async {
+        let df = semcast::sql(&ctx, sql).await?;
+        df.collect().await.map_err(semcast::SemcastError::from)
+    }
+    .await;
+    let error = result.expect_err(sql).to_string();
+    assert!(error.contains("failed"), "{error}");
+}
