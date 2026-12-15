@@ -265,6 +265,33 @@ ORDER BY a.attnum;",
     );
 }
 
+/// `dbt docs generate`'s column catalog (`postgres__get_catalog_relations`),
+/// which filters out other sessions' temporary schemas.
+#[tokio::test]
+async fn dbt_docs_catalog_lists_columns() {
+    let (client, _) = connect(Arc::new(MockModel::default())).await;
+    client
+        .simple_query("CREATE TABLE orders AS SELECT 1 AS id, 'a' AS name")
+        .await
+        .unwrap();
+    let columns = client
+        .simple_query(
+            "select col.attname as column_name
+    from pg_catalog.pg_namespace sch
+    join pg_catalog.pg_class tbl on tbl.relnamespace = sch.oid
+    join pg_catalog.pg_attribute col on col.attrelid = tbl.oid
+    where upper(sch.nspname) = upper('public') and upper(tbl.relname) = upper('orders')
+      and not pg_is_other_temp_schema(sch.oid)
+      and tbl.relpersistence in ('p', 'u')
+      and col.attnum > 0
+      and not col.attisdropped
+    order by col.attnum",
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_column(&columns), ["id", "name"]);
+}
+
 /// What dbt-postgres asks before a run: its schemas, its relations (the
 /// `postgres__list_relations_without_caching` union), and the
 /// `pg_depend`/`pg_rewrite` walk that links views to the tables they read.

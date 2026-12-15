@@ -8,6 +8,7 @@ use datafusion::arrow::array::{Array, BooleanArray, StringArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Statistics;
 use datafusion::common::stats::Precision;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
@@ -393,6 +394,31 @@ impl ExecutionPlan for VerifyExec {
             partition,
             output,
         ))
+    }
+
+    /// At most the input survives, and at most `fetch` rows a partition:
+    /// that ceiling, demoted to an estimate, so a stage above can still price
+    /// itself.
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let input_rows = self.input.partition_statistics(partition)?.num_rows;
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = match self.fetch {
+            Some(fetch) => {
+                let partitions = match partition {
+                    Some(_) => 1,
+                    None => self.properties.output_partitioning().partition_count(),
+                };
+                let cap = fetch.saturating_mul(partitions);
+                match input_rows {
+                    Precision::Exact(rows) | Precision::Inexact(rows) => {
+                        Precision::Inexact(rows.min(cap))
+                    }
+                    Precision::Absent => Precision::Inexact(cap),
+                }
+            }
+            None => input_rows.to_inexact(),
+        };
+        Ok(Arc::new(statistics))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

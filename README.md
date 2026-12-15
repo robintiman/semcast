@@ -880,9 +880,9 @@ from {{ ref('meetings') }}
 where transcript MEANS 'discussed launching offline sync in Atlas'
 ```
 
-Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral, and
-incremental (`append`, `delete+insert`, `merge`). Not yet: `docs generate`'s
-column catalog (no `pg_is_other_temp_schema`). `UPDATE … FROM` and `MERGE`
+Working: `run`, `test`, `seed`, `snapshot`, table/view/ephemeral,
+incremental (`append`, `delete+insert`, `merge`), and `docs generate`.
+`UPDATE … FROM` and `MERGE`
 rewrite the whole target table, so they cost a full read and write, and
 are refused if another statement wrote the table meanwhile;
 `MERGE` takes one `WHEN MATCHED` (`UPDATE`/`DELETE`) and one `WHEN NOT

@@ -32,8 +32,12 @@ pub fn rewrite_semantic_casts(
     statement: &mut Statement,
     registry: &TypeRegistry,
 ) -> crate::Result<()> {
-    let Statement::Statement(inner) = statement else {
-        return Ok(());
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(explain) => {
+            return rewrite_semantic_casts(&mut explain.statement, registry);
+        }
+        _ => return Ok(()),
     };
     match visit_expressions_mut(inner.as_mut(), |expr| rewrite_expr(expr, registry)) {
         ControlFlow::Continue(()) => Ok(()),

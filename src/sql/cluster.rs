@@ -24,10 +24,13 @@ use crate::sql::cluster_udf::MEANING_OF_UDF_NAME;
 /// Replace every reference to a `GROUP BY MEANING OF ... AS <label>` label
 /// with the call it names.
 pub fn bind_meaning_labels(statement: &mut Statement) {
-    let Statement::Statement(inner) = statement else {
-        return;
-    };
-    let _: ControlFlow<()> = inner.as_mut().visit(&mut BindLabels);
+    match statement {
+        Statement::Statement(inner) => {
+            let _: ControlFlow<()> = inner.as_mut().visit(&mut BindLabels);
+        }
+        Statement::Explain(explain) => bind_meaning_labels(&mut explain.statement),
+        _ => {}
+    }
 }
 
 struct BindLabels;
