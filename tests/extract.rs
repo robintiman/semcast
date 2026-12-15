@@ -590,3 +590,44 @@ async fn a_stale_view_reading_a_field_in_where_is_checked() {
     )
     .await;
 }
+
+/// A stale view reading the type only through a view it scans is checked
+/// through that view.
+#[tokio::test]
+async fn a_stale_view_is_checked_through_the_views_it_scans() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(
+        &ctx,
+        "CREATE VIEW staged AS SELECT meeting_id, CAST(transcript AS Ticket).stage AS stage,
+                CAST(transcript AS Ticket).quote AS quote FROM meetings",
+    )
+    .await;
+    // A semantic column keeps `staged` a scan inside the view below.
+    rows(
+        &ctx,
+        "ALTER TABLE staged ADD SEMANTIC COLUMN early AS (stage MEANS 'an early stage')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW joined AS SELECT s.quote FROM staged s JOIN copy c ON s.meeting_id = c.meeting_id",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace =
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote INT 'a count')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(
+        error.contains("joined") && error.contains("quote"),
+        "{error}"
+    );
+}

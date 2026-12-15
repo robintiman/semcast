@@ -693,7 +693,8 @@ one shot, never pruned apart.
 
 `CREATE OR REPLACE SEMANTIC TYPE` redefines a type; stored answers for unchanged fields
 stay valid. `CREATE SEMANTIC TYPE IF NOT EXISTS` keeps an existing one. Views reading the type are
-re-planned against the new definition; one it breaks refuses the replace. Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
+re-planned against the new definition; one it breaks refuses the replace. A query already
+running when the type is replaced may fail on a field the new definition drops. Remove one with `DROP SEMANTIC TYPE [IF EXISTS] <Name>`.
 
 #### `CAST` and `EXTRACT`
 

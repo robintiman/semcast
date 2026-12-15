@@ -224,6 +224,18 @@ async fn replan_to_fixpoint(
                 name.clone(),
                 new.logical_plan().display_indent_schema().to_string(),
             ));
+            // A plan that came out as the view has it needs no swap: a
+            // pass that only confirms the fixpoint swaps nothing.
+            let unchanged = this.last().map(|(_, plan)| plan.as_str())
+                == Some(
+                    view.logical_plan()
+                        .display_indent_schema()
+                        .to_string()
+                        .as_str(),
+                );
+            if unchanged {
+                continue;
+            }
             let new = rewrap(&old, new)?;
             if swap_if_current(ctx, &name, &old, Arc::clone(&new)).await {
                 replanned.record(name, old, new);
@@ -250,6 +262,15 @@ fn still_fits(view: &ViewTable, old: &SemanticType, new: &SemanticType) -> crate
     };
     let mut broken: Option<String> = None;
     view.logical_plan().apply_with_subqueries(|node| {
+        // A view it scans keeps its plan inside this one: it must fit too.
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+            && let Some(inner) = view_of(&provider)
+            && let Err(error) = still_fits(inner, old, new)
+        {
+            broken = Some(format!("through view {}: {error}", scan.table_name));
+            return Ok(TreeNodeRecursion::Stop);
+        }
         for expr in node.expressions() {
             expr.apply(|e| {
                 if !reads_type(e, &type_name) {
