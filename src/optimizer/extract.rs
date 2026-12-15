@@ -579,18 +579,22 @@ fn unknown_if_failed(predicate: Expr, lookup: &[BuiltNode]) -> Expr {
         }
         branch => {
             let read = branch.column_refs();
+            // Only the fields the branch reads: another field failing
+            // leaves it be.
             let failed = lookup
                 .iter()
-                .filter(|node| {
+                .flat_map(|node| {
                     node.target
                         .fields
                         .iter()
-                        .any(|spec| read.contains(&node_column(node, &spec.name)))
-                })
-                .map(|node| {
-                    Expr::Column(datafusion::common::Column::new_unqualified(
-                        crate::logical::sem_extract::failed_column_name(node.id),
-                    ))
+                        .filter(|spec| read.contains(&node_column(node, &spec.name)))
+                        .map(|spec| {
+                            Expr::Column(datafusion::common::Column::new_unqualified(
+                                crate::logical::sem_extract::failed_column_name(
+                                    node.id, &spec.name,
+                                ),
+                            ))
+                        })
                 })
                 .reduce(Expr::or);
             match failed {

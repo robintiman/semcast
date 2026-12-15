@@ -701,3 +701,34 @@ async fn nested_extraction_is_refused() {
         assert!(error.contains("another extraction"), "{sql}: {error}");
     }
 }
+
+/// A field that failed leaves the branches reading other fields be: one
+/// that holds passes the row.
+#[tokio::test]
+async fn a_failed_field_leaves_other_fields_branches_be() {
+    let mock = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line", "products": 42}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'
+            OR CAST(transcript AS MeetingFacts).products IS NULL
+         ORDER BY meeting_id",
+    )
+    .await;
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3,
+        "1 and 2 by launch_stage, 3 has no text"
+    );
+    // `products` did fail: a branch on it alone holds for no row.
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).products IS NOT NULL",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}

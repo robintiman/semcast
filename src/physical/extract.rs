@@ -105,7 +105,7 @@ impl SemExtractExec {
     }
 
     /// Add the failed-row column
-    /// ([`failed_column_name`](crate::logical::sem_extract::failed_column_name)).
+    /// per field ([`failed_column_name`](crate::logical::sem_extract::failed_column_name)).
     pub fn flagging_failed(mut self, flag: bool) -> Result<Self> {
         if flag && !self.flag_failed {
             let mut fields: Vec<Field> = self
@@ -114,11 +114,13 @@ impl SemExtractExec {
                 .iter()
                 .map(|f| f.as_ref().clone())
                 .collect();
-            fields.push(Field::new(
-                crate::logical::sem_extract::failed_column_name(self.id),
-                DataType::Boolean,
-                false,
-            ));
+            for spec in &self.target.fields {
+                fields.push(Field::new(
+                    crate::logical::sem_extract::failed_column_name(self.id, &spec.name),
+                    DataType::Boolean,
+                    false,
+                ));
+            }
             self.output_schema = Arc::new(Schema::new(fields));
             self.properties = Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(Arc::clone(&self.output_schema)),
@@ -372,8 +374,17 @@ impl Extractor {
             .add(crate::physical::verify::merged_calls(&completions));
         debug_assert_eq!(completions.len(), pending.len());
         let mut failures = Vec::new();
-        let mut failed_rows = Vec::new();
+        // Field → the rows it failed on.
+        let mut failed: HashMap<String, Vec<usize>> = HashMap::new();
         for (pending_row, completion) in pending.iter().zip(&completions) {
+            let mut fail_unit = |unit: &[&FieldSpec]| {
+                for spec in unit {
+                    failed
+                        .entry(spec.name.clone())
+                        .or_default()
+                        .push(pending_row.row);
+                }
+            };
             let object = completion
                 .as_ref()
                 .ok()
@@ -382,7 +393,9 @@ impl Extractor {
                 // Model error or unparseable response: all pending fields stay
                 // NULL for this row.
                 self.rows_failed.add(1);
-                failed_rows.push(pending_row.row);
+                for &unit_idx in &pending_row.pending_units {
+                    fail_unit(&units[unit_idx]);
+                }
                 failures.push(describe(completion, |c| {
                     format!("unparseable answer {:?}", c.text)
                 }));
@@ -390,20 +403,24 @@ impl Extractor {
             };
             let mut all_valid = true;
             for &unit_idx in &pending_row.pending_units {
-                all_valid &= self.apply_unit(
+                let valid = self.apply_unit(
                     &units[unit_idx],
                     &unit_ids[unit_idx],
                     &object,
                     pending_row,
                     &mut values,
                 );
+                // Its fields read NULL; under a WHERE they are unknown, the
+                // other units' fields stand.
+                if !valid {
+                    fail_unit(&units[unit_idx]);
+                }
+                all_valid &= valid;
             }
-            // A field that failed to validate reads NULL, as a failed row's
-            // do. Under a WHERE the row is failed (unknown, and counted);
-            // in a SELECT list the other fields stand.
+            // Under a WHERE a partial answer counts as a failed row; in a
+            // SELECT list it is the NULL fields it has always been.
             if !all_valid && self.flag_failed {
                 self.rows_failed.add(1);
-                failed_rows.push(pending_row.row);
                 failures.push("an answer field failed to validate".to_owned());
             }
         }
@@ -421,13 +438,15 @@ impl Extractor {
             columns.push(ScalarValue::iter_to_array(column)?);
         }
         if self.flag_failed {
-            let mut failed = vec![false; rows];
-            for row in failed_rows {
-                failed[row] = true;
+            for spec in &self.target.fields {
+                let mut column = vec![false; rows];
+                for &row in failed.get(&spec.name).into_iter().flatten() {
+                    column[row] = true;
+                }
+                columns.push(Arc::new(datafusion::arrow::array::BooleanArray::from(
+                    column,
+                )));
             }
-            columns.push(Arc::new(datafusion::arrow::array::BooleanArray::from(
-                failed,
-            )));
         }
         Ok(RecordBatch::try_new(
             Arc::clone(&self.output_schema),

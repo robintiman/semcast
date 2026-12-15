@@ -33,8 +33,8 @@ pub struct SemExtractNode {
     pub id: usize,
     /// Input schema plus one column per extracted field.
     pub output_schema: DFSchemaRef,
-    /// Add a boolean column ([`failed_column_name`]), true for a row the
-    /// model failed on: set when a `WHERE` tests the fields, where a failed
+    /// Add a boolean column per field ([`failed_column_name`]), true for a
+    /// row whose field the model failed on: set when a `WHERE` tests the fields, where a failed
     /// row's NULL would read as "not stated" and pass `IS NULL`.
     pub flag_failed: bool,
 }
@@ -80,23 +80,26 @@ impl SemExtractNode {
                 .iter()
                 .map(|(q, f)| (q.cloned(), Arc::clone(f)))
                 .collect();
-            qualified.push((
-                None,
-                Arc::new(Field::new(
-                    failed_column_name(self.id),
-                    datafusion::arrow::datatypes::DataType::Boolean,
-                    false,
-                )),
-            ));
+            for spec in &self.target.fields {
+                qualified.push((
+                    None,
+                    Arc::new(Field::new(
+                        failed_column_name(self.id, &spec.name),
+                        datafusion::arrow::datatypes::DataType::Boolean,
+                        false,
+                    )),
+                ));
+            }
             self.output_schema = Arc::new(DFSchema::new_with_metadata(qualified, HashMap::new())?);
         }
         self.flag_failed = flag;
         Ok(self)
     }
 
-    /// The column true for a row the model failed on, when flagged.
-    pub fn failed_column(&self) -> Column {
-        Column::new_unqualified(failed_column_name(self.id))
+    /// The column true for a row whose `field` the model failed on, when
+    /// flagged.
+    pub fn failed_column(&self, field: &str) -> Column {
+        Column::new_unqualified(failed_column_name(self.id, field))
     }
 
     /// The output column carrying `field`, as an (unqualified) column
@@ -112,9 +115,10 @@ pub fn output_column_name(id: usize, field: &str) -> String {
     format!("__sem_{id}_{field}")
 }
 
-/// The failed-row column's name: `#` is in no field name.
-pub fn failed_column_name(id: usize) -> String {
-    format!("__sem_{id}#failed")
+/// The name of the column true where `field` failed: `#` is in no field
+/// name.
+pub fn failed_column_name(id: usize, field: &str) -> String {
+    format!("__sem_{id}_{field}#failed")
 }
 
 // `output_schema` and `id` are derived from the other fields plus construction
