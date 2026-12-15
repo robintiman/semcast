@@ -143,18 +143,14 @@ async fn marker_outside_select_list_is_a_plan_error() {
     let ctx = facts_context().await;
     let err = semcast::sql(
         &ctx,
-        "SELECT meeting_id FROM meetings
-         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT m.meeting_id FROM meetings m JOIN meetings n
+         ON CAST(m.transcript AS MeetingFacts).launch_stage = n.transcript",
     )
     .await
     .unwrap()
     .into_optimized_plan()
     .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only supported in the SELECT list"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("to join or sort"), "got: {err}");
 }
 
 #[tokio::test]
@@ -423,6 +419,393 @@ async fn a_null_list_item_is_dropped() {
     let items = items.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items.value(0), "offline sync");
+}
+
+/// `GROUP BY` an extracted field directly: the extraction runs below the
+/// aggregate, once a row.
+#[tokio::test]
+async fn group_by_an_extracted_field() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage, count(*) AS n
+         FROM meetings
+         GROUP BY CAST(transcript AS MeetingFacts).launch_stage
+         ORDER BY stage",
+    )
+    .await;
+    let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(out.contains("| none    | 1 |"), "{out}");
+    assert!(out.contains("| shipped | 1 |"), "{out}");
+    assert!(
+        out.contains("|         | 1 |"),
+        "the NULL transcript: {out}"
+    );
+    assert_eq!(mock.completion_calls(), 2, "one call per non-NULL row");
+}
+
+/// A filter on an extracted field works in `WHERE`, over a grouped
+/// subquery (the filter is pushed below the aggregate) and in `HAVING`.
+#[tokio::test]
+async fn filter_on_an_extracted_field() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    for sql in [
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT meeting_id FROM (
+             SELECT meeting_id, CAST(transcript AS MeetingFacts).launch_stage AS stage
+             FROM meetings) WHERE stage = 'shipped'",
+        "SELECT count(*) AS meeting_id FROM meetings
+         GROUP BY CAST(transcript AS MeetingFacts).launch_stage
+         HAVING CAST(transcript AS MeetingFacts).launch_stage = 'shipped'",
+        "SELECT n AS meeting_id FROM (
+             SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage, count(*) AS n
+             FROM meetings GROUP BY 1) WHERE stage = 'shipped'",
+    ] {
+        let batches = rows(&ctx, sql).await;
+        let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        assert!(out.contains("| 1          |"), "{sql}\n{out}");
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            1,
+            "{sql}\n{out}"
+        );
+        assert_eq!(
+            batches[0].num_columns(),
+            1,
+            "extracted columns stay hidden: {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rollup_over_an_extracted_field_is_a_clear_error() {
+    let ctx = facts_context().await;
+    let err = semcast::sql(
+        &ctx,
+        "SELECT count(*) FROM meetings
+         GROUP BY ROLLUP(CAST(transcript AS MeetingFacts).launch_stage)",
+    )
+    .await
+    .unwrap()
+    .into_optimized_plan()
+    .unwrap_err();
+    assert!(err.to_string().contains("ROLLUP"), "got: {err}");
+}
+
+/// Conditions that read no extraction run first: the row they drop is
+/// never asked about.
+#[tokio::test]
+async fn a_cheap_condition_filters_before_extraction() {
+    let mock = json_mock();
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE meeting_id = 2 AND CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    assert_eq!(mock.completion_calls(), 1, "only meeting 2 is asked about");
+}
+
+/// A blank text answer says nothing: NULL.
+#[tokio::test]
+async fn a_blank_text_answer_is_null() {
+    let mock = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none", "stage_quote": "  "}),
+    ));
+    let ctx = facts_context_with(semcast_context(mock)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT CAST(transcript AS MeetingFacts).stage_quote FROM meetings WHERE meeting_id = 1",
+    )
+    .await;
+    assert_eq!(batches[0].column(0).null_count(), 1);
+}
+
+/// DELETE/UPDATE can't filter on an extraction: the table would get a
+/// condition on a column it doesn't have.
+#[tokio::test]
+async fn dml_on_an_extracted_field_is_refused() {
+    let ctx = facts_context().await;
+    for sql in [
+        "DELETE FROM meetings WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+        "UPDATE meetings SET meeting_id = 0
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    ] {
+        let err = semcast::sql(&ctx, sql).await.expect_err(sql).to_string();
+        assert!(err.contains("extracted field"), "{sql}: {err}");
+    }
+}
+
+/// `MEANS` prunes before an extracted field is checked: the extraction sits
+/// above the `MEANS` stage, and only rows it passes are extracted.
+#[tokio::test]
+async fn means_filters_before_extraction() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "shipped", "stage_quote": "the line"}),
+        )
+        .also_answering_yes_to(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let sql = "SELECT meeting_id FROM meetings
+               WHERE transcript MEANS 'a launch' AND CAST(transcript AS MeetingFacts).launch_stage = 'shipped'";
+    let plan = semcast::sql(&ctx, sql)
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    let extract = plan.find("SemExtract").expect(&plan);
+    let means = plan.find("SemFilter").expect(&plan);
+    assert!(extract < means, "extraction above MEANS:\n{plan}");
+    let batches = rows(&ctx, sql).await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    // MEANS asks both non-NULL rows; only the one it keeps is extracted.
+    assert_eq!(mock.completion_calls(), 3);
+}
+
+/// A row the model fails on is dropped by a WHERE on its fields, as a
+/// MEANS filter drops it, not passed as "not stated"; in the SELECT list it
+/// reads NULL.
+#[tokio::test]
+async fn a_failed_row_does_not_pass_a_where_on_its_fields() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL ORDER BY meeting_id",
+    )
+    .await;
+    let ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, [3], "meeting 1 failed, meeting 3 has no text");
+    let all = rows(
+        &ctx,
+        "SELECT meeting_id, CAST(transcript AS MeetingFacts).stage_quote FROM meetings",
+    )
+    .await;
+    assert_eq!(all.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+}
+
+/// Under OR another branch may hold: a failed row is kept to be tested, as
+/// MEANS keeps it. A field that fails to validate drops its row too.
+#[tokio::test]
+async fn a_failed_row_is_kept_under_or_and_a_partial_answer_drops() {
+    let failing = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&failing) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'shipped' OR meeting_id = 1",
+    )
+    .await;
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        1,
+        "meeting 1"
+    );
+
+    // `stage_quote` missing from every answer: no row passes as "not stated".
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL AND meeting_id < 3",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}
+
+/// Under OR a failed row's branch is unknown, not "not stated": it passes
+/// only when another branch holds.
+#[tokio::test]
+async fn a_failed_row_is_unknown_under_or() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["shipped"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    for sql in [
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL OR meeting_id = 2
+         ORDER BY meeting_id",
+        "SELECT meeting_id FROM meetings
+         WHERE COALESCE(CAST(transcript AS MeetingFacts).stage_quote, '?') = '?' OR meeting_id = 2
+         ORDER BY meeting_id",
+    ] {
+        let batches = rows(&ctx, sql).await;
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [2, 3], "{sql}");
+    }
+}
+
+/// Extracting from an extraction's answer is refused, not a planner panic.
+#[tokio::test]
+async fn nested_extraction_is_refused() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    for sql in [
+        "SELECT EXTRACT(tone TEXT 'the tone' FROM CAST(transcript AS MeetingFacts).stage_quote) FROM meetings",
+        "SELECT count(*) FROM meetings
+         GROUP BY MEANING OF CAST(transcript AS MeetingFacts).stage_quote FOR 'the tone'",
+    ] {
+        let result = async {
+            let df = semcast::sql(&ctx, sql).await?;
+            df.collect().await.map_err(semcast::SemcastError::from)
+        }
+        .await;
+        let error = result.expect_err(sql).to_string();
+        assert!(error.contains("another extraction"), "{sql}: {error}");
+    }
+}
+
+/// A field that failed leaves the branches reading other fields be: one
+/// that holds passes the row.
+#[tokio::test]
+async fn a_failed_field_leaves_other_fields_branches_be() {
+    let mock = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line", "products": 42}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'
+            OR CAST(transcript AS MeetingFacts).products IS NULL
+         ORDER BY meeting_id",
+    )
+    .await;
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3,
+        "1 and 2 by launch_stage, 3 has no text"
+    );
+    // `products` did fail: a branch on it alone holds for no row.
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).products IS NOT NULL",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}
+
+/// A TOGETHER sibling that was answered stands in a WHERE when another
+/// member failed; a field failing on every row fails the statement loudly.
+#[tokio::test]
+async fn an_answered_sibling_stands_and_a_failing_field_fails_loudly() {
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+
+    rows(
+        &ctx,
+        "CREATE TABLE many AS SELECT value AS id, 'text ' || value AS transcript
+         FROM generate_series(1, 12)",
+    )
+    .await;
+    let sql = "SELECT id FROM many WHERE CAST(transcript AS MeetingFacts).stage_quote IS NULL";
+    let result = async {
+        let df = semcast::sql(&ctx, sql).await?;
+        df.collect().await.map_err(semcast::SemcastError::from)
+    }
+    .await;
+    let error = result.expect_err(sql).to_string();
+    assert!(error.contains("failed"), "{error}");
+}
+
+/// Only the fields a WHERE reads are judged against the error ratio: a
+/// TOGETHER sibling it never reads failing everywhere doesn't fail it.
+#[tokio::test]
+async fn an_unread_sibling_failing_everywhere_is_not_judged() {
+    let partial = Arc::new(MockModel::answering_json_with(
+        |_| serde_json::json!({"launch_stage": "none"}),
+    ));
+    let ctx = facts_context_with(semcast_context(Arc::clone(&partial) as Arc<_>)).await;
+    rows(
+        &ctx,
+        "CREATE TABLE many AS SELECT value AS id, 'text ' || value AS transcript
+         FROM generate_series(1, 12)",
+    )
+    .await;
+    let batches = rows(
+        &ctx,
+        "SELECT id FROM many WHERE CAST(transcript AS MeetingFacts).launch_stage = 'none'",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 12);
+}
+
+/// NOT of an unknown branch is unknown, and three-valued logic decides the
+/// rest: NOT (unknown AND false) holds.
+#[tokio::test]
+async fn not_over_a_failed_branch_follows_three_valued_logic() {
+    let mock = Arc::new(
+        MockModel::answering_json_with(
+            |_| serde_json::json!({"launch_stage": "none", "stage_quote": "the line"}),
+        )
+        .failing_on(["nothing notable"]),
+    );
+    let ctx = facts_context_with(semcast_context(Arc::clone(&mock) as Arc<_>)).await;
+    let batches = rows(
+        &ctx,
+        "SELECT meeting_id FROM meetings
+         WHERE NOT (CAST(transcript AS MeetingFacts).launch_stage = 'shipped' AND meeting_id = 1)",
+    )
+    .await;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
 }
 
 /// `EXPLAIN` reads semantic casts like the query does, and every stage

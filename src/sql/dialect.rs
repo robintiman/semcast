@@ -135,8 +135,12 @@ fn marker_call(udf: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
-/// Parse `MEANING OF <expr> [INTO <k>] [AS <label>]` into a
-/// `meaning_of(source[, k][, 'label'])` call.
+/// Parse `MEANING OF <expr> [FOR '<aspect>'] [INTO <k>] [AS <label>]` into
+/// a `meaning_of(source[, k][, 'label'])` call.
+///
+/// `FOR` steers the grouping to one aspect of the text: the source becomes
+/// an inline extraction of that aspect, one short phrase a row, and the
+/// phrases are what get clustered and named.
 ///
 /// `INTO` and `AS` are consumed here rather than left to the surrounding
 /// clause because neither is legal where this appears: a `GROUP BY` list
@@ -146,14 +150,27 @@ fn marker_call(udf: &str, args: Vec<Expr>) -> Expr {
 fn parse_meaning_of(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.next_token(); // MEANING
     parser.next_token(); // OF
-    let source = parser.parse_subexpr(prec_value_like())?;
-
-    let mut args = vec![source];
+    let mut source = parser.parse_subexpr(prec_value_like())?;
+    let mut steered = parse_aspect(parser);
+    let mut k = None;
     if parser.parse_keyword(Keyword::INTO) {
         // `INTO 0` parses here and is rejected by the optimizer: an error
         // raised inside `maybe_parse` is swallowed as a backtrack, which
         // would surface as a baffling complaint about the word `OF`.
-        let k = parser.parse_literal_uint()?;
+        k = Some(parser.parse_literal_uint()?);
+        if steered.is_none() {
+            steered = parse_aspect(parser);
+        }
+    }
+    match steered {
+        Some(Ok(aspect)) => source = steer(source, aspect),
+        // Same trap as `INTO 0`: the AST pass reports it (`sql::cluster`).
+        Some(Err(())) => source = marker_call(BAD_ASPECT_MARKER, vec![source]),
+        None => {}
+    }
+
+    let mut args = vec![source];
+    if let Some(k) = k {
         args.push(Expr::Value(
             Value::Number(k.to_string(), false).with_empty_span(),
         ));
@@ -171,6 +188,42 @@ fn parse_meaning_of(parser: &mut Parser) -> Result<Expr, ParserError> {
     }
     Ok(marker_call(MEANING_OF_UDF_NAME, args))
 }
+
+/// `FOR '<aspect>'`, if next: the aspect, or `Err` for anything but a
+/// non-empty quoted string (whose token is consumed).
+fn parse_aspect(parser: &mut Parser) -> Option<Result<String, ()>> {
+    if !parser.parse_keyword(Keyword::FOR) {
+        return None;
+    }
+    Some(match parser.next_token().token {
+        Token::SingleQuotedString(aspect) if !aspect.trim().is_empty() => Ok(aspect),
+        _ => Err(()),
+    })
+}
+
+/// Stands where a `FOR` without a quoted aspect was, for the AST pass to
+/// report (`sql::cluster::reject_bad_aspects`).
+pub(crate) const BAD_ASPECT_MARKER: &str = "__semcast_meaning_of_for_without_an_aspect";
+
+/// What `MEANING OF <source> FOR '<aspect>'` clusters: the aspect, extracted
+/// from each row as a short phrase.
+fn steer(source: Expr, aspect: String) -> Expr {
+    marker_call(
+        SEM_EXTRACT_INLINE_UDF_NAME,
+        vec![
+            source,
+            string_literal(MEANING_ASPECT_FIELD.to_owned()),
+            string_literal(crate::types::FieldType::Text.to_string()),
+            string_literal(format!(
+                "{}, as a short phrase; null if the document doesn't say",
+                aspect.trim()
+            )),
+        ],
+    )
+}
+
+/// The field name a `MEANING OF ... FOR` extraction answers under.
+const MEANING_ASPECT_FIELD: &str = "aspect";
 
 /// After `lhs MEANS rhs`: a semantic join's optional `FOR 'instruction'` and
 /// `AT MOST n`. With neither, the plain `means(lhs, rhs)`; with either,
