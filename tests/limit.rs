@@ -153,3 +153,34 @@ async fn explain_shows_the_fetch() {
         "{out}"
     );
 }
+
+/// A stage above a limited filter is priced at the limit, not the table.
+#[tokio::test]
+async fn a_stage_above_a_limited_filter_is_priced_at_the_limit() {
+    let ctx = notes(yes_to_sync(), 1).await;
+    // One partition: no coalesce above the filter carries the limit.
+    ctx.state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = 1;
+    run(
+        &ctx,
+        "CREATE TABLE one AS
+         SELECT concat('offline sync note ', value) AS body FROM generate_series(1, 200)",
+    )
+    .await;
+    let out = run(
+        &ctx,
+        "EXPLAIN SELECT body MEANS 'it is short' AS short FROM
+           (SELECT body FROM one WHERE body MEANS 'it is about sync' LIMIT 5)",
+    )
+    .await;
+    assert!(out.contains("fetch=5"), "{out}");
+    let classify = out
+        .lines()
+        .find(|line| line.contains("SemClassifyExec"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(classify.contains("~5 model calls"), "{out}");
+}

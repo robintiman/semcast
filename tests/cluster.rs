@@ -632,3 +632,19 @@ async fn two_aspects_of_one_column_are_extracted_apart() {
     assert_eq!(display.matches("SemExtract").count(), 2, "{display}");
     assert!(display.contains("the tone"), "{display}");
 }
+
+/// `EXPLAIN` binds the label the way the query does.
+#[tokio::test]
+async fn explain_binds_the_label() {
+    let (ctx, _dir) = notes_context(clustering_model()).await;
+    let batches = semcast::sql(&ctx, &format!("EXPLAIN {BY_THEME}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemCluster"), "{display}");
+}
