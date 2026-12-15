@@ -16,8 +16,13 @@ use super::SemanticIndex;
 
 #[derive(Debug)]
 pub struct SemcastRuntime {
-    /// The session's model — verify calls.
+    /// The session's model — open questions (extraction, group names,
+    /// `sem_agg`), and closed ones too when there is no decider.
     pub model: Arc<dyn ModelProvider>,
+    /// The model closed questions (`MEANS` verdicts, `CONFIDENCE`, join
+    /// pairs, relevance scores) go to, when not the session model: see
+    /// [`Self::decider`].
+    decider: Option<Arc<dyn ModelProvider>>,
     /// What `create_semantic_index` embeds with when `IndexOptions.embedder`
     /// is unset. The session model itself unless the builder brought a
     /// dedicated one (Voyage, or Ollama next to an Anthropic session model).
@@ -58,6 +63,7 @@ impl SemcastRuntime {
         Self {
             embedder: Arc::clone(&model),
             model,
+            decider: None,
             chunk_store: Arc::new(crate::index::stored::MemoryChunkStore::default()),
             cache: Arc::new(crate::cache::InMemoryCache::default()),
             indexes: Mutex::new(HashMap::new()),
@@ -76,6 +82,20 @@ impl SemcastRuntime {
     pub fn with_embedder(mut self, embedder: Arc<dyn ModelProvider>) -> Self {
         self.embedder = embedder;
         self
+    }
+
+    /// Ask closed questions of `decider` instead of the session model.
+    pub fn with_decider(mut self, decider: Arc<dyn ModelProvider>) -> Self {
+        self.decider = Some(decider);
+        self
+    }
+
+    /// The model that answers closed questions — every `MEANS` verdict,
+    /// `CONFIDENCE`, join pair and relevance score, and so the model their
+    /// stored answers are keyed by: the decider if the session has one,
+    /// else the session model.
+    pub fn decider(&self) -> &Arc<dyn ModelProvider> {
+        self.decider.as_ref().unwrap_or(&self.model)
     }
 
     /// The session's default embedding provider.

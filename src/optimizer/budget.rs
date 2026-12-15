@@ -69,7 +69,7 @@ impl RecallBudgetRule {
     fn curve_key(&self, filter: &SemFilterNode) -> u128 {
         let stats_key = crate::physical::verify::stats_key(
             &filter.condition,
-            &self.runtime.model.id(),
+            &self.runtime.decider().id(),
             &filter.text.to_string(),
         );
         // The planner builds a joint funnel for an indexed filter when a

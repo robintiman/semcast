@@ -593,6 +593,7 @@ async fn long_document_is_refused_or_read_whole() {
         max_tokens: 8,
         schema: None,
         logprobs: false,
+        decision: None,
     };
 
     let small = OllamaProvider::new(&model).with_num_ctx(16_384);

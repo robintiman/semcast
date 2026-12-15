@@ -116,6 +116,7 @@ fn request(input: &str) -> CompletionRequest {
         max_tokens: 8,
         schema: None,
         logprobs: false,
+        decision: None,
     }
 }
 

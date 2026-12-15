@@ -67,6 +67,7 @@ async fn yes_probability_against_live_openai() {
             max_tokens: 8,
             schema: None,
             logprobs: true,
+            decision: None,
         }])
         .await
         .remove(0)

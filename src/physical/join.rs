@@ -345,6 +345,9 @@ impl ExecutionPlan for SemJoinExec {
             nulls_equal: self.nulls_equal,
             residual: self.residual.clone(),
             prompt: synthesize_match_prompt(&self.instruction),
+            decision: crate::model::Decision::YesNo {
+                question: crate::model::match_question(&self.instruction),
+            },
             instruction: self.instruction.clone(),
             at_most: self.at_most,
             max_pairs: self.max_pairs,
@@ -504,6 +507,8 @@ struct Joiner {
     residual: Option<Arc<dyn PhysicalExpr>>,
     instruction: String,
     prompt: String,
+    /// The pair question in closed form, for a decision model.
+    decision: crate::model::Decision,
     at_most: Option<usize>,
     max_pairs: usize,
     model_id: ModelId,
@@ -845,6 +850,7 @@ impl Joiner {
                         max_tokens: VERIFY_MAX_TOKENS,
                         schema: None,
                         logprobs: true,
+                        decision: Some(self.decision.clone()),
                     }
                 })
                 .collect();

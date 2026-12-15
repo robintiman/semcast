@@ -320,7 +320,7 @@ impl ModelProvider for OpenAiProvider {
 /// port is the one requests go to, left out only for 443: `https://h` and
 /// `https://h:443` share an id, while `http://h` (port 80) and `https://h`
 /// (two listeners, maybe two servers) don't.
-fn authority_of(base_url: &str) -> Result<String> {
+pub(super) fn authority_of(base_url: &str) -> Result<String> {
     let url = reqwest::Url::parse(base_url)
         .map_err(|e| SemcastError::Model(format!("invalid OpenAI base URL {base_url:?}: {e}")))?;
     let host = url
@@ -338,7 +338,7 @@ fn authority_of(base_url: &str) -> Result<String> {
 /// and one trailing `/v1` (the conventional default) dropped, the rest kept
 /// as written, since a gateway serves different backends under different
 /// paths (`.../openai` vs `.../groq`).
-fn endpoint_of(base_url: &str, authority: &str) -> Result<String> {
+pub(super) fn endpoint_of(base_url: &str, authority: &str) -> Result<String> {
     let url = reqwest::Url::parse(base_url)
         .map_err(|e| SemcastError::Model(format!("invalid OpenAI base URL {base_url:?}: {e}")))?;
     let path = url.path().trim_end_matches('/');
@@ -778,6 +778,7 @@ mod tests {
             max_tokens: 8,
             schema,
             logprobs,
+            decision: None,
         }
     }
 

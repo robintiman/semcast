@@ -397,6 +397,7 @@ impl Grouper {
                 max_tokens: LABEL_MAX_TOKENS,
                 schema: Some(label_schema()),
                 logprobs: false,
+                decision: None,
             });
             pending.push((cluster, key));
         }

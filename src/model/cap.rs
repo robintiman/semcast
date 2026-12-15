@@ -374,6 +374,7 @@ mod tests {
             max_tokens: 4,
             schema: None,
             logprobs: false,
+            decision: None,
         }
     }
 

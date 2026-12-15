@@ -164,6 +164,7 @@ impl Labeler<'_> {
                         max_tokens: VERIFY_MAX_TOKENS,
                         schema: None,
                         logprobs: true,
+                        decision: crate::physical::verify::means_decision(prompt),
                     });
                     misses.push((answers.len(), key, cache_key));
                     answers.push(None);

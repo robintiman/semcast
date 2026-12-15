@@ -43,7 +43,7 @@ use futures::TryStreamExt;
 
 use crate::cache::{CacheKey, CachedValue, SemanticCache};
 use crate::logical::sem_classify::ClassifyOutput;
-use crate::model::{CompletionRequest, ModelId, ModelProvider};
+use crate::model::{CompletionRequest, Decision, ModelId, ModelProvider, means_question};
 use crate::physical::errors::{DEFAULT_MAX_ERROR_RATIO, ErrorTally, describe};
 use crate::physical::extract::parse_json_object;
 use crate::physical::verify::{
@@ -612,6 +612,9 @@ impl Classifier {
                 max_tokens: crate::physical::verify::VERIFY_MAX_TOKENS,
                 schema: None,
                 logprobs: true,
+                decision: Some(Decision::YesNo {
+                    question: means_question(&self.conditions[*branch], false),
+                }),
             };
         }
         let conditions: Vec<&str> = pending
@@ -624,6 +627,13 @@ impl Classifier {
             max_tokens: CLASSIFY_MAX_TOKENS,
             schema: Some(classify_schema(conditions.len())),
             logprobs: false,
+            decision: Some(Decision::YesNoFields(
+                conditions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, condition)| (format!("c{i}"), means_question(condition, false)))
+                    .collect(),
+            )),
         }
     }
 

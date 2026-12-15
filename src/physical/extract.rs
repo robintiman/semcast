@@ -380,6 +380,7 @@ impl Extractor {
                         .map_err(DataFusionError::from)?,
                 ),
                 logprobs: false,
+                decision: None,
             });
             pending.push(PendingRow {
                 row,

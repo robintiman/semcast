@@ -516,6 +516,7 @@ impl Asker {
                 max_tokens: AGG_MAX_TOKENS,
                 schema: None,
                 logprobs: false,
+                decision: None,
             })
             .collect();
         // Counted as sent, so progress shows calls while they run.

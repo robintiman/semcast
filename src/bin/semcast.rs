@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use semcast::SemcastContextBuilder;
 use semcast::model::{
     AnthropicProvider, ModelProvider, OllamaProvider, OpenAiProvider, ReplayProvider,
-    VoyageProvider,
+    SystemOneProvider, VoyageProvider,
 };
 use semcast::server::{JobRegistry, QueryEngine, jobs, serve};
 
@@ -50,7 +50,8 @@ struct ServeArgs {
     /// (`ollama/gemma4:e4b`).
     #[arg(long)]
     model: Option<String>,
-    /// A model that answers what the session model failed on, as
+    /// A model that answers what the session model (and the decider, if
+    /// any) failed on, as
     /// `<provider>:<model>` (`anthropic:claude-haiku-5-5`,
     /// `ollama:gemma4:e4b`, `openai:gpt-5-mini` at `--openai-base-url`). Repeat to chain more, tried in order. Verdicts
     /// are stored under the whole chain's id, so adding or removing one asks
@@ -67,6 +68,27 @@ struct ServeArgs {
     /// `openai` (at `--openai-base-url`).
     #[arg(long, value_enum, default_value_t = ScorerProvider::Ollama)]
     scorer_provider: ScorerProvider,
+    /// A model for closed questions: MEANS verdicts (filters, CASE labels,
+    /// CONFIDENCE, calibration labels), semantic join pairs and RELEVANCE TO
+    /// scores. The session model keeps extraction, MEANING OF names and
+    /// sem_agg. Off if unset: the session model answers everything.
+    #[arg(long)]
+    decision_model: Option<String>,
+    /// Which provider serves `--decision-model`: `systemone` (the default)
+    /// is a decision model behind `/v1/systemone` at `--decision-url`
+    /// (Ollama, llama.cpp's llama-server); `ollama`, `openai` (at
+    /// `--openai-base-url`) and `anthropic` put a chat model in the role.
+    #[arg(long, value_enum, default_value_t = DecisionProvider::Systemone)]
+    decision_provider: DecisionProvider,
+    /// Root URL of the `/v1/systemone` server. Default: `--ollama-url`.
+    #[arg(long)]
+    decision_url: Option<String>,
+    /// Longest text a `systemone` decision model is asked about, in bytes;
+    /// a longer one fails its row (it is never cut or read in parts). Fit
+    /// it to the server's request limit (Ollama's is 64 KiB) and the
+    /// model's context.
+    #[arg(long, default_value_t = semcast::model::DEFAULT_MAX_STATE_BYTES)]
+    decision_max_bytes: usize,
     /// Ollama embedding model used by semantic indexes
     /// (with `--embed-provider ollama`).
     #[arg(long, default_value = semcast::model::DEFAULT_EMBED_MODEL)]
@@ -178,6 +200,14 @@ enum EmbedProvider {
     Ollama,
     Openai,
     Voyage,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DecisionProvider {
+    Systemone,
+    Ollama,
+    Openai,
+    Anthropic,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -322,6 +352,30 @@ async fn main() -> std::io::Result<()> {
             ScorerProvider::Openai => Arc::new(openai(scorer)?),
         };
         builder = builder.with_scorer(scorer);
+    }
+    if let Some(decider) = &args.decision_model {
+        let decider: Arc<dyn ModelProvider> = match args.decision_provider {
+            DecisionProvider::Systemone => Arc::new(
+                SystemOneProvider::new(
+                    args.decision_url.as_deref().unwrap_or(&args.ollama_url),
+                    decider,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                .with_max_state_bytes(args.decision_max_bytes),
+            ),
+            DecisionProvider::Ollama => Arc::new(
+                OllamaProvider::new(decider)
+                    .with_base_url(&args.ollama_url)
+                    .with_num_ctx(args.ollama_num_ctx),
+            ),
+            DecisionProvider::Openai => Arc::new(openai(decider)?),
+            DecisionProvider::Anthropic => Arc::new(
+                AnthropicProvider::from_env()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                    .with_model(decider),
+            ),
+        };
+        builder = builder.with_decider(decider);
     }
     if args.index_dir.is_some() {
         eprintln!(

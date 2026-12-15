@@ -9,7 +9,14 @@
 //! hosted option for embeddings (its inverse: no completions);
 //! [`OpenAiProvider`] speaks the OpenAI-compatible API that OpenAI, Azure,
 //! vLLM, llama.cpp, LiteLLM and others serve (completions and embeddings);
-//! [`ReplayProvider`] answers `MEANS` from a recorded store, for evals.
+//! [`ReplayProvider`] answers `MEANS` from a recorded store, for evals;
+//! [`SystemOneProvider`] is a decision model (`/v1/systemone`), which answers
+//! closed questions ([`Decision`]) and nothing else.
+//!
+//! A session may hand its closed questions (yes/no verdicts, scores) to a
+//! second model, the decider (`SemcastContextBuilder::with_decider`); it can
+//! be a decision model or any chat model. Open questions (extraction, group
+//! names, `sem_agg`) stay with the session model.
 
 mod anthropic;
 pub mod cap;
@@ -20,6 +27,7 @@ mod openai;
 pub mod pricing;
 mod replay;
 mod scheduler;
+mod systemone;
 mod voyage;
 
 pub use anthropic::{AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_URL};
@@ -33,6 +41,10 @@ pub use ollama::{
 pub use openai::{DEFAULT_OPENAI_URL, OpenAiProvider};
 pub use replay::ReplayProvider;
 pub use scheduler::{DEFAULT_MAX_IN_FLIGHT, Scheduler, SchedulerStats};
+pub use systemone::{
+    DECISION_PROMPT_VERSION, DEFAULT_MAX_STATE_BYTES, SystemOneProvider, match_question,
+    means_question, relevance_question,
+};
 pub use voyage::{
     DEFAULT_VOYAGE_MODEL, DEFAULT_VOYAGE_URL,
     DOCUMENT_EMBED_SUFFIX as VOYAGE_DOCUMENT_EMBED_SUFFIX, VoyageProvider,
@@ -73,6 +85,31 @@ pub struct CompletionRequest {
     /// first token's log-probabilities — for yes/no prompts (`MEANS`). A
     /// provider that can't report them answers without one.
     pub logprobs: bool,
+    /// The same question in closed form, for a decision model
+    /// ([`SystemOneProvider`]): set by every operator whose answer is a
+    /// verdict or a score. A chat model ignores it and reads `system`; a
+    /// decision model reads it instead, and refuses a request without one.
+    pub decision: Option<Decision>,
+}
+
+/// A closed question over a request's `input`, as a decision model asks
+/// it: answers come from a fixed set, never generated. A provider that
+/// answers one returns the text the request's own contract expects, so
+/// operators parse a decision model's answer exactly as a chat model's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Decision {
+    /// Answer `"yes"` or `"no"`, with P("yes") as the completion's
+    /// `yes_probability`.
+    YesNo { question: String },
+    /// Answer `{"score": s}`: the expected level among `levels` (low to
+    /// high, at least two), rescaled to 0–1.
+    Scale {
+        question: String,
+        levels: Vec<String>,
+    },
+    /// Answer one JSON object holding a boolean per named yes/no question,
+    /// each judged on its own.
+    YesNoFields(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone)]

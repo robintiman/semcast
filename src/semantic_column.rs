@@ -610,7 +610,7 @@ pub async fn explain_refresh(
                 "{table} has no semantic column named {name}"
             ))
         })?;
-    let model = crate::index::runtime(ctx)?.model.id();
+    let model = crate::index::runtime(ctx)?.decider().id();
     let question = crate::semantic_view::Question {
         kind: crate::semantic_view::QuestionKind::Filter,
         conditions: vec![column.condition.clone()],

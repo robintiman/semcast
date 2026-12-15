@@ -91,6 +91,18 @@ impl QuestionKind {
         }
     }
 
+    /// Whether a closed question asks it (a verdict or a score), which the
+    /// session's decider answers, if it has one.
+    fn closed(self) -> bool {
+        matches!(
+            self,
+            QuestionKind::Filter
+                | QuestionKind::Label
+                | QuestionKind::Confidence
+                | QuestionKind::Rank
+        )
+    }
+
     /// Whether [`quote`] can count it: one yes/no answer per text.
     fn quotable(self) -> bool {
         matches!(
@@ -326,10 +338,18 @@ pub async fn refresh_view(ctx: &SessionContext, name: &str) -> crate::Result<usi
 /// view asks, quoted over its column (see the module docs), asking nothing.
 pub async fn explain_refresh(ctx: &SessionContext, name: &str) -> crate::Result<DataFrame> {
     let (_, questions) = view_questions(ctx, name).await?;
-    let model = crate::index::runtime(ctx)?.model.id();
+    let runtime = crate::index::runtime(ctx)?;
+    // Each question names the model that answers it.
+    let models: Vec<ModelId> = questions
+        .iter()
+        .map(|question| match question.kind.closed() {
+            true => runtime.decider().id(),
+            false => runtime.model.id(),
+        })
+        .collect();
     let mut quotes = Vec::with_capacity(questions.len());
-    for question in &questions {
-        quotes.push(quote(ctx, question, &model).await?);
+    for (question, model) in questions.iter().zip(&models) {
+        quotes.push(quote(ctx, question, model).await?);
     }
 
     let schema = Arc::new(Schema::new(vec![
@@ -367,7 +387,12 @@ pub async fn explain_refresh(ctx: &SessionContext, name: &str) -> crate::Result<
                 .map(|q| q.source.as_ref().map(|(t, c)| format!("{t}.{c}")))
                 .collect::<Vec<_>>(),
         )),
-        Arc::new(StringArray::from(vec![model.0.clone(); questions.len()])),
+        Arc::new(StringArray::from(
+            models
+                .iter()
+                .map(|model| model.0.clone())
+                .collect::<Vec<_>>(),
+        )),
         field(|q| q.rows),
         field(|q| q.texts),
         field(|q| q.stored),
