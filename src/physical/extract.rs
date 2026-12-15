@@ -18,6 +18,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
+use datafusion::common::Statistics;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -194,6 +195,14 @@ impl ExecutionPlan for SemExtractExec {
             partition,
             output,
         ))
+    }
+
+    /// One output row per input row.
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let input_rows = self.input.partition_statistics(partition)?.num_rows;
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = input_rows;
+        Ok(Arc::new(statistics))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -486,7 +495,8 @@ fn strip_code_fence(text: &str) -> &str {
 ///
 /// `null` fits every type: the model's answer that the document lacks the
 /// fact, stored like any answer so it isn't asked again. So does a text
-/// `"null"`, which a model that can't write `null` writes instead.
+/// or category `"null"`, which a model that can't write `null` writes
+/// instead.
 fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
     if value.is_null() {
         return Some(Value::Null);
@@ -508,10 +518,14 @@ fn validate_field(ty: &FieldType, value: &Value) -> Option<Value> {
         FieldType::Bool => value.as_bool().map(Value::from),
         FieldType::OneOf(variants) | FieldType::Level(variants) => {
             let got = value.as_str()?;
-            variants
-                .iter()
-                .find(|v| v.eq_ignore_ascii_case(got))
-                .map(|v| Value::from(v.clone()))
+            match variants.iter().find(|v| v.eq_ignore_ascii_case(got)) {
+                Some(v) => Some(Value::from(v.clone())),
+                // The schema's way for a category to say "not stated".
+                None => got
+                    .trim()
+                    .eq_ignore_ascii_case("null")
+                    .then_some(Value::Null),
+            }
         }
         FieldType::List(inner) => {
             let array = value.as_array()?;

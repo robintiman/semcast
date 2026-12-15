@@ -343,15 +343,16 @@ async fn means_and_cast_compose_extraction_runs_on_survivors_only() {
     assert_eq!(schema_calls, 1, "extraction runs only on the survivor");
 }
 
-/// A fact the document lacks is NULL, whether the model writes `null` or,
-/// unable to (a schema without it), the string `"null"`; and it is an
-/// answer, stored, so a rerun asks nothing.
+/// A fact the document lacks is NULL, whether the model writes `null` or
+/// the string `"null"` (a category's enum offers it; a text field past the
+/// union cap has no other way); and it is an answer, stored, so a rerun
+/// asks nothing.
 #[tokio::test]
 async fn an_absent_fact_is_null_and_stored() {
     let mock = Arc::new(MockModel::answering_json_with(|req| {
         let shipped = req.input.contains("shipped");
         serde_json::json!({
-            "launch_stage": if shipped { serde_json::json!("shipped") } else { serde_json::Value::Null },
+            "launch_stage": if shipped { "shipped" } else { "null" },
             "stage_quote": if shipped { "null" } else { "NULL " },
             "products": serde_json::Value::Null,
             "decisions": [],
@@ -817,4 +818,24 @@ async fn a_stale_view_from_an_earlier_definition_refuses_a_replace() {
         .expect_err(replace)
         .to_string();
     assert!(error.contains("staged"), "{error}");
+}
+
+/// `EXPLAIN` reads semantic casts like the query does, and every stage
+/// above a `MEANS` filter still prices itself from the filter's input.
+#[tokio::test]
+async fn explain_prices_every_stage_above_a_filter() {
+    let ctx = facts_context().await;
+    let batches = rows(
+        &ctx,
+        "EXPLAIN SELECT CAST(transcript AS MeetingFacts).launch_stage AS stage,
+                transcript MEANS 'someone shipped' AS shipped
+         FROM meetings WHERE transcript MEANS 'a product meeting'",
+    )
+    .await;
+    let display = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string();
+    assert!(display.contains("SemExtractExec"), "{display}");
+    assert!(display.contains("SemClassifyExec"), "{display}");
+    assert!(!display.contains("calls unknown"), "{display}");
 }

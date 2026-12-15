@@ -83,8 +83,10 @@ pub fn strip_semantic_distinct(sql: &str) -> (String, bool) {
 /// Wrap every `DISTINCT ON` expression in `semantic_key(...)`, so the marker
 /// travels in the AST rather than beside it.
 pub fn mark_semantic_distinct(statement: &mut Statement) -> bool {
-    let Statement::Statement(inner) = statement else {
-        return false;
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(explain) => return mark_semantic_distinct(&mut explain.statement),
+        _ => return false,
     };
     let mut marker = MarkDistinct { marked: false };
     let _: ControlFlow<()> = inner.as_mut().visit(&mut marker);

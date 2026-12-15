@@ -887,9 +887,8 @@ where transcript MEANS 'discussed launching offline sync in Atlas'
 ```
 
 Working: `run`, `test`, `seed`, table/view/ephemeral/incremental
-(`append`). Not yet: `snapshot` (DataFusion has no `UPDATE … FROM`), `docs
-generate`'s column catalog (no `pg_is_other_temp_schema`), the
-`delete+insert` and `merge` incremental strategies (semcast refuses
+(`append`), `docs generate`. Not yet: `snapshot` (DataFusion has no
+`UPDATE … FROM`), the `delete+insert` and `merge` incremental strategies (semcast refuses
 `DELETE`/`UPDATE` with a subquery). Table models live in server memory and
 are gone after a restart; views and external tables come back with
 `--store`, and so do verdicts, so a rebuild asks the model nothing it

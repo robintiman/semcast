@@ -74,7 +74,30 @@ pub fn install(ctx: &SessionContext) -> Result<()> {
         .schema("pg_catalog")
         .ok_or_else(|| DataFusionError::Plan("pg_catalog was not registered".to_owned()))?;
     schemas.register_schema("pg_catalog", Arc::new(RelationViews { inner }))?;
+    ctx.register_udf(pg_is_other_temp_schema());
     Ok(())
+}
+
+/// `pg_is_other_temp_schema(oid)`: whether a schema holds another session's
+/// temporary tables. dbt's `docs generate` filters its column catalog with
+/// it. A connection's temporary tables live in the shared schemas here, so
+/// no schema is ever another session's: always false.
+fn pg_is_other_temp_schema() -> datafusion::logical_expr::ScalarUDF {
+    use datafusion::arrow::array::{ArrayRef, BooleanArray};
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+    let never = |args: &[ColumnarValue]| {
+        let rows = ColumnarValue::values_to_arrays(args)?[0].len();
+        let array: ArrayRef = Arc::new(BooleanArray::from(vec![false; rows]));
+        Ok(ColumnarValue::Array(array))
+    };
+    create_udf(
+        "pg_is_other_temp_schema",
+        vec![DataType::Int32],
+        DataType::Boolean,
+        Volatility::Stable,
+        Arc::new(never),
+    )
 }
 
 /// The crate's `pg_tables` lists views as tables and its `pg_views` is
