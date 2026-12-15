@@ -26,6 +26,7 @@ use datafusion::optimizer::Analyzer;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::scalar::ScalarValue;
 
+use super::SemanticType;
 use crate::semantic_column::SemanticColumnsTable;
 use crate::sql::extract_udf::{SEM_EXTRACT_FIELD_UDF_NAME, SEM_EXTRACT_UDF_NAME};
 
@@ -82,9 +83,15 @@ async fn swap_if_current(
         Ok(registered) if Arc::ptr_eq(&registered, current) => {}
         _ => return false,
     }
-    // No await between the check and the swap.
-    if ctx.deregister_table(name.clone()).is_err() {
-        return false;
+    // Another statement may have dropped or replaced it since the check:
+    // then it stays as that statement left it.
+    match ctx.deregister_table(name.clone()) {
+        Ok(Some(removed)) if Arc::ptr_eq(&removed, current) => {}
+        Ok(Some(removed)) => {
+            let _ = ctx.register_table(name.clone(), removed);
+            return false;
+        }
+        Ok(None) | Err(_) => return false,
     }
     if ctx.register_table(name.clone(), Arc::clone(&new)).is_err() {
         let _ = ctx.register_table(name.clone(), Arc::clone(current));
@@ -158,12 +165,13 @@ async fn dependents(
 /// alone.
 pub(crate) async fn replan_views_using(
     ctx: &SessionContext,
-    type_name: &str,
+    old_type: &SemanticType,
+    new_type: &SemanticType,
     plannable: &[TableReference],
 ) -> crate::Result<ReplannedViews> {
     let _alters = crate::semantic_column::ALTERS.lock().await;
     let mut replanned = ReplannedViews::default();
-    match replan_to_fixpoint(ctx, type_name, plannable, &mut replanned).await {
+    match replan_to_fixpoint(ctx, old_type, new_type, plannable, &mut replanned).await {
         Ok(()) => Ok(replanned),
         Err(error) => {
             replanned.restore(ctx).await;
@@ -177,10 +185,13 @@ pub(crate) async fn replan_views_using(
 /// after it; passes until nothing changes find that order whatever it is.
 async fn replan_to_fixpoint(
     ctx: &SessionContext,
-    type_name: &str,
+    old_type: &SemanticType,
+    new_type: &SemanticType,
     plannable: &[TableReference],
     replanned: &mut ReplannedViews,
 ) -> crate::Result<()> {
+    let type_name = new_type.name.to_lowercase();
+    let type_name = type_name.as_str();
     let mut last: Vec<(TableReference, String)> = Vec::new();
     let views = dependents(ctx, type_name).await?.len();
     for _ in 0..=views {
@@ -190,7 +201,7 @@ async fn replan_to_fixpoint(
             if !plannable.contains(&name) {
                 // Its text didn't plan before the replace either: it keeps
                 // its plan, which must still fit the type.
-                if let Err(error) = still_fits(view) {
+                if let Err(error) = still_fits(view, old_type, new_type) {
                     return Err(DataFusionError::Plan(format!(
                         "view {name} reads semantic type {type_name}, and the replace would \
                          break it: {error}"
@@ -226,28 +237,73 @@ async fn replan_to_fixpoint(
     Ok(())
 }
 
-/// Whether `view`'s own plan still fits the types as they are: its schema
-/// computed again is the schema it has.
-fn still_fits(view: &ViewTable) -> crate::Result<()> {
-    use datafusion::common::tree_node::Transformed;
-    let stored = view.logical_plan();
-    let recomputed = stored
-        .clone()
-        .transform_up(|node| Ok(Transformed::yes(node.recompute_schema()?)))?
-        .data;
-    let (was, now) = (stored.schema().as_arrow(), recomputed.schema().as_arrow());
-    for (was, now) in was.fields().iter().zip(now.fields()) {
-        if was.data_type() != now.data_type() {
-            return Err(DataFusionError::Plan(format!(
-                "its column {} would change from {} to {}",
-                was.name(),
-                was.data_type(),
-                now.data_type()
-            ))
-            .into());
+/// Whether `view`'s own plan still fits the type after it changed from
+/// `old` to `new`: every field it extracts, wherever it reads it (`WHERE`
+/// and `ORDER BY` too), is still there with the same type.
+fn still_fits(view: &ViewTable, old: &SemanticType, new: &SemanticType) -> crate::Result<()> {
+    let type_name = new.name.to_lowercase();
+    let find = |ty: &SemanticType, field: &str| {
+        ty.fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(field))
+            .map(|f| f.ty.clone())
+    };
+    let mut broken: Option<String> = None;
+    view.logical_plan().apply_with_subqueries(|node| {
+        for expr in node.expressions() {
+            expr.apply(|e| {
+                if !reads_type(e, &type_name) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                let Expr::ScalarFunction(call) = e else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                let field = match call.args.get(2) {
+                    Some(Expr::Literal(
+                        ScalarValue::Utf8(Some(field))
+                        | ScalarValue::LargeUtf8(Some(field))
+                        | ScalarValue::Utf8View(Some(field)),
+                        _,
+                    )) => Some(field.clone()),
+                    _ => None,
+                };
+                broken = match field {
+                    Some(field) => match (find(old, &field), find(new, &field)) {
+                        (_, None) => Some(format!("it reads field {field}, which is gone")),
+                        (Some(was), Some(now)) if was != now => Some(format!(
+                            "its field {field} would change from {was} to {now}"
+                        )),
+                        _ => None,
+                    },
+                    // The whole type, as a struct: any change of a field's
+                    // name or type changes it.
+                    None => {
+                        let shape = |ty: &SemanticType| {
+                            ty.fields
+                                .iter()
+                                .map(|f| (f.name.to_lowercase(), f.ty.clone()))
+                                .collect::<Vec<_>>()
+                        };
+                        (shape(old) != shape(new))
+                            .then(|| "it reads the whole type, whose fields change".to_owned())
+                    }
+                };
+                Ok(if broken.is_some() {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })?;
+            if broken.is_some() {
+                return Ok(TreeNodeRecursion::Stop);
+            }
         }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match broken {
+        Some(why) => Err(DataFusionError::Plan(why).into()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The view's plan, planned again from its SQL text and checked as

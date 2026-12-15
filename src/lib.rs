@@ -404,13 +404,20 @@ async fn execute_semantic_ddl(
                 }
                 _ => Vec::new(),
             };
+            // Read before anything changes: a failed read changes nothing.
+            let saved = match catalog {
+                Some(catalog) => catalog.entries()?,
+                None => Vec::new(),
+            };
             let defined = registry.define(ty, on_exists)?;
             let mut replanned = types::views::ReplannedViews::default();
-            if defined && let Some(previous) = previous {
-                match types::views::replan_views_using(ctx, &name, &plannable).await {
+            if defined && let Some(previous) = &previous {
+                let new = registry.get(&name).expect("just defined");
+                match types::views::replan_views_using(ctx, previous, &new, &plannable).await {
                     Ok(views) => replanned = views,
                     Err(error) => {
-                        registry.define((*previous).clone(), types::registry::OnExists::Replace)?;
+                        registry
+                            .define((**previous).clone(), types::registry::OnExists::Replace)?;
                         return Err(error);
                     }
                 }
@@ -426,7 +433,6 @@ async fn execute_semantic_ddl(
                 // the saved views that read it move after it, in order.
                 // A view's semantic columns follow it, as they did before.
                 let names: Vec<String> = replanned.names().collect();
-                let saved = catalog.entries()?;
                 for view in &names {
                     let columns = format!("{view}(");
                     for entry in saved.iter().filter(|e| {
@@ -437,11 +443,21 @@ async fn execute_semantic_ddl(
                         changes.push(catalog::Change::Put(entry.clone()));
                     }
                 }
-                let failure = format!(
-                    "semantic type {name} is defined for this session but will be \
-                     gone after a restart"
-                );
-                catalog::save(catalog, changes, &failure).await?;
+                // Unsaved, it is undone: the session matches the store.
+                let failure = format!("semantic type {name} could not be saved; nothing changed");
+                if let Err(error) = catalog::save(catalog, changes, &failure).await {
+                    match previous {
+                        Some(previous) => {
+                            registry
+                                .define((*previous).clone(), types::registry::OnExists::Replace)?;
+                        }
+                        None => {
+                            registry.unregister(&name);
+                        }
+                    }
+                    replanned.restore(ctx).await;
+                    return Err(error);
+                }
             }
             let no_rows = LogicalPlanBuilder::empty(false).build()?;
             Ok(DataFrame::new(ctx.state(), no_rows))

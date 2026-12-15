@@ -556,3 +556,37 @@ async fn a_replace_that_breaks_a_stale_view_is_refused() {
         );
     }
 }
+
+/// A field a stale view reads only in its WHERE counts too.
+#[tokio::test]
+async fn a_stale_view_reading_a_field_in_where_is_checked() {
+    let ctx = facts_context_with(semcast_context(json_mock())).await;
+    rows(
+        &ctx,
+        "CREATE SEMANTIC TYPE Ticket AS (stage TEXT 'the launch stage', quote TEXT 'a line')",
+    )
+    .await;
+    rows(&ctx, "CREATE TABLE copy AS SELECT * FROM meetings").await;
+    rows(
+        &ctx,
+        "CREATE VIEW filtered AS SELECT meeting_id FROM copy
+         WHERE CAST(transcript AS Ticket).stage = 'x'",
+    )
+    .await;
+    rows(&ctx, "DROP TABLE copy").await;
+    let replace = "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (quote TEXT 'a line')";
+    let error = semcast::sql(&ctx, replace)
+        .await
+        .expect_err(replace)
+        .to_string();
+    assert!(
+        error.contains("filtered") && error.contains("stage"),
+        "{error}"
+    );
+    // A change that leaves the field alone goes through.
+    rows(
+        &ctx,
+        "CREATE OR REPLACE SEMANTIC TYPE Ticket AS (stage TEXT 'the stage', quote TEXT 'a line')",
+    )
+    .await;
+}
