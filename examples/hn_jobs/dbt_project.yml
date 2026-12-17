@@ -1,0 +1,31 @@
+name: hn_jobs
+version: "1.0"
+profile: semcast
+
+vars:
+  # Read by the server, so relative to where `semcast serve` runs.
+  posts: data/hn_jobs/posts/
+
+on-run-start:
+  - "CREATE EXTERNAL TABLE IF NOT EXISTS hn_posts STORED AS PARQUET LOCATION '{{ var('posts') }}'"
+  # Stored answers for unchanged fields stay valid across a replace.
+  - >
+    CREATE OR REPLACE SEMANTIC TYPE JobPost AS (
+      company     TEXT 'the hiring company''s name',
+      product     TEXT 'what the company builds, in under ten words',
+      role        TEXT 'the main job title advertised',
+      seniority   LEVEL(junior, mid, senior, staff) 'the most senior level the post hires for',
+      remote      ONEOF(remote, hybrid, onsite) 'the most flexible work arrangement offered',
+      TOGETHER (
+        salary_currency ONEOF(usd, eur, gbp, cad, other) 'currency of the stated salary',
+        salary_min      INT 'lowest yearly salary stated, in that currency',
+        salary_max      INT 'highest yearly salary stated, in that currency'
+      )
+    )
+
+models:
+  hn_jobs:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

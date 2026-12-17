@@ -1,0 +1,12 @@
+semcast:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: 127.0.0.1
+      port: 5433
+      dbname: datafusion   # semcast's catalog name
+      schema: public
+      user: any
+      password: ""
+      threads: 1
