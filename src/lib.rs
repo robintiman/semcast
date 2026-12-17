@@ -1247,8 +1247,16 @@ impl SemcastContextBuilder {
         let object_stores = self
             .object_stores
             .unwrap_or_else(|| Arc::new(storage::EnvObjectStores::new(policy)));
+        // DataFusion caches a table's file listing forever by default: a
+        // served table would never see a file added, and would read a
+        // rewritten one at its old size ("corrupt footer"). Listing is cheap
+        // next to a query; the footer and statistics caches stay, checked
+        // against each file's current size and modified time.
+        let caches = datafusion::execution::cache::cache_manager::CacheManagerConfig::default()
+            .with_list_files_cache_limit(0);
         let mut runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_object_store_registry(object_stores);
+            .with_object_store_registry(object_stores)
+            .with_cache_manager(caches);
         if let Some(bytes) = self.memory_limit {
             runtime_env = runtime_env.with_memory_limit(bytes, 1.0);
         }
