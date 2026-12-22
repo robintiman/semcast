@@ -1,11 +1,13 @@
--- semcast has no semantic join: label each review once, then join on the label.
+-- A semantic join: the model judges every pair of the movie's reviews.
 -- Pairs are unordered and review ids repeat in the data: return each pair once.
-WITH labeled AS (
-  SELECT id, "reviewId", "reviewText" MEANS 'the movie review is positive' AS positive
-  FROM reviews WHERE id = 'ant_man_and_the_wasp_quantumania'
+-- Needs --max-join-pairs above the movie's distinct text pairs (128 x 128).
+WITH ant AS (
+  SELECT id, "reviewId", "reviewText" FROM reviews
+  WHERE id = 'ant_man_and_the_wasp_quantumania'
 )
 SELECT DISTINCT r1.id, r1."reviewId" AS "reviewId1", r2."reviewId" AS "reviewId2"
-FROM labeled AS r1
-JOIN labeled AS r2 ON r1.id = r2.id AND r1."reviewId" < r2."reviewId"
-WHERE r1.positive = r2.positive
+FROM ant AS r1
+JOIN ant AS r2
+  ON r1.id = r2.id AND r1."reviewId" < r2."reviewId"
+  AND r1."reviewText" MEANS r2."reviewText" FOR 'A and B express the same sentiment about the movie: both positive or both negative'
 LIMIT 10;

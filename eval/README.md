@@ -48,19 +48,28 @@ run the result CSVs and `metrics.json`.
 Only Movie is wired up: it is SemBench's text-only scenario. Queries are in
 `queries/movie/`, one file per SemBench query, plus `setup.sql`.
 
-- Q5–Q7 ask for review pairs with the same or opposite sentiment. semcast has
-  no semantic join, so they label each review once and join on the label.
+- Q5–Q7 ask for review pairs with the same or opposite sentiment. They are a
+  semantic join (`a MEANS b FOR '…'`) that judges every unordered pair of the
+  movie's 128 distinct reviews, about 8,128 calls each. The movie has
+  128 × 128 text pairs, over the default `--max-join-pairs`, so pass
+  `--server-arg=--max-join-pairs=20000`; under the default guard the join
+  falls back to each review's 5 nearest by embedding, which cannot find
+  opposite sentiment. The join reads its inputs to the end, so `LIMIT 10`
+  in Q5 and Q6 saves no calls. Expect hours on a local model: raise
+  `--timeout`.
 - The ground-truth columns are removed before the server sees the data:
   `scoreSentiment`, `reviewState`, `originalScore`, `audienceScore` and
   `tomatoMeter`.
-- Q5–Q7 cost one call per review, so their call counts are not comparable
-  with systems that judge every pair.
 
 ## Limits
 
 - Token counts and cost are not reported: the server does not expose them.
-- Only the `sf_2000` data SemBench ships in its repository is used. SemBench
-  asks for regenerated data before publishing numbers.
+- `setup.sh` fetches only the demo `sf_2000` data SemBench ships, and SemBench
+  asks for regenerated data before publishing numbers. Regenerate it with
+  SemBench's own generator (`MovieScenario(2000).setup_scenario([])` in a
+  full SemBench checkout) and copy `files/movie/data/sf_2000` over the one in
+  `.sembench`. It differs from the demo copy (9 reviews, 1 movie on the
+  2026-12-21 run). Rerunning `setup.sh` restores the demo copy.
 - A prompt in a query file must not contain a semicolon.
 
 ## Store hits

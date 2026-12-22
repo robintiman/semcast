@@ -949,6 +949,35 @@ fails after the swap stays in place. And a view keeps reading the table it
 was planned over until it is rebuilt: after `dbt run -s m`, views over `m`
 show its old rows, so select them too (`-s m+`).
 
+## Benchmark
+
+[SemBench](https://sembench.github.io/SemBench/) (VLDB 2026) Movie scenario,
+`sf_2000` regenerated with SemBench's own generator, scored with SemBench's
+evaluator. One cold run on 2026-12-21: semcast with `--provider anthropic`
+(`claude-haiku-5-5`) and `--max-join-pairs 20000`, so Q5–Q7 are semantic joins
+that ask every unordered pair. The other rows are SemBench's published
+results (paper snapshot of 2025-10-01, `sf_2000`, Gemini 2.5 Flash).
+
+| System | Q1 | Q2 | Q3 | Q4 | Q5 | Q6 | Q7 | Q8 | Q9 | Q10 | Mean | Seconds |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **semcast** | 1.00 | 1.00 | 0.82 | 0.74 | 0.90 | 0.60 | 0.59 | 0.89 | 0.74 | 0.43 | **0.771** | 2075 |
+| BigQuery | 1.00 | 1.00 | 0.67 | 0.67 | 0.80 | 0.80 | 0.72 | 0.76 | 0.75 | 0.39 | 0.754 | 480 |
+| Palimpzest | 1.00 | 1.00 | 0.64 | 0.74 | 0.40 | 0.95 | 0.61 | 0.86 | 0.79 | 0.42 | 0.740 | 1639 |
+| LOTUS | 1.00 | 1.00 | 0.67 | 0.64 | 0.67 | 0.75 | 0.23 | 1.00 | 0.77 | 0.43 | 0.715 | 2542 |
+| ThalamusDB | 1.00 | 0.55 | 0.50 | 0.87 | 0.98 | 0.96 | 0.57 | 1.00 | 0.00 | 0.00 | 0.643 | 950 |
+
+Quality is SemBench's metric: F1 for retrieval (Q1, Q2, Q5–Q7),
+1/(1 + relative error) for aggregates (Q3, Q4, Q8), Spearman for ranking
+(Q9, Q10); a failed query scores 0.
+
+- The joins are most of the time: Q5–Q7 ask 8,128 pairs each, about 600 s
+  apiece at the default `--max-in-flight 8`. Labeling each review once and
+  joining on the label asks 128 calls and scored 1.00, 1.00 and 0.49 on
+  Q5–Q7 in an earlier run on SemBench's demo data.
+- Not like for like: a different model, one run (SemBench averages five),
+  and token cost is not measured, since the server does not report tokens.
+- Reproduce with [`eval/README.md`](eval/README.md).
+
 ## Roadmap
 
 - [x] `MEANS` — planner-integrated semantic predicate with batched verify
